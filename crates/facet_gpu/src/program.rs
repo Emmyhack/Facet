@@ -1,0 +1,155 @@
+//! Flattens a prepared pipeline into GPU buffers.
+//!
+//! The shader is a small interpreter: `ops` is a list of (opcode, offset)
+//! pairs and `params` a flat f32 array that holds every parameter, curve knot
+//! and LUT entry. The same prepared f32 values drive the CPU reference, so the
+//! two can only differ by float rounding inside the formulas.
+
+use bytemuck::{Pod, Zeroable};
+use facet_colour::{InputStage, OutputStage};
+use facet_core::cpu::{PreparedOp, PreparedPrimaries};
+use facet_core::curve::Spline;
+use facet_core::frame::SignalDecode;
+use facet_core::grade::LutSpace;
+use facet_core::lut::LutKind;
+use facet_core::PreparedGrade;
+
+pub const OP_LAYER_BEGIN: u32 = 1;
+pub const OP_LAYER_END: u32 = 2;
+pub const OP_PRIMARIES: u32 = 3;
+pub const OP_CURVES: u32 = 4;
+pub const OP_HUE_CURVES: u32 = 5;
+pub const OP_LUT: u32 = 6;
+
+/// Display shows the ungraded image everywhere.
+pub const FLAG_BEFORE: u32 = 1;
+/// Output texture holds graded ACEScct instead of display values (tests, LUT bake).
+pub const FLAG_WORKING_OUTPUT: u32 = 2;
+/// Skip the grade entirely (ungraded output).
+pub const FLAG_BYPASS: u32 = 4;
+
+/// Uniform header. Layout matches `Header` in grade.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Header {
+    pub dec_m: [f32; 12],
+    pub dec_scale: [f32; 4],
+    pub dec_offset: [f32; 4],
+    pub in_m: [f32; 12],
+    pub out_m: [f32; 12],
+    pub width: u32,
+    pub height: u32,
+    pub in_curve: u32,
+    pub out_curve: u32,
+    pub op_count: u32,
+    pub in_uses_cv: u32,
+    pub wipe_x: i32,
+    pub flags: u32,
+}
+
+/// The parts of a render that depend on the grade (not on the frame).
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub input: InputStage,
+    pub output: OutputStage,
+    pub ops: Vec<[u32; 2]>,
+    pub params: Vec<f32>,
+}
+
+impl Program {
+    pub fn new(input: &InputStage, grade: &PreparedGrade, output: &OutputStage) -> Program {
+        let mut ops = Vec::new();
+        let mut params: Vec<f32> = Vec::new();
+        for layer in &grade.layers {
+            ops.push([OP_LAYER_BEGIN, 0]);
+            for op in &layer.ops {
+                let off = params.len() as u32;
+                match op {
+                    PreparedOp::Primaries(p) => {
+                        push_primaries(&mut params, p);
+                        ops.push([OP_PRIMARIES, off]);
+                    }
+                    PreparedOp::Curves(c) => {
+                        push_spline(&mut params, &c.master);
+                        for s in &c.channels {
+                            push_spline(&mut params, s);
+                        }
+                        ops.push([OP_CURVES, off]);
+                    }
+                    PreparedOp::HueCurves(h) => {
+                        params.extend_from_slice(&h.luma);
+                        push_spline(&mut params, &h.hue_vs_hue);
+                        push_spline(&mut params, &h.hue_vs_sat);
+                        push_spline(&mut params, &h.luma_vs_sat);
+                        push_spline(&mut params, &h.sat_vs_sat);
+                        ops.push([OP_HUE_CURVES, off]);
+                    }
+                    PreparedOp::Lut(l) => {
+                        let kind = match l.lut.kind {
+                            LutKind::OneD => 1.0,
+                            LutKind::ThreeD => 3.0,
+                        };
+                        let space = match l.space {
+                            LutSpace::Working => 0.0,
+                            LutSpace::Rec709 => 1.0,
+                        };
+                        params.extend_from_slice(&[kind, l.lut.size as f32, space]);
+                        params.extend_from_slice(&l.lut.domain_min);
+                        params.extend_from_slice(&l.lut.domain_max);
+                        params.extend(l.to_display.0.iter().flatten());
+                        params.extend(l.from_display.0.iter().flatten());
+                        params.extend_from_slice(&l.lut.data);
+                        ops.push([OP_LUT, off]);
+                    }
+                }
+            }
+            let off = params.len() as u32;
+            params.push(layer.opacity);
+            ops.push([OP_LAYER_END, off]);
+        }
+        Program { input: *input, output: *output, ops, params }
+    }
+
+    pub fn header(&self, width: u32, height: u32, decode: &SignalDecode, wipe_x: i32, flags: u32) -> Header {
+        let v4 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        Header {
+            dec_m: decode.matrix.to_padded_rows(),
+            dec_scale: v4(decode.scale, 0.0),
+            dec_offset: v4(decode.offset, 0.0),
+            in_m: self.input.to_ap1.to_padded_rows(),
+            out_m: self.output.from_ap1.to_padded_rows(),
+            width,
+            height,
+            in_curve: self.input.curve.id(),
+            out_curve: self.output.curve.id(),
+            op_count: self.ops.len() as u32,
+            in_uses_cv: self.input.curve.uses_code_values() as u32,
+            wipe_x,
+            flags,
+        }
+    }
+}
+
+fn push_primaries(p: &mut Vec<f32>, pr: &PreparedPrimaries) {
+    p.extend(pr.linear.0.iter().flatten()); // 0..9
+    p.extend_from_slice(&pr.offset); // 9
+    p.extend_from_slice(&pr.lift); // 12
+    p.extend_from_slice(&pr.gain); // 15
+    p.extend_from_slice(&pr.gamma_exp); // 18
+    p.extend_from_slice(&[pr.contrast, pr.pivot, pr.saturation]); // 21
+    p.extend_from_slice(&pr.luma); // 24
+    p.extend_from_slice(&pr.gamma_toe_slope); // 27
+}
+
+/// Layout: n, xs[n], ys[n], ms[n].
+fn push_spline(p: &mut Vec<f32>, s: &Spline) {
+    p.push(s.xs.len() as f32);
+    p.extend_from_slice(&s.xs);
+    p.extend_from_slice(&s.ys);
+    p.extend_from_slice(&s.ms);
+}
+
+/// Floats one spline occupies (the shader computes the same to skip ahead).
+pub fn spline_len(s: &Spline) -> usize {
+    1 + 3 * s.xs.len()
+}

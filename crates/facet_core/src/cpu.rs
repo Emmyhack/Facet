@@ -40,6 +40,8 @@ pub struct PreparedPrimaries {
     pub lift: Rgb,
     pub gain: Rgb,
     pub gamma_exp: Rgb,
+    /// Slope of the linear toe below [`GAMMA_TOE`]: `GAMMA_TOE^(exp - 1)`.
+    pub gamma_toe_slope: Rgb,
     pub contrast: f32,
     pub pivot: f32,
     pub saturation: f32,
@@ -143,6 +145,12 @@ impl PreparedOp {
 
 // ---- Primaries --------------------------------------------------------------
 
+/// Below this ACEScct value the gamma power continues as a straight line.
+/// A pure power has infinite slope at 0, which explodes shadow noise and makes
+/// results hypersensitive to rounding; the toe keeps the slope finite and
+/// extends smoothly through negative values.
+pub const GAMMA_TOE: f32 = 0.01;
+
 impl PreparedPrimaries {
     pub fn new(p: &Primaries) -> PreparedPrimaries {
         let wb = white_balance_matrix(p.temperature, p.tint);
@@ -152,11 +160,14 @@ impl PreparedPrimaries {
         let mut lift = [0.0; 3];
         let mut gain = [0.0; 3];
         let mut gamma_exp = [0.0; 3];
+        let mut gamma_toe_slope = [0.0; 3];
         for c in 0..3 {
             offset[c] = p.offset.channel(c);
             lift[c] = p.lift.channel(c);
             gain[c] = 1.0 + p.gain.channel(c);
-            gamma_exp[c] = (-p.gamma.channel(c)).exp2();
+            let e = (-p.gamma.channel(c) as f64).exp2();
+            gamma_exp[c] = e as f32;
+            gamma_toe_slope[c] = (GAMMA_TOE as f64).powf(e - 1.0) as f32;
         }
         PreparedPrimaries {
             linear,
@@ -164,6 +175,7 @@ impl PreparedPrimaries {
             lift,
             gain,
             gamma_exp,
+            gamma_toe_slope,
             contrast: p.contrast,
             pivot: p.pivot,
             saturation: p.saturation,
@@ -179,9 +191,7 @@ impl PreparedPrimaries {
         for c in 0..3 {
             let mut v = y[c] + self.offset[c];
             v = self.lift[c] + v * (self.gain[c] - self.lift[c]);
-            if v > 0.0 {
-                v = v.powf(self.gamma_exp[c]);
-            }
+            v = if v > GAMMA_TOE { crate::fmath::pow(v, self.gamma_exp[c]) } else { v * self.gamma_toe_slope[c] };
             v = (v - self.pivot) * self.contrast + self.pivot;
             y[c] = v;
         }
@@ -375,6 +385,17 @@ mod tests {
         // At ACEScct 1.0, gain sets the value regardless of lift.
         let y = p.apply([1.0, 1.0, 1.0]);
         assert!((y[0] - 1.5).abs() < 1e-4 && (y[1] - 1.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gamma_toe_is_continuous() {
+        let pr = Primaries { gamma: Wheel { rgb: [0.0; 3], master: 1.0 }, ..Default::default() };
+        let p = PreparedPrimaries::new(&pr);
+        let lo = p.apply([GAMMA_TOE - 1e-6; 3])[0];
+        let hi = p.apply([GAMMA_TOE + 1e-6; 3])[0];
+        assert!((hi - lo).abs() < 1e-4, "{lo} {hi}");
+        // Gamma +1 is a square root above the toe.
+        assert!((p.apply([0.25; 3])[0] - 0.5).abs() < 1e-5);
     }
 
     #[test]

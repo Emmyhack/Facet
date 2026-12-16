@@ -1,0 +1,502 @@
+// Facet grade pipeline. Every function mirrors facet_core / facet_colour
+// line for line; CPU/GPU parity tests hold the two together.
+//
+// The input texture declaration is substituted at pipeline creation:
+//   {{INPUT_TEXTURE}} is texture_2d<f32> or texture_2d<u32>.
+
+struct Header {
+    dec_m0: vec4<f32>, dec_m1: vec4<f32>, dec_m2: vec4<f32>,
+    dec_scale: vec4<f32>,
+    dec_offset: vec4<f32>,
+    in_m0: vec4<f32>, in_m1: vec4<f32>, in_m2: vec4<f32>,
+    out_m0: vec4<f32>, out_m1: vec4<f32>, out_m2: vec4<f32>,
+    width: u32, height: u32, in_curve: u32, out_curve: u32,
+    op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
+};
+
+@group(0) @binding(0) var<uniform> H: Header;
+@group(0) @binding(1) var<storage, read> OPS: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> P: array<f32>;
+@group(0) @binding(3) var SRC: {{INPUT_TEXTURE}};
+@group(0) @binding(4) var OUT: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(5) var DISP: texture_storage_2d<rgba16float, write>;
+
+const LOG2_10: f32 = 3.3219281;
+const LOG10_2: f32 = 0.30102999;
+const LN_2: f32 = 0.6931472;
+const LOG2_E: f32 = 1.442695;
+const TAU: f32 = 6.2831855;
+const SQRT3_2: f32 = 0.8660254;
+const SQRT3: f32 = 1.7320508;
+const GAMMA_TOE: f32 = 0.01;
+
+fn mat_apply(m0: vec4<f32>, m1: vec4<f32>, m2: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        m0.x * v.x + m0.y * v.y + m0.z * v.z,
+        m1.x * v.x + m1.y * v.y + m1.z * v.z,
+        m2.x * v.x + m2.y * v.y + m2.z * v.z);
+}
+
+fn mat_at(o: u32, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        P[o] * v.x + P[o + 1u] * v.y + P[o + 2u] * v.z,
+        P[o + 3u] * v.x + P[o + 4u] * v.y + P[o + 5u] * v.z,
+        P[o + 6u] * v.x + P[o + 7u] * v.y + P[o + 8u] * v.z);
+}
+
+fn v3_at(o: u32) -> vec3<f32> {
+    return vec3<f32>(P[o], P[o + 1u], P[o + 2u]);
+}
+
+fn dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+// ---- portable exp2 / log2 / pow (mirror facet_core::fmath) -------------------
+// Driver transcendental functions differ in precision (Metal uses fast math),
+// so Facet evaluates these with the same polynomial as the CPU reference.
+
+fn flog2(x: f32) -> f32 {
+    if (!(x > 0.0)) {
+        if (x == 0.0) { return bitcast<f32>(0xff800000u); }
+        return bitcast<f32>(0x7fc00000u);
+    }
+    let fe = frexp(x);
+    var m = fe.fract;
+    var e = fe.exp;
+    if (m < 0.70710677) {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let p = 1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0))));
+    return f32(e) + 2.8853900 * t * p;
+}
+
+fn fexp2(x: f32) -> f32 {
+    if (x > 128.0) { return bitcast<f32>(0x7f800000u); }
+    if (x < -150.0) { return 0.0; }
+    let n = floor(x + 0.5);
+    let f = x - n;
+    let y = f * 0.6931472;
+    let p = 1.0 + y * (1.0 + y * (1.0 / 2.0 + y * (1.0 / 6.0 + y * (1.0 / 24.0 + y * (1.0 / 120.0 + y * (1.0 / 720.0 + y * (1.0 / 5040.0)))))));
+    return ldexp(p, i32(n));
+}
+
+fn fpow(a: f32, p: f32) -> f32 {
+    if (a == 0.0) { return 0.0; }
+    return fexp2(p * flog2(a));
+}
+
+// ---- transfer functions -------------------------------------------------
+
+fn log10_(x: f32) -> f32 { return flog2(x) * LOG10_2; }
+fn pow10_(x: f32) -> f32 { return fexp2(x * LOG2_10); }
+fn ln_(x: f32) -> f32 { return flog2(x) * LN_2; }
+fn exp_(x: f32) -> f32 { return fexp2(x * LOG2_E); }
+
+fn upow(a: f32, p: f32) -> f32 {
+    if (a == 0.0) { return 0.0; }
+    return fexp2(p * flog2(a));
+}
+
+fn spow(x: f32, p: f32) -> f32 {
+    if (x < 0.0) { return -upow(-x, p); }
+    return upow(x, p);
+}
+
+fn signal_to_cv(s: f32) -> f32 { return (s * 876.0 + 64.0) / 1023.0; }
+fn cv_to_signal(cv: f32) -> f32 { return (cv * 1023.0 - 64.0) / 876.0; }
+
+fn srgb_decode(x: f32) -> f32 {
+    let a = abs(x);
+    var y: f32;
+    if (a <= 0.04045) { y = a / 12.92; } else { y = upow((a + 0.055) / 1.055, 2.4); }
+    return select(y, -y, x < 0.0);
+}
+
+fn srgb_encode(x: f32) -> f32 {
+    let a = abs(x);
+    var y: f32;
+    if (a <= 0.0031308) { y = a * 12.92; } else { y = 1.055 * upow(a, 1.0 / 2.4) - 0.055; }
+    return select(y, -y, x < 0.0);
+}
+
+const CCT_A: f32 = 10.5402377416545;
+const CCT_B: f32 = 0.0729055341958355;
+
+fn acescct_encode(x: f32) -> f32 {
+    if (x <= 0.0078125) { return CCT_A * x + CCT_B; }
+    return (flog2(x) + 9.72) / 17.52;
+}
+
+fn acescct_decode(y: f32) -> f32 {
+    if (y <= 0.155251141552511) { return (y - CCT_B) / CCT_A; }
+    return min(fexp2(y * 17.52 - 9.72), 65504.0);
+}
+
+fn cct3_decode(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(acescct_decode(v.x), acescct_decode(v.y), acescct_decode(v.z));
+}
+
+fn cct3_encode(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(acescct_encode(v.x), acescct_encode(v.y), acescct_encode(v.z));
+}
+
+fn slog3_decode(x: f32) -> f32 {
+    if (x >= 171.21029 / 1023.0) { return pow10_((x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01; }
+    return (x * 1023.0 - 95.0) * 0.01125 / (171.21029 - 95.0);
+}
+fn slog3_encode(y: f32) -> f32 {
+    if (y >= 0.01125) { return (420.0 + log10_((y + 0.01) / 0.19) * 261.5) / 1023.0; }
+    return (y * (171.21029 - 95.0) / 0.01125 + 95.0) / 1023.0;
+}
+
+fn vlog_decode(x: f32) -> f32 {
+    if (x < 0.181) { return (x - 0.125) / 5.6; }
+    return pow10_((x - 0.598206) / 0.241514) - 0.00873;
+}
+fn vlog_encode(y: f32) -> f32 {
+    if (y < 0.01) { return 5.6 * y + 0.125; }
+    return 0.241514 * log10_(y + 0.00873) + 0.598206;
+}
+
+fn clog3_decode(x: f32) -> f32 {
+    var y: f32;
+    if (x < 0.097465473) {
+        y = -(pow10_((0.12783901 - x) / 0.36726845) - 1.0) / 14.98325;
+    } else if (x <= 0.15277891) {
+        y = (x - 0.12512219) / 1.9754798;
+    } else {
+        y = (pow10_((x - 0.12240537) / 0.36726845) - 1.0) / 14.98325;
+    }
+    return y * 0.9;
+}
+fn clog3_encode(y: f32) -> f32 {
+    let x = y / 0.9;
+    if (x < -0.014) { return -0.36726845 * log10_(-x * 14.98325 + 1.0) + 0.12783901; }
+    if (x <= 0.014) { return 1.9754798 * x + 0.12512219; }
+    return 0.36726845 * log10_(x * 14.98325 + 1.0) + 0.12240537;
+}
+
+fn logc3_decode(x: f32) -> f32 {
+    if (x > 5.367655 * 0.010591 + 0.092809) { return (pow10_((x - 0.385537) / 0.24719) - 0.052272) / 5.555556; }
+    return (x - 0.092809) / 5.367655;
+}
+fn logc3_encode(y: f32) -> f32 {
+    if (y > 0.010591) { return 0.24719 * log10_(5.555556 * y + 0.052272) + 0.385537; }
+    return 5.367655 * y + 0.092809;
+}
+
+const LC4_A: f32 = 2231.8263;
+const LC4_B: f32 = 0.9071359;
+const LC4_C: f32 = 0.092864125;
+const LC4_S: f32 = 0.11359724;
+const LC4_T: f32 = -0.01805677;
+
+fn logc4_decode(x: f32) -> f32 {
+    if (x >= 0.0) { return (fexp2(14.0 * (x - LC4_C) / LC4_B + 6.0) - 64.0) / LC4_A; }
+    return x * LC4_S + LC4_T;
+}
+fn logc4_encode(y: f32) -> f32 {
+    if (y >= LC4_T) { return (flog2(LC4_A * y + 64.0) - 6.0) / 14.0 * LC4_B + LC4_C; }
+    return (y - LC4_T) / LC4_S;
+}
+
+const BMD_A: f32 = 0.08692876;
+const BMD_B: f32 = 0.005494072;
+const BMD_C: f32 = 0.53001334;
+const BMD_D: f32 = 8.283606;
+const BMD_E: f32 = 0.09246575;
+
+fn bmd_decode(x: f32) -> f32 {
+    if (x < BMD_D * 0.005 + BMD_E) { return (x - BMD_E) / BMD_D; }
+    return exp_((x - BMD_C) / BMD_A) - BMD_B;
+}
+fn bmd_encode(y: f32) -> f32 {
+    if (y < 0.005) { return BMD_D * y + BMD_E; }
+    return BMD_A * ln_(y + BMD_B) + BMD_C;
+}
+
+const AL_R0: f32 = -0.05641088;
+const AL_RT: f32 = 0.01;
+const AL_C: f32 = 47.287113;
+const AL_B: f32 = 0.00964052;
+const AL_G: f32 = 0.08550479;
+const AL_BETA: f32 = 0.69336945;
+
+fn apple_decode(p: f32) -> f32 {
+    let pt = AL_C * (AL_RT - AL_R0) * (AL_RT - AL_R0);
+    if (p >= pt) { return fexp2((p - AL_BETA) / AL_G) - AL_B; }
+    if (p > 0.0) { return sqrt(p / AL_C) + AL_R0; }
+    return AL_R0;
+}
+fn apple_encode(x: f32) -> f32 {
+    if (x >= AL_RT) { return AL_G * flog2(x + AL_B) + AL_BETA; }
+    if (x >= AL_R0) { return AL_C * (x - AL_R0) * (x - AL_R0); }
+    return 0.0;
+}
+
+fn tf_decode(id: u32, x: f32) -> f32 {
+    switch id {
+        case 1u: { return spow(x, 2.4); }
+        case 2u: { return srgb_decode(x); }
+        case 3u: { return slog3_decode(x); }
+        case 4u: { return vlog_decode(x); }
+        case 5u: { return clog3_decode(x); }
+        case 6u: { return logc3_decode(x); }
+        case 7u: { return logc4_decode(x); }
+        case 8u: { return bmd_decode(x); }
+        case 9u: { return apple_decode(x); }
+        case 10u: { return acescct_decode(x); }
+        default: { return x; }
+    }
+}
+
+fn tf_encode(id: u32, x: f32) -> f32 {
+    switch id {
+        case 1u: { return spow(x, 1.0 / 2.4); }
+        case 2u: { return srgb_encode(x); }
+        case 3u: { return slog3_encode(x); }
+        case 4u: { return vlog_encode(x); }
+        case 5u: { return clog3_encode(x); }
+        case 6u: { return logc3_encode(x); }
+        case 7u: { return logc4_encode(x); }
+        case 8u: { return bmd_encode(x); }
+        case 9u: { return apple_encode(x); }
+        case 10u: { return acescct_encode(x); }
+        default: { return x; }
+    }
+}
+
+// ---- stages ---------------------------------------------------------------
+
+fn input_stage(s: vec3<f32>) -> vec3<f32> {
+    var t = s;
+    if (H.in_uses_cv != 0u) {
+        t = vec3<f32>(signal_to_cv(s.x), signal_to_cv(s.y), signal_to_cv(s.z));
+    }
+    let lin = vec3<f32>(tf_decode(H.in_curve, t.x), tf_decode(H.in_curve, t.y), tf_decode(H.in_curve, t.z));
+    return cct3_encode(mat_apply(H.in_m0, H.in_m1, H.in_m2, lin));
+}
+
+fn output_stage(cct: vec3<f32>) -> vec3<f32> {
+    let lin = mat_apply(H.out_m0, H.out_m1, H.out_m2, cct3_decode(cct));
+    return vec3<f32>(tf_encode(H.out_curve, lin.x), tf_encode(H.out_curve, lin.y), tf_encode(H.out_curve, lin.z));
+}
+
+// ---- splines --------------------------------------------------------------
+
+fn spline_len(o: u32) -> u32 {
+    return 1u + 3u * u32(P[o]);
+}
+
+fn spline_eval(o: u32, x: f32) -> f32 {
+    let n = u32(P[o]);
+    let xs = o + 1u;
+    let ys = xs + n;
+    let ms = ys + n;
+    if (x <= P[xs]) { return P[ys] + (x - P[xs]) * P[ms]; }
+    let l = n - 1u;
+    if (x >= P[xs + l]) { return P[ys + l] + (x - P[xs + l]) * P[ms + l]; }
+    var i = 0u;
+    loop {
+        if (i + 2u < n && x >= P[xs + i + 1u]) { i = i + 1u; } else { break; }
+    }
+    let x0 = P[xs + i];
+    let h = P[xs + i + 1u] - x0;
+    let t = (x - x0) / h;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    return h00 * P[ys + i] + h10 * h * P[ms + i] + h01 * P[ys + i + 1u] + h11 * h * P[ms + i + 1u];
+}
+
+// ---- operations -------------------------------------------------------------
+
+fn op_primaries(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let lin = mat_at(o, cct3_decode(x));
+    var y = cct3_encode(lin);
+    let off = v3_at(o + 9u);
+    let lift = v3_at(o + 12u);
+    let gain = v3_at(o + 15u);
+    let gexp = v3_at(o + 18u);
+    let contrast = P[o + 21u];
+    let pivot = P[o + 22u];
+    let sat = P[o + 23u];
+    let luma = v3_at(o + 24u);
+    let toe = v3_at(o + 27u);
+    for (var c = 0; c < 3; c = c + 1) {
+        var v = y[c] + off[c];
+        v = lift[c] + v * (gain[c] - lift[c]);
+        if (v > GAMMA_TOE) { v = fpow(v, gexp[c]); } else { v = v * toe[c]; }
+        v = (v - pivot) * contrast + pivot;
+        y[c] = v;
+    }
+    let l = dot3(y, luma);
+    return vec3<f32>(l + (y.x - l) * sat, l + (y.y - l) * sat, l + (y.z - l) * sat);
+}
+
+fn op_curves(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let m = o;
+    let r = m + spline_len(m);
+    let g = r + spline_len(r);
+    let b = g + spline_len(g);
+    return vec3<f32>(
+        spline_eval(r, spline_eval(m, x.x)),
+        spline_eval(g, spline_eval(m, x.y)),
+        spline_eval(b, spline_eval(m, x.z)));
+}
+
+fn hue_of(a: f32, b: f32) -> f32 {
+    let h = atan2(b, a) / TAU;
+    return select(h, h + 1.0, h < 0.0);
+}
+
+fn op_hue_curves(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let luma_w = v3_at(o);
+    let hvh = o + 3u;
+    let hvs = hvh + spline_len(hvh);
+    let lvs = hvs + spline_len(hvs);
+    let svs = lvs + spline_len(lvs);
+    let a = x.x - 0.5 * (x.y + x.z);
+    let b = SQRT3_2 * (x.y - x.z);
+    let hue = hue_of(a, b);
+    let sat = sqrt(a * a + b * b);
+    let luma = dot3(x, luma_w);
+    let angle = spline_eval(hvh, hue) * TAU;
+    let gain = max(1.0 + spline_eval(hvs, hue), 0.0)
+        * max(1.0 + spline_eval(lvs, luma), 0.0)
+        * max(1.0 + spline_eval(svs, sat), 0.0);
+    let s = sin(angle);
+    let c = cos(angle);
+    let a2 = (a * c - b * s) * gain;
+    let b2 = (a * s + b * c) * gain;
+    let m = (x.x + x.y + x.z) / 3.0;
+    let y = vec3<f32>(m + 2.0 * a2 / 3.0, m - a2 / 3.0 + b2 / SQRT3, m - a2 / 3.0 - b2 / SQRT3);
+    let d = luma - dot3(y, luma_w);
+    return vec3<f32>(y.x + d, y.y + d, y.z + d);
+}
+
+fn lut_at(d: u32, i: u32) -> vec3<f32> {
+    return v3_at(d + i * 3u);
+}
+
+fn lut_apply(o: u32, rgb: vec3<f32>) -> vec3<f32> {
+    let kind = u32(P[o]);
+    let size = u32(P[o + 1u]);
+    let dmin = v3_at(o + 3u);
+    let dmax = v3_at(o + 6u);
+    let d = o + 27u;
+    let s = f32(size - 1u);
+    let n2 = f32(size) - 2.0;
+    var p: vec3<f32>;
+    for (var c = 0; c < 3; c = c + 1) {
+        let t = (rgb[c] - dmin[c]) / (dmax[c] - dmin[c]);
+        p[c] = clamp(t, 0.0, 1.0) * s;
+    }
+    if (kind == 1u) {
+        var out: vec3<f32>;
+        for (var c = 0; c < 3; c = c + 1) {
+            let fi = min(floor(p[c]), n2);
+            let f = p[c] - fi;
+            let i = u32(fi);
+            let lo = P[d + i * 3u + u32(c)];
+            let hi = P[d + (i + 1u) * 3u + u32(c)];
+            out[c] = lo + (hi - lo) * f;
+        }
+        return out;
+    }
+    let fir = min(floor(p.x), n2);
+    let fig = min(floor(p.y), n2);
+    let fib = min(floor(p.z), n2);
+    let fr = p.x - fir;
+    let fg = p.y - fig;
+    let fb = p.z - fib;
+    let n = size;
+    let base = u32(fir) + u32(fig) * n + u32(fib) * n * n;
+    let sr = 1u;
+    let sg = n;
+    let sb = n * n;
+    let c000 = lut_at(d, base);
+    let c111 = lut_at(d, base + sr + sg + sb);
+    var w0: f32; var w1: f32; var w2: f32; var w3: f32;
+    var c1: vec3<f32>; var c2: vec3<f32>;
+    if (fr > fg) {
+        if (fg > fb) {
+            w0 = 1.0 - fr; w1 = fr - fg; w2 = fg - fb; w3 = fb;
+            c1 = lut_at(d, base + sr); c2 = lut_at(d, base + sr + sg);
+        } else if (fr > fb) {
+            w0 = 1.0 - fr; w1 = fr - fb; w2 = fb - fg; w3 = fg;
+            c1 = lut_at(d, base + sr); c2 = lut_at(d, base + sr + sb);
+        } else {
+            w0 = 1.0 - fb; w1 = fb - fr; w2 = fr - fg; w3 = fg;
+            c1 = lut_at(d, base + sb); c2 = lut_at(d, base + sr + sb);
+        }
+    } else if (fb > fg) {
+        w0 = 1.0 - fb; w1 = fb - fg; w2 = fg - fr; w3 = fr;
+        c1 = lut_at(d, base + sb); c2 = lut_at(d, base + sg + sb);
+    } else if (fb > fr) {
+        w0 = 1.0 - fg; w1 = fg - fb; w2 = fb - fr; w3 = fr;
+        c1 = lut_at(d, base + sg); c2 = lut_at(d, base + sg + sb);
+    } else {
+        w0 = 1.0 - fg; w1 = fg - fr; w2 = fr - fb; w3 = fb;
+        c1 = lut_at(d, base + sg); c2 = lut_at(d, base + sr + sg);
+    }
+    return vec3<f32>(
+        w0 * c000.x + w1 * c1.x + w2 * c2.x + w3 * c111.x,
+        w0 * c000.y + w1 * c1.y + w2 * c2.y + w3 * c111.y,
+        w0 * c000.z + w1 * c1.z + w2 * c2.z + w3 * c111.z);
+}
+
+fn op_lut(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let space = u32(P[o + 2u]);
+    if (space == 0u) { return lut_apply(o, x); }
+    let lin = mat_at(o + 9u, cct3_decode(x));
+    let dsp = vec3<f32>(spow(lin.x, 1.0 / 2.4), spow(lin.y, 1.0 / 2.4), spow(lin.z, 1.0 / 2.4));
+    let r = lut_apply(o, dsp);
+    let back = mat_at(o + 18u, vec3<f32>(spow(r.x, 2.4), spow(r.y, 2.4), spow(r.z, 2.4)));
+    return cct3_encode(back);
+}
+
+fn grade(cct: vec3<f32>) -> vec3<f32> {
+    var x = cct;
+    var layer_in = cct;
+    for (var i = 0u; i < H.op_count; i = i + 1u) {
+        let op = OPS[i];
+        switch op.x {
+            case 1u: { layer_in = x; }
+            case 2u: {
+                let t = P[op.y];
+                x = layer_in + (x - layer_in) * t;
+            }
+            case 3u: { x = op_primaries(op.y, x); }
+            case 4u: { x = op_curves(op.y, x); }
+            case 5u: { x = op_hue_curves(op.y, x); }
+            case 6u: { x = op_lut(op.y, x); }
+            default: {}
+        }
+    }
+    return x;
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= H.width || gid.y >= H.height) { return; }
+    let px = vec2<i32>(gid.xy);
+    let code = vec3<f32>(textureLoad(SRC, px, 0).xyz);
+    let s = mat_apply(H.dec_m0, H.dec_m1, H.dec_m2, code * H.dec_scale.xyz + H.dec_offset.xyz);
+    let cct = input_stage(s);
+    var graded = cct;
+    if ((H.flags & 4u) == 0u) { graded = grade(cct); }
+    var out: vec3<f32>;
+    if ((H.flags & 2u) != 0u) { out = graded; } else { out = output_stage(graded); }
+    textureStore(OUT, px, vec4<f32>(out, 1.0));
+    var disp = out;
+    if ((H.flags & 1u) != 0u || i32(gid.x) < H.wipe_x) { disp = output_stage(cct); }
+    textureStore(DISP, px, vec4<f32>(clamp(disp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}

@@ -3,6 +3,8 @@
 
 pub mod cpu;
 pub mod curve;
+pub mod fmath;
+pub mod frame;
 pub mod gamut;
 pub mod grade;
 pub mod lut;

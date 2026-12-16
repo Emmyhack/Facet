@@ -1,7 +1,7 @@
 //! Transfer functions (OETF / EOTF and camera log curves).
 //!
-//! Every function is written in f32 using only `log2`, `exp2`, `powf` and
-//! basic arithmetic, so the WGSL versions in facet_gpu are line-for-line
+//! Every function is written in f32 using only the portable `fmath::log2`,
+//! `fmath::exp2`, `fmath::pow` and basic arithmetic, so the WGSL versions in facet_gpu are line-for-line
 //! equivalent. `log10` and `ln` are expressed through `log2` on purpose.
 //!
 //! Signal convention: decoded video arrives "legal normalised", meaning 0.0 is
@@ -10,6 +10,7 @@
 //! LogC3, LogC4) convert the signal to code value / 1023 first; see
 //! [`TransferFn::uses_code_values`].
 
+use crate::fmath as fm;
 use serde::{Deserialize, Serialize};
 
 const LOG2_10: f32 = 3.321_928_1;
@@ -19,27 +20,27 @@ const LOG2_E: f32 = std::f32::consts::LOG2_E;
 
 #[inline]
 fn log10(x: f32) -> f32 {
-    x.log2() * LOG10_2
+    fm::log2(x) * LOG10_2
 }
 #[inline]
 fn pow10(x: f32) -> f32 {
-    (x * LOG2_10).exp2()
+    fm::exp2(x * LOG2_10)
 }
 #[inline]
 fn ln(x: f32) -> f32 {
-    x.log2() * LN_2
+    fm::log2(x) * LN_2
 }
 #[inline]
 fn exp(x: f32) -> f32 {
-    (x * LOG2_E).exp2()
+    fm::exp2(x * LOG2_E)
 }
 /// Sign-preserving power, so negative values round trip.
 #[inline]
 pub fn spow(x: f32, p: f32) -> f32 {
     if x < 0.0 {
-        -(-x).powf(p)
+        -fm::pow(-x, p)
     } else {
-        x.powf(p)
+        fm::pow(x, p)
     }
 }
 
@@ -143,13 +144,13 @@ impl TransferFn {
 
 pub fn srgb_decode(x: f32) -> f32 {
     let a = x.abs();
-    let y = if a <= 0.040_45 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) };
+    let y = if a <= 0.040_45 { a / 12.92 } else { fm::pow((a + 0.055) / 1.055, 2.4) };
     y.copysign(x)
 }
 
 pub fn srgb_encode(x: f32) -> f32 {
     let a = x.abs();
-    let y = if a <= 0.003_130_8 { a * 12.92 } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
+    let y = if a <= 0.003_130_8 { a * 12.92 } else { 1.055 * fm::pow(a, 1.0 / 2.4) - 0.055 };
     y.copysign(x)
 }
 
@@ -164,7 +165,7 @@ pub fn acescct_encode(x: f32) -> f32 {
     if x <= CCT_X_BRK {
         CCT_A * x + CCT_B
     } else {
-        (x.log2() + 9.72) / 17.52
+        (fm::log2(x) + 9.72) / 17.52
     }
 }
 
@@ -172,7 +173,7 @@ pub fn acescct_decode(y: f32) -> f32 {
     if y <= CCT_Y_BRK {
         (y - CCT_B) / CCT_A
     } else {
-        (y * 17.52 - 9.72).exp2().min(65504.0)
+        fm::exp2(y * 17.52 - 9.72).min(65504.0)
     }
 }
 
@@ -278,7 +279,7 @@ const LC4_T: f32 = -0.018_056_77;
 
 pub fn logc4_decode(x: f32) -> f32 {
     if x >= 0.0 {
-        ((14.0 * (x - LC4_C) / LC4_B + 6.0).exp2() - 64.0) / LC4_A
+        (fm::exp2(14.0 * (x - LC4_C) / LC4_B + 6.0) - 64.0) / LC4_A
     } else {
         x * LC4_S + LC4_T
     }
@@ -286,7 +287,7 @@ pub fn logc4_decode(x: f32) -> f32 {
 
 pub fn logc4_encode(y: f32) -> f32 {
     if y >= LC4_T {
-        ((LC4_A * y + 64.0).log2() - 6.0) / 14.0 * LC4_B + LC4_C
+        (fm::log2(LC4_A * y + 64.0) - 6.0) / 14.0 * LC4_B + LC4_C
     } else {
         (y - LC4_T) / LC4_S
     }
@@ -331,7 +332,7 @@ const AL_BETA: f32 = 0.693_369_45;
 pub fn apple_log_decode(p: f32) -> f32 {
     let pt = AL_C * (AL_RT - AL_R0) * (AL_RT - AL_R0);
     if p >= pt {
-        ((p - AL_BETA) / AL_G).exp2() - AL_B
+        fm::exp2((p - AL_BETA) / AL_G) - AL_B
     } else if p > 0.0 {
         (p / AL_C).sqrt() + AL_R0
     } else {
@@ -341,7 +342,7 @@ pub fn apple_log_decode(p: f32) -> f32 {
 
 pub fn apple_log_encode(x: f32) -> f32 {
     if x >= AL_RT {
-        AL_G * (x + AL_B).log2() + AL_BETA
+        AL_G * fm::log2(x + AL_B) + AL_BETA
     } else if x >= AL_R0 {
         AL_C * (x - AL_R0) * (x - AL_R0)
     } else {

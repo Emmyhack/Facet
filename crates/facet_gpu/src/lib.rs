@@ -1,14 +1,11 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Facet GPU pipeline (wgpu + WGSL). Every operation here has a CPU reference
+//! in facet_core / facet_colour and is tested against it (max error 1e-4).
+//! No UI code: Prism embeds this crate to render .facet grades.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod context;
+pub mod engine;
+pub mod program;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use context::{GpuContext, GpuError};
+pub use engine::{GpuSource, GradeEngine, SourceFormat, ViewOptions};
+pub use program::Program;

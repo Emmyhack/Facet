@@ -1,6 +1,17 @@
 [package]
 name = "facet_gpu"
-version = "0.1.0"
-edition = "2024"
+description = "Facet wgpu pipeline: WGSL implementation of every grade operation, matching facet_core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+facet_core.workspace = true
+facet_colour.workspace = true
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+thiserror.workspace = true
+
+[dev-dependencies]
+bytemuck = "1"
