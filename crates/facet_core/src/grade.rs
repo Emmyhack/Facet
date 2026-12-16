@@ -197,7 +197,7 @@ pub enum LutSpace {
 
 /// A LUT applied as an operation. The LUT is embedded so a grade is self contained.
 // TODO(v0.2): store large LUTs as project sidecar files instead of inline JSON.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LutOp {
     /// Where the LUT was imported from (informational).
     #[serde(default)]
@@ -205,4 +205,12 @@ pub struct LutOp {
     #[serde(default)]
     pub space: LutSpace,
     pub lut: Arc<Lut>,
+}
+
+impl PartialEq for LutOp {
+    /// Pointer comparison first: grades are compared every UI frame for undo,
+    /// and a 65^3 LUT is 800k floats.
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.space == other.space && (Arc::ptr_eq(&self.lut, &other.lut) || self.lut == other.lut)
+    }
 }

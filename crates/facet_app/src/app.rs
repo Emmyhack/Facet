@@ -1,0 +1,1033 @@
+//! The Facet application: viewer, scopes, layer stack, grading controls,
+//! transport, undo/redo, projects and export.
+
+use crate::export::{self, ExportJob, ExportRequest};
+use crate::widgets::{self, CurveStyle};
+use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use facet_colour::{InputTransform, OutputTransform, Pipeline};
+use facet_core::grade::*;
+use facet_core::lut::Lut;
+use facet_gpu::{GpuContext, GpuSource, GradeEngine, Program, ViewOptions};
+use facet_io::cache::FrameCache;
+use facet_io::encode::ExportCodec;
+use facet_io::reader::{ClipReader, Want};
+use facet_project::{ClipId, ClipMetadata, History, Project};
+use facet_scopes::gpu::{GpuScopes, ScopeKind};
+use facet_scopes::{ScopeLayout, HI, LO, SKIN_LINE_DEGREES};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Frame cache budget shared by all clips.
+const CACHE_BYTES: usize = 1 << 30;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurveTab {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HueTab {
+    HueHue,
+    HueSat,
+    LumaSat,
+    SatSat,
+}
+
+struct Viewer {
+    /// None = fit to window; otherwise image pixels per screen pixel.
+    zoom: Option<f32>,
+    pan: Vec2,
+    before: bool,
+    /// Split wipe position as a fraction of the width.
+    wipe: Option<f32>,
+}
+
+struct Transport {
+    position: f64,
+    /// Playback speed in multiples of real time; 0 = stopped, negative = reverse.
+    speed: i32,
+    looping: bool,
+}
+
+struct ExportDialog {
+    codec: ExportCodec,
+    open: bool,
+}
+
+pub struct FacetApp {
+    rs: egui_wgpu::RenderState,
+    gpu: Arc<GpuContext>,
+    engine: GradeEngine,
+    scopes: GpuScopes,
+    scope_tex: [egui::TextureId; 4],
+    display_tex: Option<(egui::TextureId, wgpu::Texture)>,
+    cache: Arc<Mutex<FrameCache>>,
+    project: Project,
+    project_path: Option<PathBuf>,
+    history: History<Project>,
+    clip: Option<ClipId>,
+    reader: Option<ClipReader>,
+    source: Option<GpuSource>,
+    uploaded: Option<(ClipId, u64)>,
+    last_program: Option<(Grade, InputTransform, OutputTransform)>,
+    last_view: Option<ViewOptions>,
+    needs_render: bool,
+    viewer: Viewer,
+    transport: Transport,
+    selected_layer: Option<u64>,
+    curve_tab: CurveTab,
+    hue_tab: HueTab,
+    show_scopes: [bool; 4],
+    status: String,
+    export_dialog: ExportDialog,
+    export_job: Option<ExportJob>,
+}
+
+impl FacetApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Result<FacetApp, Box<dyn std::error::Error + Send + Sync>> {
+        let rs = cc.wgpu_render_state.clone().ok_or("Facet needs the wgpu renderer")?;
+        let info = rs.adapter.get_info();
+        let gpu = GpuContext::from_device(rs.device.clone(), rs.queue.clone(), format!("{} ({:?})", info.name, info.backend));
+        let engine = GradeEngine::new(gpu.clone());
+        let scopes = GpuScopes::new(gpu.clone(), ScopeLayout::default());
+        let scope_tex = {
+            let mut r = rs.renderer.write();
+            [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram]
+                .map(|k| r.register_native_texture(&rs.device, &scopes.image(k).view, wgpu::FilterMode::Linear))
+        };
+        let mut style = (*cc.egui_ctx.global_style()).clone();
+        style.visuals = egui::Visuals::dark();
+        style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        cc.egui_ctx.set_global_style(style);
+        let mut app = FacetApp {
+            status: format!("GPU: {}", gpu.adapter_name),
+            rs,
+            gpu,
+            engine,
+            scopes,
+            scope_tex,
+            display_tex: None,
+            cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),
+            project: Project::default(),
+            project_path: None,
+            history: History::new(500),
+            clip: None,
+            reader: None,
+            source: None,
+            uploaded: None,
+            last_program: None,
+            last_view: None,
+            needs_render: true,
+            viewer: Viewer { zoom: None, pan: Vec2::ZERO, before: false, wipe: None },
+            transport: Transport { position: 0.0, speed: 0, looping: true },
+            selected_layer: None,
+            curve_tab: CurveTab::Master,
+            hue_tab: HueTab::HueHue,
+            show_scopes: [true, true, true, false],
+            export_dialog: ExportDialog { codec: ExportCodec::ProRes422Hq, open: false },
+            export_job: None,
+        };
+        if let Some(p) = open {
+            if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
+                app.open_project(&p);
+            } else {
+                app.import_clip(&p);
+            }
+        }
+        Ok(app)
+    }
+
+    // ---- project and clips ------------------------------------------------
+
+    fn current_clip(&self) -> Option<&facet_project::Clip> {
+        self.clip.and_then(|id| self.project.clip(id))
+    }
+
+    fn import_clip(&mut self, path: &Path) {
+        let info = match facet_io::decode::probe(path) {
+            Ok(i) => i,
+            Err(e) => {
+                self.status = format!("Could not open {}: {e}", path.display());
+                return;
+            }
+        };
+        let guess = if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exr")).unwrap_or(false) {
+            InputTransform::LinearRec709
+        } else if info.is_still {
+            InputTransform::Srgb
+        } else {
+            InputTransform::Rec709
+        };
+        let meta = ClipMetadata {
+            width: info.width,
+            height: info.height,
+            fps_num: info.fps_num,
+            fps_den: info.fps_den,
+            frame_count: info.frame_count,
+            codec: info.codec.clone(),
+            pixel_format: info.pixel_format.clone(),
+        };
+        // v0.1 grades a single clip: replace any existing clip.
+        // TODO(v0.2): clip strip with many clips.
+        let before = self.project.clone();
+        self.project.clips.clear();
+        self.project.grades.clear();
+        let id = self.project.add_clip(path.to_path_buf(), guess, meta);
+        self.history.record("Open clip", &before, &self.project);
+        self.select_clip(id);
+    }
+
+    fn select_clip(&mut self, id: ClipId) {
+        self.reader = None;
+        self.source = None;
+        self.uploaded = None;
+        self.clip = Some(id);
+        self.transport = Transport { position: 0.0, speed: 0, looping: self.transport.looping };
+        self.selected_layer = self.project.grade(id).and_then(|g| g.layers.first()).map(|l| l.id);
+        let Some(clip) = self.project.clip(id) else { return };
+        match ClipReader::open(&clip.path, id, self.cache.clone()) {
+            Ok(r) => {
+                let i = r.info();
+                self.status = format!("{}  {}x{}  {:.3} fps  {} frames  {}", clip.path.file_name().unwrap_or_default().to_string_lossy(), i.width, i.height, i.fps(), i.frame_count, i.codec);
+                self.reader = Some(r);
+            }
+            Err(e) => self.status = format!("Could not read {}: {e}", clip.path.display()),
+        }
+        self.needs_render = true;
+    }
+
+    fn open_project(&mut self, path: &Path) {
+        match Project::load(path) {
+            Ok(p) => {
+                self.project = p;
+                self.project_path = Some(path.to_path_buf());
+                self.history.clear();
+                if let Some(id) = self.project.clips.first().map(|c| c.id) {
+                    self.select_clip(id);
+                }
+                self.status = format!("Opened {}", path.display());
+            }
+            Err(e) => self.status = format!("Could not open project: {e}"),
+        }
+    }
+
+    fn save_project(&mut self, save_as: bool) {
+        let path = match (&self.project_path, save_as) {
+            (Some(p), false) => Some(p.clone()),
+            _ => rfd::FileDialog::new().add_filter("Facet project", &[facet_project::EXTENSION]).set_file_name("Untitled.facet").save_file(),
+        };
+        if let Some(path) = path {
+            if self.project.name == "Untitled" {
+                self.project.name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            }
+            match self.project.save(&path) {
+                Ok(()) => {
+                    self.status = format!("Saved {}", path.display());
+                    self.project_path = Some(path);
+                }
+                Err(e) => self.status = format!("Save failed: {e}"),
+            }
+        }
+    }
+
+    fn grade_mut(&mut self) -> Option<&mut Grade> {
+        let id = self.clip?;
+        Some(self.project.grade_mut(id))
+    }
+
+    fn add_layer(&mut self, ops: Vec<Operation>) {
+        let id = self.project.alloc_id();
+        let Some(g) = self.grade_mut() else { return };
+        let n = g.layers.len() + 1;
+        g.layers.push(Layer { id, name: format!("Layer {n}"), operations: ops, ..Default::default() });
+        self.selected_layer = Some(id);
+    }
+
+    fn import_lut(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).pick_file() else { return };
+        let lut = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lut::parse_cube(&t).map_err(|e| e.to_string())) {
+            Ok(l) => l,
+            Err(e) => {
+                self.status = format!("Could not read LUT: {e}");
+                return;
+            }
+        };
+        let op = Operation::Lut(LutOp { source: path.display().to_string(), space: LutSpace::Rec709, lut: Arc::new(lut) });
+        let sel = self.selected_layer;
+        let added = self.grade_mut().and_then(|g| g.layers.iter_mut().find(|l| Some(l.id) == sel)).map(|l| l.operations.push(op.clone())).is_some();
+        if !added {
+            self.add_layer(vec![op]);
+        }
+        self.status = format!("Imported {}", path.display());
+    }
+
+    fn export_lut(&mut self, size: u32) {
+        let Some(clip) = self.current_clip().cloned() else { return };
+        let grade = self.project.grade(clip.id).cloned().unwrap_or_default();
+        let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).set_file_name(format!("{stem}_{size}.cube")).save_file() else { return };
+        let title = format!("Facet {stem}: {} to {}", clip.input_transform.label(), self.project.output_transform.label());
+        let lut = export::bake_lut(clip.input_transform, &grade, self.project.output_transform, size, &title);
+        self.status = match std::fs::write(&path, lut.to_cube()) {
+            Ok(()) => format!("Wrote {size} point LUT to {}", path.display()),
+            Err(e) => format!("Could not write LUT: {e}"),
+        };
+    }
+
+    fn start_export(&mut self) {
+        let Some(clip) = self.current_clip().cloned() else { return };
+        let codec = self.export_dialog.codec;
+        let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(output) = rfd::FileDialog::new().add_filter(codec.label(), &[codec.extension()]).set_file_name(format!("{stem}_graded.{}", codec.extension())).save_file() else { return };
+        if output == clip.path {
+            self.status = "Refusing to overwrite the source clip".into();
+            return;
+        }
+        let req = ExportRequest {
+            source: clip.path.clone(),
+            output,
+            input: clip.input_transform,
+            grade: self.project.grade(clip.id).cloned().unwrap_or_default(),
+            transform: self.project.output_transform,
+            codec,
+            frame_count: clip.metadata.frame_count.max(1),
+        };
+        self.export_job = Some(export::start(self.gpu.clone(), req));
+        self.export_dialog.open = false;
+    }
+
+    // ---- rendering ----------------------------------------------------------
+
+    fn frame_count(&self) -> u64 {
+        self.reader.as_ref().map(|r| r.info().frame_count.max(1)).unwrap_or(1)
+    }
+
+    fn fps(&self) -> f64 {
+        self.reader.as_ref().map(|r| r.info().fps()).filter(|f| *f > 0.0).unwrap_or(24.0)
+    }
+
+    fn current_frame(&self) -> u64 {
+        (self.transport.position.max(0.0) as u64).min(self.frame_count() - 1)
+    }
+
+    /// Upload the wanted frame, rebuild the program if the grade changed, and
+    /// render the viewer and scopes when anything changed.
+    fn update_render(&mut self, display_width: u32) {
+        let (Some(clip_id), Some(reader)) = (self.clip, &self.reader) else { return };
+        let index = self.current_frame();
+        let playing = self.transport.speed != 0;
+        reader.request(Want { index, playing, reverse: self.transport.speed < 0 });
+        if self.uploaded != Some((clip_id, index)) {
+            if let Some(frame) = reader.get(index) {
+                self.source = Some(self.engine.upload(&frame, self.source.take()));
+                self.uploaded = Some((clip_id, index));
+                self.needs_render = true;
+            }
+        }
+        if let Some(e) = reader.last_error() {
+            self.status = e;
+        }
+        let Some(clip) = self.project.clip(clip_id) else { return };
+        let key = (self.project.grade(clip_id).cloned().unwrap_or_default(), clip.input_transform, self.project.output_transform);
+        if self.last_program.as_ref() != Some(&key) {
+            let cpu = Pipeline::new(key.1, &key.0, key.2);
+            self.engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+            self.last_program = Some(key);
+            self.needs_render = true;
+        }
+        let view = ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * display_width as f32) as u32), flags: 0 };
+        if self.last_view != Some(view) {
+            self.last_view = Some(view);
+            self.needs_render = true;
+        }
+        let Some(src) = &self.source else { return };
+        if !self.needs_render {
+            return;
+        }
+        self.needs_render = false;
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        self.engine.encode(&mut enc, src, &view);
+        let (w, h) = (src.width(), src.height());
+        let t = self.engine.targets().unwrap();
+        self.scopes.encode(&mut enc, &t.output_view, w, h);
+        self.gpu.queue.submit([enc.finish()]);
+        // (Re)register the display texture when the engine reallocated it.
+        let same = self.display_tex.as_ref().map(|(_, tex)| *tex == t.display).unwrap_or(false);
+        if !same {
+            let mut r = self.rs.renderer.write();
+            let id = match &self.display_tex {
+                Some((id, _)) => {
+                    r.update_egui_texture_from_wgpu_texture(&self.rs.device, &t.display_view, wgpu::FilterMode::Linear, *id);
+                    *id
+                }
+                None => r.register_native_texture(&self.rs.device, &t.display_view, wgpu::FilterMode::Linear),
+            };
+            self.display_tex = Some((id, t.display.clone()));
+        }
+    }
+
+    // ---- input --------------------------------------------------------------
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (undo, redo, space, j, k, l, left, right, home, end, b, w, f, one, s) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            (
+                cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
+                cmd && (i.modifiers.shift && i.key_pressed(Key::Z) || i.key_pressed(Key::Y)),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::J),
+                i.key_pressed(Key::K),
+                i.key_pressed(Key::L),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+                !cmd && i.key_pressed(Key::B),
+                !cmd && i.key_pressed(Key::W),
+                !cmd && i.key_pressed(Key::F),
+                !cmd && i.key_pressed(Key::Num1),
+                cmd && i.key_pressed(Key::S),
+            )
+        });
+        if undo {
+            if let Some(p) = self.history.undo(&self.project) {
+                self.restore(p);
+            }
+        }
+        if redo {
+            if let Some(p) = self.history.redo(&self.project) {
+                self.restore(p);
+            }
+        }
+        let last = (self.frame_count() - 1) as f64;
+        let t = &mut self.transport;
+        if space {
+            t.speed = if t.speed == 0 { 1 } else { 0 };
+        }
+        if k {
+            t.speed = 0;
+        }
+        if l {
+            t.speed = if t.speed <= 0 { 1 } else { (t.speed * 2).min(8) };
+        }
+        if j {
+            t.speed = if t.speed >= 0 { -1 } else { (t.speed * 2).max(-8) };
+        }
+        if left || right {
+            t.speed = 0;
+            t.position = (t.position.floor() + if right { 1.0 } else { -1.0 }).max(0.0);
+        }
+        if home {
+            t.position = 0.0;
+        }
+        if end {
+            t.position = last;
+        }
+        if b {
+            self.viewer.before = !self.viewer.before;
+        }
+        if w {
+            self.viewer.wipe = if self.viewer.wipe.is_some() { None } else { Some(0.5) };
+        }
+        if f {
+            self.viewer.zoom = None;
+            self.viewer.pan = Vec2::ZERO;
+        }
+        if one {
+            self.viewer.zoom = Some(1.0);
+            self.viewer.pan = Vec2::ZERO;
+        }
+        if s {
+            self.save_project(false);
+        }
+    }
+
+    fn restore(&mut self, p: Project) {
+        let clip_changed = self.clip.map(|id| p.clip(id).map(|c| &c.path) != self.project.clip(id).map(|c| &c.path)).unwrap_or(true);
+        self.project = p;
+        if clip_changed {
+            match self.project.clips.first().map(|c| c.id) {
+                Some(id) => self.select_clip(id),
+                None => {
+                    self.clip = None;
+                    self.reader = None;
+                    self.source = None;
+                }
+            }
+        }
+    }
+
+    fn advance_playback(&mut self, ctx: &egui::Context) {
+        if self.transport.speed == 0 {
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).min(0.1) as f64;
+        let n = self.frame_count() as f64;
+        let fps = self.fps();
+        let t = &mut self.transport;
+        t.position += dt * fps * t.speed as f64;
+        if t.position >= n {
+            if t.looping {
+                t.position %= n;
+            } else {
+                t.position = n - 1.0;
+                t.speed = 0;
+            }
+        } else if t.position < 0.0 {
+            if t.looping {
+                t.position += n;
+            } else {
+                t.position = 0.0;
+                t.speed = 0;
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+// ---- UI ------------------------------------------------------------------------
+
+impl eframe::App for FacetApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let before = self.project.clone();
+        self.handle_keys(&ctx);
+        self.advance_playback(&ctx);
+        // Dropped files: clips, stills, projects or LUTs.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+                Some(e) if e == facet_project::EXTENSION => self.open_project(&p),
+                _ => self.import_clip(&p),
+            }
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&self.status).small());
+                if let Some(job) = &self.export_job {
+                    match job.finished() {
+                        None => {
+                            ui.add(egui::ProgressBar::new(job.progress()).desired_width(200.0).text(format!("Exporting {}/{}", job.done.load(std::sync::atomic::Ordering::Relaxed), job.total)));
+                            if ui.small_button("Cancel").clicked() {
+                                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                        Some(r) => {
+                            self.status = match r {
+                                Ok(()) => format!("Exported {}", job.output.display()),
+                                Err(e) => format!("Export failed: {e}"),
+                            };
+                            self.export_job = None;
+                        }
+                    }
+                }
+            });
+        });
+        egui::Panel::bottom("controls").default_size(330.0).resizable(true).show(ui, |ui| self.controls(ui));
+        egui::Panel::right("scopes").default_size(440.0).resizable(true).show(ui, |ui| self.scopes_panel(ui));
+        egui::Panel::left("layers").default_size(270.0).resizable(true).show(ui, |ui| self.layers_panel(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(14))).show(ui, |ui| self.viewer_panel(ui));
+        self.export_window(&ctx);
+
+        // Undo bookkeeping: one step per discrete change, one per drag gesture.
+        let dragging = ctx.input(|i| i.pointer.any_down());
+        if self.project != before {
+            if dragging {
+                self.history.begin_gesture("Adjust", &before);
+            } else if self.history.in_gesture() {
+                self.history.end_gesture(&self.project);
+            } else {
+                self.history.record("Edit", &before, &self.project);
+            }
+        } else if !dragging && self.history.in_gesture() {
+            self.history.end_gesture(&self.project);
+        }
+        if self.transport.speed != 0 || self.uploaded.map(|u| u.1) != Some(self.current_frame()) {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl FacetApp {
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Open clip or still…").clicked() {
+                    let mut exts: Vec<&str> = facet_io::VIDEO_EXTENSIONS.to_vec();
+                    exts.extend(facet_io::STILL_EXTENSIONS);
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Media", &exts).pick_file() {
+                        self.import_clip(&p);
+                    }
+                }
+                if ui.button("Open project…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Facet project", &[facet_project::EXTENSION]).pick_file() {
+                        self.open_project(&p);
+                    }
+                }
+                ui.separator();
+                if ui.button("Save project   ⌘S").clicked() {
+                    self.save_project(false);
+                }
+                if ui.button("Save project as…").clicked() {
+                    self.save_project(true);
+                }
+                ui.separator();
+                let has_clip = self.clip.is_some();
+                if ui.add_enabled(has_clip, egui::Button::new("Import LUT as layer…")).clicked() {
+                    self.import_lut();
+                }
+                if ui.add_enabled(has_clip, egui::Button::new("Export grade as 33 point .cube…")).clicked() {
+                    self.export_lut(33);
+                }
+                if ui.add_enabled(has_clip, egui::Button::new("Export grade as 65 point .cube…")).clicked() {
+                    self.export_lut(65);
+                }
+                ui.separator();
+                if ui.add_enabled(has_clip && self.export_job.is_none(), egui::Button::new("Export video…")).clicked() {
+                    self.export_dialog.open = true;
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                let undo = self.history.undo_label().map(|l| format!("Undo {l}   ⌘Z")).unwrap_or("Undo".into());
+                if ui.add_enabled(self.history.undo_label().is_some(), egui::Button::new(undo)).clicked() {
+                    if let Some(p) = self.history.undo(&self.project) {
+                        self.restore(p);
+                    }
+                }
+                let redo = self.history.redo_label().map(|l| format!("Redo {l}   ⇧⌘Z")).unwrap_or("Redo".into());
+                if ui.add_enabled(self.history.redo_label().is_some(), egui::Button::new(redo)).clicked() {
+                    if let Some(p) = self.history.redo(&self.project) {
+                        self.restore(p);
+                    }
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.checkbox(&mut self.viewer.before, "Before (B)");
+                let mut wipe = self.viewer.wipe.is_some();
+                if ui.checkbox(&mut wipe, "Split wipe (W)").changed() {
+                    self.viewer.wipe = wipe.then_some(0.5);
+                }
+                if ui.button("Fit (F)").clicked() {
+                    self.viewer.zoom = None;
+                    self.viewer.pan = Vec2::ZERO;
+                }
+                if ui.button("100% (1)").clicked() {
+                    self.viewer.zoom = Some(1.0);
+                    self.viewer.pan = Vec2::ZERO;
+                }
+                ui.separator();
+                for (i, name) in ["Waveform", "RGB parade", "Vectorscope", "Histogram"].iter().enumerate() {
+                    ui.checkbox(&mut self.show_scopes[i], *name);
+                }
+            });
+        });
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export_dialog.open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("Export video").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(format!("Output transform baked in: {}", self.project.output_transform.label()));
+            egui::ComboBox::from_label("Codec").selected_text(self.export_dialog.codec.label()).show_ui(ui, |ui| {
+                for c in ExportCodec::ALL {
+                    ui.selectable_value(&mut self.export_dialog.codec, c, c.label());
+                }
+            });
+            go = ui.button("Choose file and export…").clicked();
+        });
+        self.export_dialog.open = open;
+        if go {
+            self.start_export();
+        }
+    }
+
+    fn layers_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            widgets::section(ui, "Clip");
+            let Some(clip_id) = self.clip else {
+                ui.label("Open a clip with File > Open, or drop one on the window.");
+                return;
+            };
+            let Some(clip) = self.project.clip_mut(clip_id) else { return };
+            ui.label(egui::RichText::new(clip.path.file_name().unwrap_or_default().to_string_lossy()).strong());
+            let m = &clip.metadata;
+            ui.label(egui::RichText::new(format!("{}x{}  {}  {}", m.width, m.height, m.codec, m.pixel_format)).small().weak());
+            egui::ComboBox::from_label("Input").width(190.0).selected_text(clip.input_transform.label()).show_ui(ui, |ui| {
+                for t in InputTransform::ALL {
+                    ui.selectable_value(&mut clip.input_transform, t, t.label());
+                }
+            });
+            let out = &mut self.project.output_transform;
+            egui::ComboBox::from_label("Output").width(190.0).selected_text(out.label()).show_ui(ui, |ui| {
+                for t in OutputTransform::ALL {
+                    ui.selectable_value(out, t, t.label());
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                widgets::section(ui, "Layers");
+                if ui.button("+ Layer").on_hover_text("Add a layer with primaries").clicked() {
+                    self.add_layer(vec![Operation::Primaries(Primaries::default())]);
+                }
+            });
+            let selected = self.selected_layer;
+            let mut select = None;
+            let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
+            let grade = self.project.grade_mut(clip_id);
+            let n = grade.layers.len();
+            // Top of the list is the last layer applied.
+            for i in (0..n).rev() {
+                let layer = &mut grade.layers[i];
+                ui.push_id(layer.id, |ui| {
+                    egui::Frame::group(ui.style()).fill(if selected == Some(layer.id) { Color32::from_gray(45) } else { Color32::from_gray(30) }).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut layer.enabled, "");
+                            if ui.selectable_label(selected == Some(layer.id), &layer.name).clicked() {
+                                select = Some(layer.id);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("✕").on_hover_text("Remove layer").clicked() {
+                                    action = Some((i, 0));
+                                }
+                                if ui.add_enabled(i > 0, egui::Button::new("↓").small()).on_hover_text("Apply earlier").clicked() {
+                                    action = Some((i, -1));
+                                }
+                                if ui.add_enabled(i + 1 < n, egui::Button::new("↑").small()).on_hover_text("Apply later").clicked() {
+                                    action = Some((i, 1));
+                                }
+                            });
+                        });
+                        ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("opacity"));
+                        let ops: Vec<&str> = layer.operations.iter().map(|o| o.name()).collect();
+                        ui.label(egui::RichText::new(if ops.is_empty() { "empty".to_string() } else { ops.join(" · ") }).small().weak());
+                    });
+                });
+            }
+            if let Some((i, a)) = action {
+                match a {
+                    0 => {
+                        grade.layers.remove(i);
+                    }
+                    -1 => grade.layers.swap(i, i - 1),
+                    _ => grade.layers.swap(i, i + 1),
+                }
+            }
+            if let Some(s) = select {
+                self.selected_layer = Some(s);
+            }
+        });
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        self.transport_bar(ui);
+        ui.separator();
+        let Some(clip_id) = self.clip else { return };
+        let Some(layer_id) = self.selected_layer else {
+            ui.label("Select or add a layer to grade.");
+            return;
+        };
+        let mut import_lut = false;
+        let (curve_tab, hue_tab) = (&mut self.curve_tab, &mut self.hue_tab);
+        let grade = self.project.grade_mut(clip_id);
+        let Some(layer) = grade.layers.iter_mut().find(|l| l.id == layer_id) else { return };
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut layer.name).desired_width(140.0));
+            ui.label("Add:");
+            if ui.button("Primaries").clicked() {
+                layer.operations.push(Operation::Primaries(Primaries::default()));
+            }
+            if ui.button("Curves").clicked() {
+                layer.operations.push(Operation::Curves(Curves::default()));
+            }
+            if ui.button("Hue curves").clicked() {
+                layer.operations.push(Operation::HueCurves(HueCurves::default()));
+            }
+            if ui.button("LUT…").clicked() {
+                import_lut = true;
+            }
+        });
+        let mut remove = None;
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                for (k, op) in layer.operations.iter_mut().enumerate() {
+                    ui.push_id(k, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(op.name()).strong());
+                                    if ui.small_button("Reset").clicked() {
+                                        reset_op(op);
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        remove = Some(k);
+                                    }
+                                });
+                                match op {
+                                    Operation::Primaries(p) => primaries_ui(ui, p),
+                                    Operation::Curves(c) => curves_ui(ui, c, curve_tab),
+                                    Operation::HueCurves(h) => hue_curves_ui(ui, h, hue_tab),
+                                    Operation::Lut(l) => {
+                                        ui.label(format!("{} ({} {:?})", Path::new(&l.source).file_name().unwrap_or_default().to_string_lossy(), l.lut.size, l.lut.kind));
+                                        egui::ComboBox::from_label("LUT space").selected_text(match l.space {
+                                            LutSpace::Working => "ACEScct",
+                                            LutSpace::Rec709 => "Rec.709 gamma 2.4",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
+                                            ui.selectable_value(&mut l.space, LutSpace::Working, "ACEScct");
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        });
+        if let Some(k) = remove {
+            layer.operations.remove(k);
+        }
+        if import_lut {
+            self.import_lut();
+        }
+    }
+
+    fn transport_bar(&mut self, ui: &mut egui::Ui) {
+        let n = self.frame_count();
+        let fps = self.fps();
+        let cur = self.current_frame();
+        ui.horizontal(|ui| {
+            let t = &mut self.transport;
+            if ui.button("⏮").clicked() {
+                t.position = 0.0;
+            }
+            if ui.button("◀").on_hover_text("Play reverse (J)").clicked() {
+                t.speed = -1;
+            }
+            if ui.button(if t.speed == 0 { "▶" } else { "⏸" }).on_hover_text("Play / pause (Space, L / K)").clicked() {
+                t.speed = if t.speed == 0 { 1 } else { 0 };
+            }
+            if ui.button("⏭").clicked() {
+                t.position = (n - 1) as f64;
+            }
+            ui.checkbox(&mut t.looping, "Loop");
+            let mut f = cur as f64;
+            let width = (ui.available_width() - 260.0).max(100.0);
+            ui.spacing_mut().slider_width = width;
+            if ui.add(egui::Slider::new(&mut f, 0.0..=(n.saturating_sub(1)) as f64).step_by(1.0).show_value(false)).changed() {
+                t.position = f;
+                t.speed = 0;
+            }
+            let secs = cur as f64 / fps;
+            let fr = (fps.round() as u64).max(1);
+            ui.monospace(format!("{:02}:{:02}:{:02}:{:02}  {}/{}", (secs / 3600.0) as u64, (secs / 60.0) as u64 % 60, secs as u64 % 60, cur % fr, cur + 1, n));
+            if t.speed != 0 && t.speed.abs() != 1 {
+                ui.label(format!("{}x", t.speed));
+            }
+        });
+    }
+
+    fn viewer_panel(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_rect_before_wrap();
+        let (dw, dh) = self.source.as_ref().map(|s| (s.width(), s.height())).unwrap_or((1920, 1080));
+        self.update_render(dw);
+        let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+        let Some((tex, _)) = &self.display_tex else {
+            ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, "Drop a clip here", egui::FontId::proportional(18.0), Color32::GRAY);
+            return;
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let img = Vec2::new(dw as f32, dh as f32);
+        let fit = (avail.width() / img.x).min(avail.height() / img.y);
+        let scale = self.viewer.zoom.map(|z| z / ppp).unwrap_or(fit);
+        // Zoom about the cursor with the scroll wheel (or pinch).
+        let zoom_delta = ui.input(|i| i.zoom_delta() * (1.0 + i.smooth_scroll_delta.y * 0.002));
+        if resp.hovered() && (zoom_delta - 1.0).abs() > 1e-4 {
+            let new = (scale * zoom_delta).clamp(0.02, 32.0);
+            if let Some(p) = resp.hover_pos() {
+                let rel = p - (avail.center() + self.viewer.pan);
+                self.viewer.pan += rel - rel * (new / scale);
+            }
+            self.viewer.zoom = Some(new * ppp);
+        }
+        let scale = self.viewer.zoom.map(|z| z / ppp).unwrap_or(fit);
+        let rect = Rect::from_center_size(avail.center() + self.viewer.pan, img * scale);
+        let p = ui.painter_at(avail);
+        p.image(*tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        // Split wipe handle; otherwise dragging pans.
+        let wipe_id = resp.id.with("wipe_drag");
+        if let Some(w) = self.viewer.wipe {
+            let x = rect.left() + w * rect.width();
+            let near = resp.hover_pos().map(|h| (h.x - x).abs() < 8.0).unwrap_or(false);
+            if resp.dragged() && (near || ui.data(|d| d.get_temp::<bool>(wipe_id).unwrap_or(false))) {
+                ui.data_mut(|d| d.insert_temp(wipe_id, true));
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    self.viewer.wipe = Some(((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+                }
+            } else if resp.dragged() {
+                self.viewer.pan += resp.drag_delta();
+            }
+            if resp.drag_stopped() {
+                ui.data_mut(|d| d.insert_temp(wipe_id, false));
+            }
+            p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.5, Color32::from_white_alpha(200)));
+            p.text(Pos2::new(x - 6.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, "before", egui::FontId::proportional(12.0), Color32::from_white_alpha(180));
+            p.text(Pos2::new(x + 6.0, rect.top() + 6.0), egui::Align2::LEFT_TOP, "after", egui::FontId::proportional(12.0), Color32::from_white_alpha(180));
+        } else if resp.dragged() {
+            self.viewer.pan += resp.drag_delta();
+        }
+        if resp.double_clicked() {
+            self.viewer.zoom = None;
+            self.viewer.pan = Vec2::ZERO;
+        }
+        let label = match (self.viewer.before, self.viewer.zoom) {
+            (true, _) => "BEFORE".to_string(),
+            (false, Some(z)) => format!("{:.0}%", z * 100.0),
+            (false, None) => "Fit".to_string(),
+        };
+        p.text(avail.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(12.0), Color32::from_white_alpha(160));
+    }
+
+    fn scopes_panel(&mut self, ui: &mut egui::Ui) {
+        let layout = self.scopes.layout();
+        let width = ui.available_width();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let kinds = [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram];
+            for (i, kind) in kinds.iter().enumerate() {
+                if !self.show_scopes[i] {
+                    continue;
+                }
+                let (w, h) = match kind {
+                    ScopeKind::Waveform | ScopeKind::Parade => (width, width * 0.5),
+                    ScopeKind::Vectorscope => (width.min(360.0), width.min(360.0)),
+                    ScopeKind::Histogram => (width, width * 0.35),
+                };
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let p = ui.painter_at(rect);
+                p.rect_filled(rect, 0.0, Color32::BLACK);
+                p.image(self.scope_tex[i], rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let g = Stroke::new(1.0, Color32::from_rgba_unmultiplied(200, 170, 90, 70));
+                let txt = |pos: Pos2, s: &str| p.text(pos, egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(10.0), Color32::from_rgba_unmultiplied(220, 190, 110, 150));
+                match kind {
+                    ScopeKind::Waveform | ScopeKind::Parade => {
+                        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                            let y = rect.bottom() - (v - LO) / (HI - LO) * rect.height();
+                            p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], g);
+                            txt(Pos2::new(rect.left() + 3.0, y - 6.0), &format!("{}", (v * 100.0) as i32));
+                        }
+                        if *kind == ScopeKind::Parade {
+                            for k in 1..3 {
+                                let x = rect.left() + rect.width() * k as f32 / 3.0;
+                                p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], g);
+                            }
+                        }
+                    }
+                    ScopeKind::Vectorscope => {
+                        let c = rect.center();
+                        let r = rect.width() / (layout.vec_n as f32 / layout.vec_scale()); // radius of chroma 0.5
+                        let to = |cb: f32, cr: f32| c + Vec2::new(cb, -cr) * (rect.width());
+                        p.circle_stroke(c, r * 0.5 * 0.75 * 2.0 * 0.5, g);
+                        p.line_segment([Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)], g);
+                        p.line_segment([Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())], g);
+                        // 75% bar targets.
+                        let m = facet_core::frame::YuvMatrix::Bt709.to_ycbcr().0;
+                        for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("Yl", [0.75, 0.75, 0.0]), ("G", [0.0, 0.75, 0.0]), ("Cy", [0.0, 0.75, 0.75]), ("B", [0.0, 0.0, 0.75]), ("Mg", [0.75, 0.0, 0.75])] {
+                            let cb = m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2];
+                            let cr = m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2];
+                            let pt = to(cb, cr);
+                            p.rect_stroke(Rect::from_center_size(pt, Vec2::splat(8.0)), 0.0, g, StrokeKind::Middle);
+                            txt(pt + Vec2::new(6.0, -8.0), name);
+                        }
+                        // Skin tone line.
+                        let a = SKIN_LINE_DEGREES.to_radians();
+                        let end = c + Vec2::new(a.cos(), -a.sin()) * rect.width() * 0.5;
+                        p.line_segment([c, end], Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 170, 120, 140)));
+                        txt(end + Vec2::new(4.0, 6.0), "skin");
+                    }
+                    ScopeKind::Histogram => {}
+                }
+                ui.add_space(6.0);
+            }
+        });
+    }
+}
+
+fn reset_op(op: &mut Operation) {
+    match op {
+        Operation::Primaries(p) => *p = Primaries::default(),
+        Operation::Curves(c) => *c = Curves::default(),
+        Operation::HueCurves(h) => *h = HueCurves::default(),
+        Operation::Lut(_) => {}
+    }
+}
+
+fn primaries_ui(ui: &mut egui::Ui, p: &mut Primaries) {
+    ui.horizontal_top(|ui| {
+        widgets::colour_wheel(ui, "Lift", &mut p.lift, 0.15, -0.3..=0.3);
+        widgets::colour_wheel(ui, "Gamma", &mut p.gamma, 0.3, -1.5..=1.5);
+        widgets::colour_wheel(ui, "Gain", &mut p.gain, 0.4, -1.0..=2.0);
+        widgets::colour_wheel(ui, "Offset", &mut p.offset, 0.1, -0.3..=0.3);
+        ui.vertical(|ui| {
+            let slider = |ui: &mut egui::Ui, v: &mut f32, r: std::ops::RangeInclusive<f32>, name: &str, default: f32| {
+                let resp = ui.add(egui::Slider::new(v, r).text(name));
+                if resp.double_clicked() {
+                    *v = default;
+                }
+            };
+            slider(ui, &mut p.exposure, -4.0..=4.0, "exposure (stops)", 0.0);
+            slider(ui, &mut p.temperature, 2000.0..=15000.0, "temperature (K)", 6500.0);
+            slider(ui, &mut p.tint, -100.0..=100.0, "tint", 0.0);
+            slider(ui, &mut p.contrast, 0.0..=3.0, "contrast", 1.0);
+            slider(ui, &mut p.pivot, 0.1..=0.8, "pivot", default_pivot());
+            slider(ui, &mut p.saturation, 0.0..=3.0, "saturation", 1.0);
+            ui.label(egui::RichText::new("Double click a control to reset it").small().weak());
+        });
+    });
+}
+
+fn curves_ui(ui: &mut egui::Ui, c: &mut Curves, tab: &mut CurveTab) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(tab, CurveTab::Master, "Master");
+        ui.selectable_value(tab, CurveTab::Red, "R");
+        ui.selectable_value(tab, CurveTab::Green, "G");
+        ui.selectable_value(tab, CurveTab::Blue, "B");
+    });
+    let (points, colour) = match tab {
+        CurveTab::Master => (&mut c.master, Color32::from_gray(230)),
+        CurveTab::Red => (&mut c.red, Color32::from_rgb(240, 90, 80)),
+        CurveTab::Green => (&mut c.green, Color32::from_rgb(90, 220, 110)),
+        CurveTab::Blue => (&mut c.blue, Color32::from_rgb(100, 140, 255)),
+    };
+    let style = CurveStyle { colour, y_range: (0.0, 1.0), periodic: false, background: None, empty_identity: true };
+    let id = ui.scope_id().with(("curve", *tab as u8));
+    widgets::curve_editor(ui, id, points, Vec2::splat(220.0), &style);
+}
+
+fn hue_curves_ui(ui: &mut egui::Ui, h: &mut HueCurves, tab: &mut HueTab) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(tab, HueTab::HueHue, "Hue vs Hue");
+        ui.selectable_value(tab, HueTab::HueSat, "Hue vs Sat");
+        ui.selectable_value(tab, HueTab::LumaSat, "Luma vs Sat");
+        ui.selectable_value(tab, HueTab::SatSat, "Sat vs Sat");
+    });
+    let (points, style) = match tab {
+        HueTab::HueHue => (&mut h.hue_vs_hue, CurveStyle { colour: Color32::WHITE, y_range: (-0.25, 0.25), periodic: true, background: Some(widgets::hue_colour), empty_identity: false }),
+        HueTab::HueSat => (&mut h.hue_vs_sat, CurveStyle { colour: Color32::WHITE, y_range: (-1.0, 1.0), periodic: true, background: Some(widgets::hue_colour), empty_identity: false }),
+        HueTab::LumaSat => (&mut h.luma_vs_sat, CurveStyle { colour: Color32::WHITE, y_range: (-1.0, 1.0), periodic: false, background: Some(widgets::grey_ramp), empty_identity: false }),
+        HueTab::SatSat => (&mut h.sat_vs_sat, CurveStyle { colour: Color32::WHITE, y_range: (-1.0, 1.0), periodic: false, background: Some(widgets::grey_ramp), empty_identity: false }),
+    };
+    let id = ui.scope_id().with(("hue", *tab as u8));
+    widgets::curve_editor(ui, id, points, Vec2::new(320.0, 200.0), &style);
+}
