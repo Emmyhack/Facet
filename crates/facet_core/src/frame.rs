@@ -98,6 +98,16 @@ impl SignalDecode {
         }
     }
 
+    /// YUV codes of `bits` depth stored left aligned in 16 bits (`code << (16 - bits)`).
+    pub fn yuv16(bits: u32, matrix: YuvMatrix, limited: bool) -> SignalDecode {
+        let mut d = SignalDecode::yuv(bits, matrix, limited);
+        let k = 1.0 / (1u32 << (16 - bits)) as f32;
+        for s in &mut d.scale {
+            *s *= k;
+        }
+        d
+    }
+
     #[inline]
     pub fn apply(&self, code: Rgb) -> Rgb {
         self.matrix.apply([

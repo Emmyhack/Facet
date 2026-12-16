@@ -328,6 +328,7 @@ dependencies = [
 name = "facet_io"
 version = "0.1.0"
 dependencies = [
+ "facet_colour",
  "facet_core",
  "ffmpeg-next",
  "image",

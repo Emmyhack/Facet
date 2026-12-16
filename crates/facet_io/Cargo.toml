@@ -11,3 +11,6 @@ ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", 
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "exr"] }
 thiserror.workspace = true
 rayon = "1"
+
+[dev-dependencies]
+facet_colour.workspace = true
