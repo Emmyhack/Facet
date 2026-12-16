@@ -13,6 +13,11 @@ version = "0.1.0"
 [[package]]
 name = "facet_colour"
 version = "0.1.0"
+dependencies = [
+ "facet_core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "facet_core"
