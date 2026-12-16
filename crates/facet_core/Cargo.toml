@@ -1,0 +1,13 @@
+[package]
+name = "facet_core"
+description = "Facet colour maths, grade data model and CPU reference implementation of every operation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
