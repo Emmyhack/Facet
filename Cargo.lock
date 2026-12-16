@@ -206,6 +206,13 @@ version = "0.1.0"
 [[package]]
 name = "facet_scopes"
 version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "facet_colour",
+ "facet_core",
+ "facet_gpu",
+ "wgpu",
+]
 
 [[package]]
 name = "foldhash"

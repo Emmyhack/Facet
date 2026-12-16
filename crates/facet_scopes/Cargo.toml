@@ -1,6 +1,15 @@
 [package]
 name = "facet_scopes"
-version = "0.1.0"
-edition = "2024"
+description = "Facet scopes: waveform, RGB parade, vectorscope and histogram (GPU compute with CPU reference)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
+facet_core.workspace = true
+facet_gpu.workspace = true
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+facet_colour.workspace = true
