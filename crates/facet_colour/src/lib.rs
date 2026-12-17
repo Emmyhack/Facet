@@ -7,8 +7,9 @@
 pub mod metrics;
 
 use facet_core::gamut::{self, Chromaticities};
-use facet_core::math::{Rgb, M3};
-use facet_core::transfer::{acescct_decode, acescct_encode, TransferFn};
+use facet_core::math::{Mat3, Rgb, M3};
+use std::sync::Arc;
+use facet_core::transfer::{acescct_decode, acescct_encode, SampledCurves, TransferFn};
 use facet_core::{Grade, PreparedGrade};
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +30,14 @@ pub enum InputTransform {
     LogC4Awg4,
     BmdFilmGen5,
     AppleLog,
+    /// The ICC profile embedded in a still image. Resolved with
+    /// [`InputTransform::prepare_with`]; without a profile it falls back to sRGB.
+    IccProfile,
 }
 
 impl InputTransform {
+    /// The camera and display transforms (everything but [`InputTransform::IccProfile`],
+    /// which is only offered for stills that carry a profile).
     pub const ALL: [InputTransform; 12] = [
         InputTransform::Rec709,
         InputTransform::Srgb,
@@ -61,13 +67,14 @@ impl InputTransform {
             InputTransform::LogC4Awg4 => "ARRI LogC4 / AWG4",
             InputTransform::BmdFilmGen5 => "Blackmagic Film Gen 5",
             InputTransform::AppleLog => "Apple Log / Rec.2020",
+            InputTransform::IccProfile => "Embedded ICC profile",
         }
     }
 
     pub fn curve(self) -> TransferFn {
         match self {
             InputTransform::Rec709 => TransferFn::Gamma24,
-            InputTransform::Srgb => TransferFn::Srgb,
+            InputTransform::Srgb | InputTransform::IccProfile => TransferFn::Srgb,
             InputTransform::LinearRec709 | InputTransform::AcesCg => TransferFn::Linear,
             InputTransform::SLog3SGamut3Cine | InputTransform::SLog3SGamut3 => TransferFn::SLog3,
             InputTransform::VLogVGamut => TransferFn::VLog,
@@ -81,7 +88,7 @@ impl InputTransform {
 
     pub fn gamut(self) -> Chromaticities {
         match self {
-            InputTransform::Rec709 | InputTransform::Srgb | InputTransform::LinearRec709 => gamut::REC709,
+            InputTransform::Rec709 | InputTransform::Srgb | InputTransform::LinearRec709 | InputTransform::IccProfile => gamut::REC709,
             InputTransform::AcesCg => gamut::AP1,
             InputTransform::SLog3SGamut3Cine => gamut::S_GAMUT3_CINE,
             InputTransform::SLog3SGamut3 => gamut::S_GAMUT3,
@@ -95,7 +102,41 @@ impl InputTransform {
     }
 
     pub fn prepare(self) -> InputStage {
-        InputStage { curve: self.curve(), to_ap1: gamut::conversion(&self.gamut(), &gamut::AP1).to_f32() }
+        InputStage { curve: self.curve(), to_ap1: gamut::conversion(&self.gamut(), &gamut::AP1).to_f32(), table: None }
+    }
+
+    /// Like [`InputTransform::prepare`], using `icc` for [`InputTransform::IccProfile`].
+    pub fn prepare_with(self, icc: Option<&IccInput>) -> InputStage {
+        match (self, icc) {
+            (InputTransform::IccProfile, Some(icc)) => icc.prepare(),
+            _ => self.prepare(),
+        }
+    }
+}
+
+/// ICC profile white (the PCS illuminant, D50) as xy.
+pub const ICC_D50: (f64, f64) = (0.9642 / (0.9642 + 1.0 + 0.8249), 1.0 / (0.9642 + 1.0 + 0.8249));
+
+/// A matrix/TRC ICC input profile reduced to what the pipeline needs: three
+/// tone curves (encoded value to linear) and the matrix from linear device RGB
+/// to the D50 profile connection space. facet_image builds this from the file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IccInput {
+    pub description: String,
+    pub curves: Arc<SampledCurves>,
+    pub to_xyz_d50: Mat3,
+}
+
+impl IccInput {
+    /// Device RGB -> XYZ (D50) -> Bradford to the ACES white -> AP1. This is the
+    /// ICC relative colorimetric intent: the profile white maps to the AP1 white.
+    pub fn to_ap1(&self) -> Mat3 {
+        let xyz_to_ap1 = gamut::rgb_to_xyz(&gamut::AP1).inverse();
+        xyz_to_ap1.mul(&gamut::bradford(ICC_D50, gamut::ACES_WHITE)).mul(&self.to_xyz_d50)
+    }
+
+    pub fn prepare(&self) -> InputStage {
+        InputStage { curve: TransferFn::Linear, to_ap1: self.to_ap1().to_f32(), table: Some(self.curves.clone()) }
     }
 }
 
@@ -133,15 +174,20 @@ impl OutputTransform {
 }
 
 /// Prepared input transform: signal -> linear -> AP1 -> ACEScct.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InputStage {
     pub curve: TransferFn,
     pub to_ap1: M3,
+    /// Sampled curves (ICC TRCs). When present they replace `curve`.
+    pub table: Option<Arc<SampledCurves>>,
 }
 
 impl InputStage {
     pub fn apply(&self, s: Rgb) -> Rgb {
-        let lin = [self.curve.signal_to_linear(s[0]), self.curve.signal_to_linear(s[1]), self.curve.signal_to_linear(s[2])];
+        let lin = match &self.table {
+            Some(t) => [t.eval(0, s[0]), t.eval(1, s[1]), t.eval(2, s[2])],
+            None => [self.curve.signal_to_linear(s[0]), self.curve.signal_to_linear(s[1]), self.curve.signal_to_linear(s[2])],
+        };
         let ap1 = self.to_ap1.apply(lin);
         [acescct_encode(ap1[0]), acescct_encode(ap1[1]), acescct_encode(ap1[2])]
     }
@@ -175,7 +221,11 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(input: InputTransform, grade: &Grade, output: OutputTransform) -> Pipeline {
-        Pipeline { input: input.prepare(), grade: PreparedGrade::new(grade), output: output.prepare() }
+        Pipeline::with_input(input.prepare(), grade, output)
+    }
+
+    pub fn with_input(input: InputStage, grade: &Grade, output: OutputTransform) -> Pipeline {
+        Pipeline { input, grade: PreparedGrade::new(grade), output: output.prepare() }
     }
 
     pub fn process(&self, signal: Rgb) -> Rgb {

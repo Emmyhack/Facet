@@ -51,6 +51,9 @@ pub const AWG3: Chromaticities =
 pub const AWG4: Chromaticities =
     Chromaticities { r: (0.7347, 0.2653), g: (0.1424, 0.8576), b: (0.0991, -0.0308), w: D65 };
 /// Blackmagic Wide Gamut (Gen 5).
+pub const DISPLAY_P3: Chromaticities =
+    Chromaticities { r: (0.680, 0.320), g: (0.265, 0.690), b: (0.150, 0.060), w: D65 };
+
 pub const BMD_WIDE_GAMUT_GEN5: Chromaticities = Chromaticities {
     r: (0.717_722_1, 0.317_118_1),
     g: (0.228_041_0, 0.861_569_0),

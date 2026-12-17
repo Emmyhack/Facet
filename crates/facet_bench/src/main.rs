@@ -185,6 +185,92 @@ fn main() {
     let (lmean, lp95) = stats(lat);
     r.add("Parameter change to updated frame (1080p)", format!("{lmean:.2} ms (p95 {lp95:.2})"), "< 16 ms", lp95 < 16.0);
 
+    // ---- 24 megapixel still -----------------------------------------------------
+    {
+        let (pw, ph) = (6000u32, 4000u32);
+        let mut data = Vec::with_capacity((pw * ph * 4) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                data.extend_from_slice(&[((x * 255) / pw) as u16, ((y * 255) / ph) as u16, ((x ^ y) & 255) as u16, 255]);
+            }
+        }
+        let photo = facet_core::frame::Frame { width: pw, height: ph, data: facet_core::frame::PixelData::U16(data), decode: facet_core::frame::SignalDecode::full_rgb(8) };
+        let p_src = eng.upload(&photo, None);
+        let mut lat = Vec::new();
+        for i in 0..30 {
+            let g = three_layer_grade(i as f32 * 0.01);
+            let t = Instant::now();
+            eng.set_program(program(&g));
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            eng.encode(&mut enc, &p_src, &ViewOptions::default());
+            scopes.encode(&mut enc, &eng.targets().unwrap().output_view, pw, ph);
+            ctx.queue.submit([enc.finish()]);
+            wait_gpu(&ctx);
+            if i >= 3 {
+                lat.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let (m, p95) = stats(lat);
+        if std::env::var_os("FACET_BENCH_DETAIL").is_some() {
+            let time = |f: &mut dyn FnMut(&mut wgpu::CommandEncoder)| {
+                let mut v = Vec::new();
+                for _ in 0..20 {
+                    let t = Instant::now();
+                    let mut enc = ctx.device.create_command_encoder(&Default::default());
+                    f(&mut enc);
+                    ctx.queue.submit([enc.finish()]);
+                    wait_gpu(&ctx);
+                    v.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                stats(v)
+            };
+            let g = time(&mut |enc| eng.encode(enc, &p_src, &ViewOptions::default()));
+            let sc = time(&mut |enc| scopes.encode(enc, &eng.targets().unwrap().output_view, pw, ph));
+            let mut eng2 = GradeEngine::new(ctx.clone());
+            eng2.set_program(program(&Grade::default()));
+            let p2 = eng2.upload(&photo, None);
+            let ng = time(&mut |enc| eng2.encode(enc, &p2, &ViewOptions::default()));
+            let t = Instant::now();
+            for i in 0..20 { eng.set_program(program(&three_layer_grade(i as f32 * 0.01))); }
+            let full = three_layer_grade(0.0);
+            let ops: Vec<(String, Grade)> = full.layers.iter().flat_map(|l| l.operations.iter()).map(|op| {
+                (op.name().to_string(), Grade { layers: vec![Layer { id: 1, operations: vec![op.clone()], ..Default::default() }] })
+            }).collect();
+            for (name, g) in ops {
+                eng2.set_program(program(&g));
+                let _ = time(&mut |enc| eng2.encode(enc, &p2, &ViewOptions::default()));
+                let t = time(&mut |enc| eng2.encode(enc, &p2, &ViewOptions::default()));
+                println!("    24 MP op {name:<12} {:.1} ms", t.0);
+            }
+            println!("    24 MP detail: grade {:.1} ms (p95 {:.1}), empty grade {:.1}, scopes {:.1} (p95 {:.1}), set_program {:.2} ms", g.0, g.1, ng.0, sc.0, sc.1, t.elapsed().as_secs_f64() * 50.0);
+        }
+        // What the app does on a parameter change: program for both engines,
+        // then the preview grade and scopes (the full render follows when idle).
+        let k = ((pw as f64 * ph as f64 / 4e6).sqrt().ceil() as u32).max(2);
+        let small = photo.downscale(k);
+        let mut prev = GradeEngine::new(ctx.clone());
+        let ps = prev.upload(&small, None);
+        let mut plat = Vec::new();
+        for i in 0..30 {
+            let g = three_layer_grade(i as f32 * 0.01);
+            let t = Instant::now();
+            let prog = program(&g);
+            prev.set_program(prog.clone());
+            eng.set_program(prog);
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            prev.encode(&mut enc, &ps, &ViewOptions::default());
+            scopes.encode(&mut enc, &prev.targets().unwrap().output_view, small.width, small.height);
+            ctx.queue.submit([enc.finish()]);
+            wait_gpu(&ctx);
+            if i >= 3 {
+                plat.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        let (pm, pp95) = stats(plat);
+        r.add(&format!("24 MP photo: change to viewer ({}x{} preview)", small.width, small.height), format!("{pm:.1} ms (p95 {pp95:.1})"), "< 50 ms", pp95 < 50.0);
+        println!("    (full resolution refine after the change: {m:.1} ms, p95 {p95:.1})");
+    }
+
     // ---- real time playback --------------------------------------------------
     let cache = Arc::new(Mutex::new(FrameCache::new(1 << 30)));
     let reader = ClipReader::open(&clip, 1, cache.clone()).unwrap();

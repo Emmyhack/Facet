@@ -127,6 +127,39 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Box filter by an integer factor, for interactive previews of large
+    /// stills. Averages code values (exact for the linear decode stage) into
+    /// float storage that keeps the source's decode; edge pixels that do not
+    /// fill a whole box are dropped.
+    pub fn downscale(&self, factor: u32) -> Frame {
+        assert!(factor >= 1);
+        let (w, h) = ((self.width / factor).max(1), (self.height / factor).max(1));
+        let k = factor.min(self.width).min(self.height) as usize;
+        let mut data = vec![0.0f32; (w * h * 4) as usize];
+        let n = (k * k) as f32;
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let mut acc = [0.0f32; 4];
+                for dy in 0..k {
+                    for dx in 0..k {
+                        let i = ((y * k + dy) * self.width as usize + x * k + dx) * 4;
+                        for (c, a) in acc.iter_mut().enumerate() {
+                            *a += match &self.data {
+                                PixelData::F32(d) => d[i + c],
+                                PixelData::U16(d) => d[i + c] as f32,
+                            };
+                        }
+                    }
+                }
+                let o = (y * w as usize + x) * 4;
+                for c in 0..4 {
+                    data[o + c] = acc[c] / n;
+                }
+            }
+        }
+        Frame { width: w, height: h, data: PixelData::F32(data), decode: self.decode }
+    }
+
     pub fn from_rgba_f32(width: u32, height: u32, data: Vec<f32>) -> Frame {
         assert_eq!(data.len(), (width * height * 4) as usize);
         Frame { width, height, data: PixelData::F32(data), decode: SignalDecode::FLOAT_RGB }
@@ -191,5 +224,20 @@ mod tests {
         assert!((w[0] - 1.0).abs() < 1e-6 && (w[1] - 1.0).abs() < 0.005);
         let rgb = SignalDecode::full_rgb(16).apply([65535.0, 0.0, 32767.5]);
         assert!((rgb[0] - 1.0).abs() < 1e-6 && (rgb[2] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downscale_averages_code_values_and_keeps_decode() {
+        let (w, h) = (6u32, 4u32);
+        let data: Vec<u16> = (0..w * h).flat_map(|i| [(i * 10) as u16, 100, 255, 255]).collect();
+        let f = Frame { width: w, height: h, data: PixelData::U16(data), decode: SignalDecode::full_rgb(8) };
+        let d = f.downscale(2);
+        assert_eq!((d.width, d.height), (3, 2));
+        assert_eq!(d.decode, f.decode);
+        // Box (1,1) covers source pixels (2,2),(3,2),(2,3),(3,3): codes 140,150,200,210.
+        let s = d.signal_at(1, 1);
+        assert!((s[0] - 175.0 / 255.0).abs() < 1e-6, "{s:?}");
+        assert!((s[1] - 100.0 / 255.0).abs() < 1e-6);
+        assert_eq!(f.downscale(1).signal_at(5, 3), f.signal_at(5, 3));
     }
 }

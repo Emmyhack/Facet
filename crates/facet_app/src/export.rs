@@ -1,6 +1,6 @@
-//! Background export of a graded clip, and LUT baking.
+//! Background export of a graded clip or still, and LUT baking.
 
-use facet_colour::{InputTransform, OutputTransform, Pipeline};
+use facet_colour::{InputStage, OutputTransform, Pipeline};
 use facet_core::lut::Lut;
 use facet_core::Grade;
 use facet_gpu::{GpuContext, GradeEngine, Program, ViewOptions};
@@ -17,7 +17,7 @@ pub struct ExportJob {
     pub total: u64,
     pub done: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<Result<(), String>>>>,
+    pub result: Arc<Mutex<Option<Result<Vec<String>, String>>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -26,7 +26,8 @@ impl ExportJob {
         self.done.load(Ordering::Relaxed) as f32 / self.total.max(1) as f32
     }
 
-    pub fn finished(&self) -> Option<Result<(), String>> {
+    /// Ok holds warnings (metadata a format could not carry).
+    pub fn finished(&self) -> Option<Result<Vec<String>, String>> {
         self.result.lock().unwrap().clone()
     }
 }
@@ -43,11 +44,16 @@ impl Drop for ExportJob {
 pub struct ExportRequest {
     pub source: PathBuf,
     pub output: PathBuf,
-    pub input: InputTransform,
+    pub input: InputStage,
     pub grade: Grade,
     pub transform: OutputTransform,
-    pub codec: ExportCodec,
+    pub target: ExportTarget,
     pub frame_count: u64,
+}
+
+pub enum ExportTarget {
+    Video(ExportCodec),
+    Still(facet_image::ExportOptions),
 }
 
 /// Start rendering on a worker thread. Uses the GPU pipeline, exactly as the viewer does.
@@ -68,27 +74,40 @@ pub fn start(ctx: Arc<GpuContext>, req: ExportRequest) -> ExportJob {
     ExportJob { output, total, done, cancel, result, handle }
 }
 
-fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<(), String> {
+fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
     let e = |x: facet_io::IoError| x.to_string();
-    let cpu = Pipeline::new(req.input, &req.grade, req.transform);
+    let cpu = Pipeline::with_input(req.input.clone(), &req.grade, req.transform);
     let mut engine = GradeEngine::new(ctx);
     engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+    let codec = match &req.target {
+        ExportTarget::Still(opts) => {
+            // Full resolution, rgba32float, the same GPU program as the viewer.
+            let still = facet_image::load(&req.source).map_err(|x| x.to_string())?;
+            let src = engine.upload(&still.frame, None);
+            engine.render(&src, &ViewOptions::default());
+            let rgba = engine.read_output().map_err(|x| x.to_string())?;
+            let warnings = facet_image::save(&req.output, &rgba, still.frame.width, still.frame.height, req.transform, &still.info.metadata, opts).map_err(|x| x.to_string())?;
+            done.store(1, Ordering::Relaxed);
+            return Ok(warnings);
+        }
+        ExportTarget::Video(c) => *c,
+    };
     let tag = match req.transform {
         OutputTransform::Rec709 => OutputTag::Rec709,
         OutputTransform::Srgb => OutputTag::Srgb,
     };
-    let still = facet_io::is_still(&req.source);
-    let (mut decoder, still_frame, info) = if still {
-        let f = facet_io::still::load(&req.source).map_err(e)?;
-        let info = facet_io::MediaInfo { width: f.width, height: f.height, fps_num: 24, fps_den: 1, frame_count: 1, ..Default::default() };
-        (None, Some(f), info)
+    // A still exported as video becomes a one frame clip.
+    let (mut decoder, still_frame, info) = if facet_io::is_still(&req.source) {
+        let s = facet_image::load(&req.source).map_err(|x| x.to_string())?;
+        let info = facet_io::still_media_info(&s.info);
+        (None, Some(s.frame), info)
     } else {
         let d = VideoDecoder::open(&req.source).map_err(e)?;
         let info = d.info().clone();
         (Some(d), None, info)
     };
     // Even dimensions for 4:2:x codecs.
-    let settings = ExportSettings { codec: req.codec, width: info.width & !1, height: info.height & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
+    let settings = ExportSettings { codec, width: info.width & !1, height: info.height & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
     let mut encoder = VideoEncoder::create(&req.output, settings.clone()).map_err(e)?;
     let mut source = None;
     let mut index = 0u64;
@@ -115,7 +134,8 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
         index += 1;
         done.store(index, Ordering::Relaxed);
     }
-    encoder.finish().map_err(e)
+    encoder.finish().map_err(e)?;
+    Ok(Vec::new())
 }
 
 fn crop(rgba: &[f32], src_w: usize, w: usize, h: usize) -> Vec<f32> {
@@ -129,8 +149,8 @@ fn crop(rgba: &[f32], src_w: usize, w: usize, h: usize) -> Vec<f32> {
 /// Bake the whole pipeline (input transform, grade, output transform) into a
 /// 3D LUT. Input: the clip's signal (0 = video black, 1 = video white, the
 /// convention Resolve uses for video level clips). Output: display values.
-pub fn bake_lut(input: InputTransform, grade: &Grade, output: OutputTransform, size: u32, title: &str) -> Lut {
-    let p = Pipeline::new(input, grade, output);
+pub fn bake_lut(input: &InputStage, grade: &Grade, output: OutputTransform, size: u32, title: &str) -> Lut {
+    let p = Pipeline::with_input(input.clone(), grade, output);
     let n = size as usize;
     let s = (n - 1) as f32;
     let data: Vec<f32> = (0..n * n * n)
@@ -147,6 +167,7 @@ pub fn bake_lut(input: InputTransform, grade: &Grade, output: OutputTransform, s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use facet_colour::InputTransform;
 
     #[test]
     fn baked_lut_reproduces_the_pipeline() {
@@ -155,7 +176,7 @@ mod tests {
             operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.3, saturation: 1.2, ..Default::default() })],
             ..Default::default()
         });
-        let lut = bake_lut(InputTransform::LogC3Awg3, &g, OutputTransform::Rec709, 65, "t");
+        let lut = bake_lut(&InputTransform::LogC3Awg3.prepare(), &g, OutputTransform::Rec709, 65, "t");
         let back = Lut::parse_cube(&lut.to_cube()).unwrap();
         let p = Pipeline::new(InputTransform::LogC3Awg3, &g, OutputTransform::Rec709);
         // Lattice points hold the pipeline exactly (clamped): no ordering or indexing errors.
@@ -193,5 +214,66 @@ mod tests {
         println!("worst near-neutral LUT error {worst}");
         // Under one 8 bit code value (1/255 = 0.0039).
         assert!(worst < 3e-3, "{worst}");
+    }
+
+    /// The app's still export path end to end on the GPU: a JPEG opened with
+    /// no grade and exported again matches within deltaE 2000 0.5, with the
+    /// output ICC profile and the source metadata.
+    #[test]
+    fn gpu_still_export_round_trip() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("facet_app_still_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Source: an 8 bit sRGB photo like image with EXIF and XMP, written by facet_image.
+        let (w, h) = (300u32, 200u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let v = [x as f32 / w as f32, y as f32 / h as f32, ((x ^ y) % 64) as f32 / 63.0];
+                rgba.extend(v.map(|c| (c * 255.0).round() / 255.0));
+                rgba.push(1.0);
+            }
+        }
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#.to_vec();
+        let exif = facet_image::metadata::exif_block(&[exif_field()]).unwrap();
+        let meta = facet_image::Metadata { exif: Some(exif.clone()), iptc: None, xmp: Some(xmp.clone()) };
+        let src = dir.join("in.png");
+        let png = facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: false }, ..Default::default() };
+        facet_image::save(&src, &rgba, w, h, OutputTransform::Srgb, &meta, &png).unwrap();
+        let jpg = dir.join("in.jpg");
+        facet_image::save(&jpg, &rgba, w, h, OutputTransform::Srgb, &meta, &facet_image::ExportOptions::default()).unwrap();
+
+        let info = facet_image::probe(&jpg).unwrap();
+        let input = facet_colour::InputTransform::IccProfile.prepare_with(info.icc_input.as_ref());
+        let out = dir.join("out.jpg");
+        let req = ExportRequest {
+            source: jpg.clone(),
+            output: out.clone(),
+            input,
+            grade: Grade::default(),
+            transform: OutputTransform::Srgb,
+            target: ExportTarget::Still(facet_image::ExportOptions::default()),
+            frame_count: 1,
+        };
+        let warnings = run(ctx, req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        assert!(warnings.is_empty());
+        let a = image::open(&jpg).unwrap().into_rgb8();
+        let b = image::open(&out).unwrap().into_rgb8();
+        let lab = |p: &image::Rgb<u8>| facet_colour::metrics::srgb_display_to_lab(p.0.map(|v| v as f32 / 255.0));
+        let mean = a.pixels().zip(b.pixels()).map(|(p, q)| facet_colour::metrics::delta_e_2000(lab(p), lab(q))).sum::<f64>() / (w * h) as f64;
+        println!("GPU still export round trip: mean deltaE2000 {mean:.3}");
+        assert!(mean < 0.5, "{mean}");
+        let back = facet_image::probe(&out).unwrap();
+        assert_eq!(back.icc, info.icc);
+        assert_eq!(back.metadata.exif, Some(exif));
+        assert_eq!(back.metadata.xmp, Some(xmp));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn exif_field() -> exif::Field {
+        exif::Field { tag: exif::Tag::Make, ifd_num: exif::In::PRIMARY, value: exif::Value::Ascii(vec![b"FacetCam".to_vec()]) }
     }
 }

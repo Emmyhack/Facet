@@ -186,8 +186,7 @@ impl VideoDecoder {
 /// Probe a media file (video or still) without decoding frames.
 pub fn probe(path: &Path) -> Result<MediaInfo, IoError> {
     if crate::is_still(path) {
-        let f = crate::still::load(path)?;
-        return Ok(MediaInfo { width: f.width, height: f.height, fps_num: 24, fps_den: 1, frame_count: 1, codec: "still".into(), pixel_format: String::new(), is_still: true });
+        return Ok(crate::still_media_info(&facet_image::probe(path)?));
     }
     Ok(VideoDecoder::open(path)?.info().clone())
 }

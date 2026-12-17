@@ -1,5 +1,6 @@
-//! Media IO for Facet: FFmpeg decode and encode, still images, a frame cache
-//! and a background reader for playback. Source media is only ever read.
+//! Media IO for Facet: FFmpeg decode and encode, a frame cache and a
+//! background reader for playback (stills come from facet_image as one frame
+//! clips). Source media is only ever read.
 //!
 //! Decoded frames keep their code values (see facet_core::frame); the float
 //! YUV to RGB conversion happens in the colour pipeline so nothing clips.
@@ -9,7 +10,6 @@ pub mod convert;
 pub mod decode;
 pub mod encode;
 pub mod reader;
-pub mod still;
 
 use std::path::Path;
 
@@ -17,8 +17,8 @@ use std::path::Path;
 pub enum IoError {
     #[error("FFmpeg: {0}")]
     Ffmpeg(#[from] ffmpeg_next::Error),
-    #[error("image: {0}")]
-    Image(#[from] image::ImageError),
+    #[error("{0}")]
+    Image(#[from] facet_image::ImageError),
     #[error("{0}")]
     Other(String),
 }
@@ -46,14 +46,20 @@ impl MediaInfo {
     }
 }
 
-pub const STILL_EXTENSIONS: [&str; 5] = ["png", "tif", "tiff", "exr", "jpg"];
+pub const STILL_EXTENSIONS: [&str; 11] = facet_image::EXTENSIONS;
 pub const VIDEO_EXTENSIONS: [&str; 6] = ["mov", "mp4", "mxf", "mkv", "m4v", "avi"];
 
 pub fn is_still(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).map(|e| STILL_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
+    facet_image::is_still(path)
 }
 
 /// Initialise FFmpeg once and keep it quiet (no network protocols are used).
+/// MediaInfo for a still (a one frame clip).
+pub fn still_media_info(i: &facet_image::StillInfo) -> MediaInfo {
+    let depth = if i.float { "32 bit float".to_string() } else { format!("{} bit", i.bit_depth) };
+    MediaInfo { width: i.width, height: i.height, fps_num: 24, fps_den: 1, frame_count: 1, codec: format!("{:?}", i.format).to_uppercase(), pixel_format: depth, is_still: true }
+}
+
 pub fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {

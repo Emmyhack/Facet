@@ -48,12 +48,15 @@ impl GpuContext {
     }
 }
 
-/// Limits Facet needs: default limits plus large storage buffers for 65^3 LUTs.
+/// Limits Facet needs: default limits plus large storage buffers for 65^3
+/// LUTs, large textures for high resolution photos (a 100 MP frame is 12k
+/// wide) and read back buffers for full resolution float exports.
 pub fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let a = adapter.limits();
     wgpu::Limits {
         max_storage_buffer_binding_size: a.max_storage_buffer_binding_size.min(256 << 20),
-        max_buffer_size: a.max_buffer_size.min(1 << 30),
+        max_buffer_size: a.max_buffer_size.min(4 << 30),
+        max_texture_dimension_2d: a.max_texture_dimension_2d.max(wgpu::Limits::default().max_texture_dimension_2d),
         ..wgpu::Limits::default()
     }
 }

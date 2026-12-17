@@ -438,3 +438,54 @@ mod tests {
         }
     }
 }
+
+/// Three sampled tone curves (one per channel) on a uniform grid over [0, 1],
+/// evaluated by linear interpolation and extrapolated linearly from the end
+/// segments. Used for ICC profile TRCs, which may be sampled tables.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledCurves {
+    /// Samples per channel (at least 2).
+    pub n: usize,
+    /// Channel major: `data[c * n + i]` is channel `c` at `i / (n - 1)`.
+    pub data: Vec<f32>,
+}
+
+impl SampledCurves {
+    pub fn from_fn(n: usize, f: impl Fn(usize, f32) -> f32) -> SampledCurves {
+        assert!(n >= 2);
+        let mut data = Vec::with_capacity(3 * n);
+        for c in 0..3 {
+            for i in 0..n {
+                data.push(f(c, i as f32 / (n - 1) as f32));
+            }
+        }
+        SampledCurves { n, data }
+    }
+
+    /// Mirrored exactly by `table_eval` in grade.wgsl.
+    pub fn eval(&self, c: usize, x: f32) -> f32 {
+        let t = x * (self.n - 1) as f32;
+        let i = (t.floor().max(0.0) as usize).min(self.n - 2);
+        let f = t - i as f32;
+        let a = self.data[c * self.n + i];
+        let b = self.data[c * self.n + i + 1];
+        a + (b - a) * f
+    }
+}
+
+#[cfg(test)]
+mod sampled_tests {
+    use super::*;
+
+    #[test]
+    fn sampled_curve_interpolates_and_extrapolates() {
+        let s = SampledCurves::from_fn(4096, |_, x| srgb_decode(x));
+        for i in 0..=255 {
+            let x = i as f32 / 255.0;
+            assert!((s.eval(1, x) - srgb_decode(x)).abs() < 2e-6, "{x}");
+        }
+        let lin = SampledCurves::from_fn(3, |c, x| x * (c + 1) as f32);
+        assert!((lin.eval(2, 1.5) - 4.5).abs() < 1e-6);
+        assert!((lin.eval(0, -0.5) + 0.5).abs() < 1e-6);
+    }
+}

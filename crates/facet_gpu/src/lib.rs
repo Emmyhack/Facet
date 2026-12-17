@@ -6,6 +6,6 @@ pub mod context;
 pub mod engine;
 pub mod program;
 
-pub use context::{GpuContext, GpuError};
+pub use context::{required_limits, GpuContext, GpuError};
 pub use engine::{GpuSource, GradeEngine, SourceFormat, ViewOptions};
 pub use program::Program;

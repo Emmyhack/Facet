@@ -13,6 +13,7 @@ facet_core = { path = "crates/facet_core" }
 facet_colour = { path = "crates/facet_colour" }
 facet_gpu = { path = "crates/facet_gpu" }
 facet_io = { path = "crates/facet_io" }
+facet_image = { path = "crates/facet_image" }
 facet_scopes = { path = "crates/facet_scopes" }
 facet_project = { path = "crates/facet_project" }
 serde = { version = "1", features = ["derive", "rc"] }

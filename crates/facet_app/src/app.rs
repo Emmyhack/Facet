@@ -1,10 +1,11 @@
 //! The Facet application: viewer, scopes, layer stack, grading controls,
 //! transport, undo/redo, projects and export.
 
-use crate::export::{self, ExportJob, ExportRequest};
+use crate::export::{self, ExportJob, ExportRequest, ExportTarget};
 use crate::widgets::{self, CurveStyle};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use facet_colour::{InputTransform, OutputTransform, Pipeline};
+use facet_colour::{InputStage, InputTransform, OutputTransform, Pipeline};
+use facet_image::{ExportOptions, StillFormat, StillInfo};
 use facet_core::grade::*;
 use facet_core::lut::Lut;
 use facet_gpu::{GpuContext, GpuSource, GradeEngine, Program, ViewOptions};
@@ -19,6 +20,36 @@ use std::sync::{Arc, Mutex};
 
 /// Frame cache budget shared by all clips.
 const CACHE_BYTES: usize = 1 << 30;
+
+/// Stills larger than this get an interactive preview: while parameters
+/// change, the viewer and scopes render from a box filtered copy of about this
+/// many pixels (more than a typical viewer shows), and the full resolution
+/// render follows once changes pause.
+const PREVIEW_PIXELS: u64 = 4_000_000;
+/// Quiet time after the last change before the full resolution render.
+const REFINE_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+
+struct Preview {
+    engine: GradeEngine,
+    source: GpuSource,
+    tex: Option<(egui::TextureId, wgpu::Texture)>,
+}
+
+/// Point an egui texture slot at a wgpu texture, (re)registering when needed.
+fn bind_texture(rs: &egui_wgpu::RenderState, slot: &mut Option<(egui::TextureId, wgpu::Texture)>, texture: &wgpu::Texture, view: &wgpu::TextureView) {
+    if slot.as_ref().map(|(_, t)| t == texture).unwrap_or(false) {
+        return;
+    }
+    let mut r = rs.renderer.write();
+    let id = match slot {
+        Some((id, _)) => {
+            r.update_egui_texture_from_wgpu_texture(&rs.device, view, wgpu::FilterMode::Linear, *id);
+            *id
+        }
+        None => r.register_native_texture(&rs.device, view, wgpu::FilterMode::Linear),
+    };
+    *slot = Some((id, texture.clone()));
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CurveTab {
@@ -54,6 +85,7 @@ struct Transport {
 
 struct ExportDialog {
     codec: ExportCodec,
+    still: ExportOptions,
     open: bool,
 }
 
@@ -72,7 +104,14 @@ pub struct FacetApp {
     reader: Option<ClipReader>,
     source: Option<GpuSource>,
     uploaded: Option<(ClipId, u64)>,
-    last_program: Option<(Grade, InputTransform, OutputTransform)>,
+    last_program: Option<(ClipId, Grade, InputTransform, OutputTransform)>,
+    /// Profile, metadata and format of the current clip when it is a still.
+    still: Option<StillInfo>,
+    preview: Option<Preview>,
+    /// The viewer shows the preview (a full resolution render is pending).
+    show_preview: bool,
+    full_dirty: bool,
+    last_change: std::time::Instant,
     last_view: Option<ViewOptions>,
     needs_render: bool,
     viewer: Viewer,
@@ -119,6 +158,11 @@ impl FacetApp {
             source: None,
             uploaded: None,
             last_program: None,
+            still: None,
+            preview: None,
+            show_preview: false,
+            full_dirty: false,
+            last_change: std::time::Instant::now(),
             last_view: None,
             needs_render: true,
             viewer: Viewer { zoom: None, pan: Vec2::ZERO, before: false, wipe: None },
@@ -127,7 +171,7 @@ impl FacetApp {
             curve_tab: CurveTab::Master,
             hue_tab: HueTab::HueHue,
             show_scopes: [true, true, true, false],
-            export_dialog: ExportDialog { codec: ExportCodec::ProRes422Hq, open: false },
+            export_dialog: ExportDialog { codec: ExportCodec::ProRes422Hq, still: ExportOptions::default(), open: false },
             export_job: None,
         };
         if let Some(p) = open {
@@ -154,12 +198,13 @@ impl FacetApp {
                 return;
             }
         };
-        let guess = if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exr")).unwrap_or(false) {
-            InputTransform::LinearRec709
-        } else if info.is_still {
-            InputTransform::Srgb
-        } else {
-            InputTransform::Rec709
+        let still = info.is_still.then(|| facet_image::probe(path).ok()).flatten();
+        let guess = match &still {
+            // A declared profile (ICC, HEIF nclx or the EXIF Adobe RGB tag) wins.
+            Some(s) if s.icc_input.is_some() => InputTransform::IccProfile,
+            Some(s) if s.float => InputTransform::LinearRec709,
+            Some(_) => InputTransform::Srgb,
+            None => InputTransform::Rec709,
         };
         let meta = ClipMetadata {
             width: info.width,
@@ -175,6 +220,8 @@ impl FacetApp {
         let before = self.project.clone();
         self.project.clips.clear();
         self.project.grades.clear();
+        // Photos are viewed and shared in sRGB; video in Rec.709.
+        self.project.output_transform = if still.is_some() { OutputTransform::Srgb } else { OutputTransform::Rec709 };
         let id = self.project.add_clip(path.to_path_buf(), guess, meta);
         self.history.record("Open clip", &before, &self.project);
         self.select_clip(id);
@@ -183,15 +230,25 @@ impl FacetApp {
     fn select_clip(&mut self, id: ClipId) {
         self.reader = None;
         self.source = None;
+        self.preview = None;
+        self.show_preview = false;
+        self.full_dirty = false;
         self.uploaded = None;
         self.clip = Some(id);
         self.transport = Transport { position: 0.0, speed: 0, looping: self.transport.looping };
         self.selected_layer = self.project.grade(id).and_then(|g| g.layers.first()).map(|l| l.id);
         let Some(clip) = self.project.clip(id) else { return };
+        self.still = facet_io::is_still(&clip.path).then(|| facet_image::probe(&clip.path).ok()).flatten();
+        if let Some(note) = self.still.as_ref().and_then(|s| s.icc_note.clone()) {
+            self.status = format!("Embedded profile not used ({note}); choose the input transform manually");
+        }
         match ClipReader::open(&clip.path, id, self.cache.clone()) {
             Ok(r) => {
                 let i = r.info();
-                self.status = format!("{}  {}x{}  {:.3} fps  {} frames  {}", clip.path.file_name().unwrap_or_default().to_string_lossy(), i.width, i.height, i.fps(), i.frame_count, i.codec);
+                let keep = self.status.starts_with("Embedded profile not used");
+                if !keep {
+                    self.status = format!("{}  {}x{}  {:.3} fps  {} frames  {}", clip.path.file_name().unwrap_or_default().to_string_lossy(), i.width, i.height, i.fps(), i.frame_count, i.codec);
+                }
                 self.reader = Some(r);
             }
             Err(e) => self.status = format!("Could not read {}: {e}", clip.path.display()),
@@ -233,6 +290,11 @@ impl FacetApp {
         }
     }
 
+    /// The prepared input transform for a clip, resolving an embedded profile.
+    fn input_stage(&self, clip: &facet_project::Clip) -> InputStage {
+        clip.input_transform.prepare_with(self.still.as_ref().and_then(|s| s.icc_input.as_ref()))
+    }
+
     fn grade_mut(&mut self) -> Option<&mut Grade> {
         let id = self.clip?;
         Some(self.project.grade_mut(id))
@@ -270,7 +332,7 @@ impl FacetApp {
         let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).set_file_name(format!("{stem}_{size}.cube")).save_file() else { return };
         let title = format!("Facet {stem}: {} to {}", clip.input_transform.label(), self.project.output_transform.label());
-        let lut = export::bake_lut(clip.input_transform, &grade, self.project.output_transform, size, &title);
+        let lut = export::bake_lut(&self.input_stage(&clip), &grade, self.project.output_transform, size, &title);
         self.status = match std::fs::write(&path, lut.to_cube()) {
             Ok(()) => format!("Wrote {size} point LUT to {}", path.display()),
             Err(e) => format!("Could not write LUT: {e}"),
@@ -279,9 +341,13 @@ impl FacetApp {
 
     fn start_export(&mut self) {
         let Some(clip) = self.current_clip().cloned() else { return };
-        let codec = self.export_dialog.codec;
+        let target = if self.still.is_some() { ExportTarget::Still(self.export_dialog.still.clone()) } else { ExportTarget::Video(self.export_dialog.codec) };
+        let (label, ext) = match &target {
+            ExportTarget::Still(o) => (o.format.label(), o.format.extension()),
+            ExportTarget::Video(c) => (c.label(), c.extension()),
+        };
         let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(output) = rfd::FileDialog::new().add_filter(codec.label(), &[codec.extension()]).set_file_name(format!("{stem}_graded.{}", codec.extension())).save_file() else { return };
+        let Some(output) = rfd::FileDialog::new().add_filter(label, &[ext]).set_file_name(format!("{stem}_graded.{ext}")).save_file() else { return };
         if output == clip.path {
             self.status = "Refusing to overwrite the source clip".into();
             return;
@@ -289,10 +355,10 @@ impl FacetApp {
         let req = ExportRequest {
             source: clip.path.clone(),
             output,
-            input: clip.input_transform,
+            input: self.input_stage(&clip),
             grade: self.project.grade(clip.id).cloned().unwrap_or_default(),
             transform: self.project.output_transform,
-            codec,
+            target,
             frame_count: clip.metadata.frame_count.max(1),
         };
         self.export_job = Some(export::start(self.gpu.clone(), req));
@@ -315,7 +381,7 @@ impl FacetApp {
 
     /// Upload the wanted frame, rebuild the program if the grade changed, and
     /// render the viewer and scopes when anything changed.
-    fn update_render(&mut self, display_width: u32) {
+    fn update_render(&mut self, pointer_down: bool) {
         let (Some(clip_id), Some(reader)) = (self.clip, &self.reader) else { return };
         let index = self.current_frame();
         let playing = self.transport.speed != 0;
@@ -323,6 +389,17 @@ impl FacetApp {
         if self.uploaded != Some((clip_id, index)) {
             if let Some(frame) = reader.get(index) {
                 self.source = Some(self.engine.upload(&frame, self.source.take()));
+                let pixels = frame.width as u64 * frame.height as u64;
+                self.preview = (self.still.is_some() && pixels > PREVIEW_PIXELS).then(|| {
+                    let k = ((pixels as f64 / PREVIEW_PIXELS as f64).sqrt().ceil() as u32).max(2);
+                    let engine = GradeEngine::new(self.gpu.clone());
+                    let source = engine.upload(&frame.downscale(k), None);
+                    Preview { engine, source, tex: None }
+                });
+                // Rebuild the program so a new preview engine gets it too.
+                if self.preview.is_some() {
+                    self.last_program = None;
+                }
                 self.uploaded = Some((clip_id, index));
                 self.needs_render = true;
             }
@@ -331,41 +408,63 @@ impl FacetApp {
             self.status = e;
         }
         let Some(clip) = self.project.clip(clip_id) else { return };
-        let key = (self.project.grade(clip_id).cloned().unwrap_or_default(), clip.input_transform, self.project.output_transform);
+        let key = (clip_id, self.project.grade(clip_id).cloned().unwrap_or_default(), clip.input_transform, self.project.output_transform);
         if self.last_program.as_ref() != Some(&key) {
-            let cpu = Pipeline::new(key.1, &key.0, key.2);
-            self.engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+            let cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
+            let program = Program::new(&cpu.input, &cpu.grade, &cpu.output);
+            if let Some(p) = &mut self.preview {
+                p.engine.set_program(program.clone());
+            }
+            self.engine.set_program(program);
             self.last_program = Some(key);
             self.needs_render = true;
         }
-        let view = ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * display_width as f32) as u32), flags: 0 };
+        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0 };
+        let Some(src) = &self.source else { return };
+        let view = view_for(src.width());
         if self.last_view != Some(view) {
             self.last_view = Some(view);
             self.needs_render = true;
         }
-        let Some(src) = &self.source else { return };
-        if !self.needs_render {
-            return;
-        }
-        self.needs_render = false;
-        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        self.engine.encode(&mut enc, src, &view);
-        let (w, h) = (src.width(), src.height());
-        let t = self.engine.targets().unwrap();
-        self.scopes.encode(&mut enc, &t.output_view, w, h);
-        self.gpu.queue.submit([enc.finish()]);
-        // (Re)register the display texture when the engine reallocated it.
-        let same = self.display_tex.as_ref().map(|(_, tex)| *tex == t.display).unwrap_or(false);
-        if !same {
-            let mut r = self.rs.renderer.write();
-            let id = match &self.display_tex {
-                Some((id, _)) => {
-                    r.update_egui_texture_from_wgpu_texture(&self.rs.device, &t.display_view, wgpu::FilterMode::Linear, *id);
-                    *id
+        // A change: render the preview now if there is one, the full frame otherwise.
+        let full = if self.needs_render {
+            self.needs_render = false;
+            match &mut self.preview {
+                Some(p) => {
+                    let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+                    p.engine.encode(&mut enc, &p.source, &view_for(p.source.width()));
+                    let t = p.engine.targets().unwrap();
+                    self.scopes.encode(&mut enc, &t.output_view, p.source.width(), p.source.height());
+                    self.gpu.queue.submit([enc.finish()]);
+                    bind_texture(&self.rs, &mut p.tex, &t.display, &t.display_view);
+                    self.show_preview = true;
+                    self.full_dirty = true;
+                    self.last_change = std::time::Instant::now();
+                    false
                 }
-                None => r.register_native_texture(&self.rs.device, &t.display_view, wgpu::FilterMode::Linear),
-            };
-            self.display_tex = Some((id, t.display.clone()));
+                None => true,
+            }
+        } else {
+            // Refine to full resolution once changes have paused.
+            self.full_dirty && !pointer_down && self.last_change.elapsed() >= REFINE_AFTER
+        };
+        if full {
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            self.engine.encode(&mut enc, src, &view);
+            let t = self.engine.targets().unwrap();
+            self.scopes.encode(&mut enc, &t.output_view, src.width(), src.height());
+            self.gpu.queue.submit([enc.finish()]);
+            bind_texture(&self.rs, &mut self.display_tex, &t.display, &t.display_view);
+            self.show_preview = false;
+            self.full_dirty = false;
+        }
+    }
+
+    /// The texture the viewer shows.
+    fn viewer_texture(&self) -> Option<egui::TextureId> {
+        match (&self.preview, self.show_preview) {
+            (Some(p), true) => p.tex.as_ref().map(|t| t.0),
+            _ => self.display_tex.as_ref().map(|t| t.0),
         }
     }
 
@@ -523,7 +622,8 @@ impl eframe::App for FacetApp {
                         }
                         Some(r) => {
                             self.status = match r {
-                                Ok(()) => format!("Exported {}", job.output.display()),
+                                Ok(w) if w.is_empty() => format!("Exported {}", job.output.display()),
+                                Ok(w) => format!("Exported {} ({})", job.output.display(), w.join("; ")),
                                 Err(e) => format!("Export failed: {e}"),
                             };
                             self.export_job = None;
@@ -596,7 +696,8 @@ impl FacetApp {
                     self.export_lut(65);
                 }
                 ui.separator();
-                if ui.add_enabled(has_clip && self.export_job.is_none(), egui::Button::new("Export video…")).clicked() {
+                let what = if self.still.is_some() { "Export image…" } else { "Export video…" };
+                if ui.add_enabled(has_clip && self.export_job.is_none(), egui::Button::new(what)).clicked() {
                     self.export_dialog.open = true;
                 }
             });
@@ -642,13 +743,51 @@ impl FacetApp {
         }
         let mut open = true;
         let mut go = false;
-        egui::Window::new("Export video").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+        let still = self.still.as_ref();
+        let title = if still.is_some() { "Export image" } else { "Export video" };
+        egui::Window::new(title).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label(format!("Output transform baked in: {}", self.project.output_transform.label()));
-            egui::ComboBox::from_label("Codec").selected_text(self.export_dialog.codec.label()).show_ui(ui, |ui| {
-                for c in ExportCodec::ALL {
-                    ui.selectable_value(&mut self.export_dialog.codec, c, c.label());
+            match still {
+                None => {
+                    egui::ComboBox::from_label("Codec").selected_text(self.export_dialog.codec.label()).show_ui(ui, |ui| {
+                        for c in ExportCodec::ALL {
+                            ui.selectable_value(&mut self.export_dialog.codec, c, c.label());
+                        }
+                    });
                 }
-            });
+                Some(info) => {
+                    let o = &mut self.export_dialog.still;
+                    egui::ComboBox::from_label("Format").selected_text(o.format.label()).show_ui(ui, |ui| {
+                        for f in StillFormat::ALL {
+                            if ui.selectable_label(o.format.same_kind(&f), f.label()).clicked() && !o.format.same_kind(&f) {
+                                o.format = f;
+                            }
+                        }
+                    });
+                    match &mut o.format {
+                        StillFormat::Jpeg { quality } | StillFormat::Heic { quality } | StillFormat::Webp { quality } => {
+                            ui.add(egui::Slider::new(quality, 1..=100).text("quality"));
+                        }
+                        StillFormat::Png { sixteen_bit } => {
+                            ui.checkbox(sixteen_bit, "16 bit");
+                        }
+                        StillFormat::Tiff16 | StillFormat::Exr => {}
+                    }
+                    ui.label(egui::RichText::new(format!("The {} ICC profile is embedded.", self.project.output_transform.label())).small().weak());
+                    ui.separator();
+                    let m = &info.metadata;
+                    let present: Vec<&str> = [("EXIF", m.exif.is_some()), ("IPTC", m.iptc.is_some()), ("XMP", m.xmp.is_some())].iter().filter(|x| x.1).map(|x| x.0).collect();
+                    ui.add_enabled_ui(!present.is_empty(), |ui| {
+                        ui.checkbox(&mut o.keep_metadata, format!("Keep metadata ({})", if present.is_empty() { "none in source".to_string() } else { present.join(", ") }));
+                        ui.add_enabled_ui(o.keep_metadata, |ui| {
+                            ui.checkbox(&mut o.strip_location, "Remove location (GPS and place names)");
+                        });
+                    });
+                    if m.has_location() && o.keep_metadata && !o.strip_location {
+                        ui.label(egui::RichText::new("This photo contains its location.").small().color(Color32::from_rgb(230, 180, 90)));
+                    }
+                }
+            }
             go = ui.button("Choose file and export…").clicked();
         });
         self.export_dialog.open = open;
@@ -668,11 +807,37 @@ impl FacetApp {
             ui.label(egui::RichText::new(clip.path.file_name().unwrap_or_default().to_string_lossy()).strong());
             let m = &clip.metadata;
             ui.label(egui::RichText::new(format!("{}x{}  {}  {}", m.width, m.height, m.codec, m.pixel_format)).small().weak());
-            egui::ComboBox::from_label("Input").width(190.0).selected_text(clip.input_transform.label()).show_ui(ui, |ui| {
+            let profile = self.still.as_ref().and_then(|s| s.icc_input.as_ref()).map(|i| i.description.clone());
+            let label = |t: InputTransform| match (t, &profile) {
+                (InputTransform::IccProfile, Some(d)) => format!("Embedded profile: {d}"),
+                _ => t.label().to_string(),
+            };
+            egui::ComboBox::from_label("Input").width(190.0).selected_text(label(clip.input_transform)).show_ui(ui, |ui| {
+                if profile.is_some() {
+                    ui.selectable_value(&mut clip.input_transform, InputTransform::IccProfile, label(InputTransform::IccProfile));
+                }
                 for t in InputTransform::ALL {
                     ui.selectable_value(&mut clip.input_transform, t, t.label());
                 }
             });
+            if let Some(s) = &self.still {
+                let m = &s.metadata;
+                let mut parts = Vec::new();
+                if m.exif.is_some() {
+                    parts.push("EXIF");
+                }
+                if m.iptc.is_some() {
+                    parts.push("IPTC");
+                }
+                if m.xmp.is_some() {
+                    parts.push("XMP");
+                }
+                let loc = if m.has_location() { "  · has location" } else { "" };
+                ui.label(egui::RichText::new(format!("Metadata: {}{loc}", if parts.is_empty() { "none".to_string() } else { parts.join(", ") })).small().weak());
+                if let Some(n) = &s.icc_note {
+                    ui.label(egui::RichText::new(format!("Profile not used: {n}")).small().color(Color32::from_rgb(230, 180, 90)));
+                }
+            }
             let out = &mut self.project.output_transform;
             egui::ComboBox::from_label("Output").width(190.0).selected_text(out.label()).show_ui(ui, |ui| {
                 for t in OutputTransform::ALL {
@@ -846,9 +1011,13 @@ impl FacetApp {
     fn viewer_panel(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
         let (dw, dh) = self.source.as_ref().map(|s| (s.width(), s.height())).unwrap_or((1920, 1080));
-        self.update_render(dw);
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        self.update_render(pointer_down);
+        if self.full_dirty {
+            ui.ctx().request_repaint_after(REFINE_AFTER);
+        }
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
-        let Some((tex, _)) = &self.display_tex else {
+        let Some(tex) = self.viewer_texture() else {
             ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, "Drop a clip here", egui::FontId::proportional(18.0), Color32::GRAY);
             return;
         };
@@ -869,7 +1038,7 @@ impl FacetApp {
         let scale = self.viewer.zoom.map(|z| z / ppp).unwrap_or(fit);
         let rect = Rect::from_center_size(avail.center() + self.viewer.pan, img * scale);
         let p = ui.painter_at(avail);
-        p.image(*tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        p.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         // Split wipe handle; otherwise dragging pans.
         let wipe_id = resp.id.with("wipe_drag");
         if let Some(w) = self.viewer.wipe {

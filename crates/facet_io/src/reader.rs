@@ -41,9 +41,10 @@ impl ClipReader {
         let (tx, rx) = channel();
         let error = Arc::new(Mutex::new(None));
         if crate::is_still(path) {
-            let frame = crate::still::load(path)?;
-            let info = MediaInfo { width: frame.width, height: frame.height, fps_num: 24, fps_den: 1, frame_count: 1, codec: "still".into(), pixel_format: String::new(), is_still: true };
-            cache.lock().unwrap().insert((source, 0), Arc::new(frame));
+            // TODO(v0.2): decode large stills off the UI thread (a 36 MP JPEG takes ~0.15 s).
+            let still = facet_image::load(path)?;
+            let info = crate::still_media_info(&still.info);
+            cache.lock().unwrap().insert((source, 0), Arc::new(still.frame));
             return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true });
         }
         // FFmpeg contexts are not Send, so the decoder is created on its thread

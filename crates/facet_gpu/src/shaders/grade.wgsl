@@ -12,6 +12,7 @@ struct Header {
     out_m0: vec4<f32>, out_m1: vec4<f32>, out_m2: vec4<f32>,
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
+    in_table: u32, _p0: u32, _p1: u32, _p2: u32,
 };
 
 @group(0) @binding(0) var<uniform> H: Header;
@@ -56,14 +57,40 @@ fn dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
 // Driver transcendental functions differ in precision (Metal uses fast math),
 // so Facet evaluates these with the same polynomial as the CPU reference.
 
+// Bit level frexp / ldexp, as fmath::frexp / fmath::ldexp (the WGSL
+// builtins are exact too but are emulated slowly on some drivers).
+fn bfrexp_m(x: f32) -> f32 {
+    return bitcast<f32>((bitcast<u32>(x) & 0x807fffffu) | (126u << 23u));
+}
+
+fn bfrexp_e(x: f32) -> i32 {
+    return i32((bitcast<u32>(x) >> 23u) & 0xffu) - 126;
+}
+
+fn bldexp(x: f32, n: i32) -> f32 {
+    if (n > 127) {
+        return x * bitcast<f32>(254u << 23u) * bitcast<f32>(u32(min(n, 254)) << 23u);
+    }
+    if (n < -126) {
+        return x * bitcast<f32>(1u << 23u) * bitcast<f32>(u32(max(n + 253, 1)) << 23u);
+    }
+    return x * bitcast<f32>(u32(n + 127) << 23u);
+}
+
 fn flog2(x: f32) -> f32 {
     if (!(x > 0.0)) {
         if (x == 0.0) { return bitcast<f32>(0xff800000u); }
         return bitcast<f32>(0x7fc00000u);
     }
-    let fe = frexp(x);
-    var m = fe.fract;
-    var e = fe.exp;
+    var xs = x;
+    var e0 = 0;
+    if (x < 1.17549435e-38) {
+        // Subnormal: normalise first.
+        xs = x * 33554432.0;
+        e0 = -25;
+    }
+    var m = bfrexp_m(xs);
+    var e = bfrexp_e(xs) + e0;
     if (m < 0.70710677) {
         m = m * 2.0;
         e = e - 1;
@@ -81,7 +108,7 @@ fn fexp2(x: f32) -> f32 {
     let f = x - n;
     let y = f * 0.6931472;
     let p = 1.0 + y * (1.0 + y * (1.0 / 2.0 + y * (1.0 / 6.0 + y * (1.0 / 24.0 + y * (1.0 / 120.0 + y * (1.0 / 720.0 + y * (1.0 / 5040.0)))))));
-    return ldexp(p, i32(n));
+    return bldexp(p, i32(n));
 }
 
 fn fpow(a: f32, p: f32) -> f32 {
@@ -272,7 +299,22 @@ fn tf_encode(id: u32, x: f32) -> f32 {
 
 // ---- stages ---------------------------------------------------------------
 
+// Mirrors SampledCurves::eval.
+fn table_eval(c: u32, x: f32) -> f32 {
+    let n = u32(P[H.in_table]);
+    let t = x * f32(n - 1u);
+    let i = min(u32(max(floor(t), 0.0)), n - 2u);
+    let f = t - f32(i);
+    let a = P[H.in_table + 1u + c * n + i];
+    let b = P[H.in_table + 1u + c * n + i + 1u];
+    return a + (b - a) * f;
+}
+
 fn input_stage(s: vec3<f32>) -> vec3<f32> {
+    if (H.in_curve == 11u) {
+        let lin = vec3<f32>(table_eval(0u, s.x), table_eval(1u, s.y), table_eval(2u, s.z));
+        return cct3_encode(mat_apply(H.in_m0, H.in_m1, H.in_m2, lin));
+    }
     var t = s;
     if (H.in_uses_cv != 0u) {
         t = vec3<f32>(signal_to_cv(s.x), signal_to_cv(s.y), signal_to_cv(s.z));

@@ -21,6 +21,9 @@ pub const OP_CURVES: u32 = 4;
 pub const OP_HUE_CURVES: u32 = 5;
 pub const OP_LUT: u32 = 6;
 
+/// `in_curve` value meaning: sample the input table at `in_table` in params.
+pub const CURVE_TABLE: u32 = 11;
+
 /// Display shows the ungraded image everywhere.
 pub const FLAG_BEFORE: u32 = 1;
 /// Output texture holds graded ACEScct instead of display values (tests, LUT bake).
@@ -45,6 +48,9 @@ pub struct Header {
     pub in_uses_cv: u32,
     pub wipe_x: i32,
     pub flags: u32,
+    /// Params offset of the input table: n, then 3 * n samples.
+    pub in_table: u32,
+    pub _pad: [u32; 3],
 }
 
 /// The parts of a render that depend on the grade (not on the frame).
@@ -54,6 +60,7 @@ pub struct Program {
     pub output: OutputStage,
     pub ops: Vec<[u32; 2]>,
     pub params: Vec<f32>,
+    in_table: u32,
 }
 
 impl Program {
@@ -107,7 +114,16 @@ impl Program {
             params.push(layer.opacity);
             ops.push([OP_LAYER_END, off]);
         }
-        Program { input: *input, output: *output, ops, params }
+        let in_table = match &input.table {
+            Some(t) => {
+                let off = params.len() as u32;
+                params.push(t.n as f32);
+                params.extend_from_slice(&t.data);
+                off
+            }
+            None => 0,
+        };
+        Program { input: input.clone(), output: *output, ops, params, in_table }
     }
 
     pub fn header(&self, width: u32, height: u32, decode: &SignalDecode, wipe_x: i32, flags: u32) -> Header {
@@ -120,12 +136,14 @@ impl Program {
             out_m: self.output.from_ap1.to_padded_rows(),
             width,
             height,
-            in_curve: self.input.curve.id(),
+            in_curve: if self.input.table.is_some() { CURVE_TABLE } else { self.input.curve.id() },
             out_curve: self.output.curve.id(),
             op_count: self.ops.len() as u32,
-            in_uses_cv: self.input.curve.uses_code_values() as u32,
+            in_uses_cv: (self.input.table.is_none() && self.input.curve.uses_code_values()) as u32,
             wipe_x,
             flags,
+            in_table: self.in_table,
+            _pad: [0; 3],
         }
     }
 }

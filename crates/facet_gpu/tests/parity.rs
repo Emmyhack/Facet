@@ -83,8 +83,12 @@ struct Result {
 /// black, or bright highlights cancelled by a gamut matrix, where f32 has no
 /// more precision to give on any device.
 fn run(grade: &Grade, input: InputTransform, output: OutputTransform, frame: &Frame, working: bool) -> Option<Result> {
+    run_stage(grade, input.prepare(), output, frame, working)
+}
+
+fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTransform, frame: &Frame, working: bool) -> Option<Result> {
     let ctx = ctx()?;
-    let cpu = Pipeline::new(input, grade, output);
+    let cpu = Pipeline::with_input(input, grade, output);
     let mut eng = GradeEngine::new(ctx);
     eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
     let src = eng.upload(frame, None);
@@ -197,6 +201,26 @@ fn input_transforms() {
     let frame = test_frame(1);
     for it in InputTransform::ALL {
         assert_parity(&format!("input {:?}", it), run(&Grade::default(), it, OutputTransform::Rec709, &frame, true));
+    }
+}
+
+#[test]
+fn icc_table_input() {
+    // A sampled ICC style input: per channel curves of different shapes
+    // (sRGB, gamma 1.8, gamma 2.2) and a ProPhoto like D50 matrix.
+    use facet_core::transfer::{srgb_decode, SampledCurves};
+    let curves = SampledCurves::from_fn(1024, |c, x| match c {
+        0 => srgb_decode(x),
+        1 => x.max(0.0).powf(1.8),
+        _ => x.max(0.0).powf(2.2),
+    });
+    let icc = facet_colour::IccInput {
+        description: "test".into(),
+        curves: std::sync::Arc::new(curves),
+        to_xyz_d50: facet_core::math::Mat3([[0.7977, 0.1352, 0.0313], [0.2880, 0.7119, 0.0001], [0.0, 0.0, 0.8249]]),
+    };
+    for seed in [3, 4] {
+        assert_parity("icc table input", run_stage(&Grade::default(), icc.prepare(), OutputTransform::Srgb, &test_frame(seed), true));
     }
 }
 

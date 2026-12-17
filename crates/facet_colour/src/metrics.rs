@@ -14,6 +14,12 @@ pub fn rec709_display_to_lab(rgb: Rgb) -> [f64; 3] {
     xyz_to_lab(gamut::rgb_to_xyz(&gamut::REC709).apply(lin), gamut::xy_to_xyz(D65))
 }
 
+/// sRGB display encoded RGB to CIELAB (D65).
+pub fn srgb_display_to_lab(rgb: Rgb) -> [f64; 3] {
+    let lin = [TransferFn::Srgb.decode(rgb[0]) as f64, TransferFn::Srgb.decode(rgb[1]) as f64, TransferFn::Srgb.decode(rgb[2]) as f64];
+    xyz_to_lab(gamut::rgb_to_xyz(&gamut::REC709).apply(lin), gamut::xy_to_xyz(D65))
+}
+
 pub fn xyz_to_lab(xyz: [f64; 3], white: [f64; 3]) -> [f64; 3] {
     let f = |t: f64| {
         let d: f64 = 6.0 / 29.0;

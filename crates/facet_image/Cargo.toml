@@ -1,0 +1,22 @@
+[package]
+name = "facet_image"
+description = "Still image decode and encode for Facet: JPEG, PNG, WebP, TIFF, EXR, HEIC, with ICC profiles and EXIF/IPTC/XMP metadata."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+facet_core.workspace = true
+facet_colour.workspace = true
+thiserror.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "exr", "webp"] }
+exr = "1.74"
+png = "0.18"
+jpeg-encoder = "0.7"
+webp = "0.3"
+lcms2 = "6.3"
+kamadak-exif = "0.6"
+libheif-rs = "3.0"
+rayon = "1"
+
+[dev-dependencies]
