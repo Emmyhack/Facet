@@ -86,6 +86,16 @@ struct Transport {
     looping: bool,
 }
 
+enum StripAction {
+    Copy(ClipId),
+    Paste,
+    ApplyFrom(ClipId),
+    NewGroup,
+    JoinGroup(u64),
+    LeaveGroup,
+    Remove,
+}
+
 struct ExportDialog {
     codec: ExportCodec,
     still: ExportOptions,
@@ -132,6 +142,17 @@ pub struct FacetApp {
     auto_key: bool,
     /// The controls panel shows the layer's mask instead of its operations.
     mask_tab: bool,
+    /// The layer list edits the clip's group instead of the clip.
+    edit_group: bool,
+    /// Clips selected in the strip (the current clip is always one of them).
+    selected_clips: std::collections::BTreeSet<ClipId>,
+    /// Copied grade (Grade > Copy).
+    clipboard: Option<Grade>,
+    thumbs: crate::clip_strip::Thumbnails,
+    /// Gallery still textures by still id.
+    gallery_tex: std::collections::HashMap<u64, egui::TextureHandle>,
+    /// The viewer wipes against this gallery still instead of the source.
+    wipe_still: Option<u64>,
 }
 
 impl FacetApp {
@@ -185,6 +206,12 @@ impl FacetApp {
             pick: Pick::None,
             auto_key: false,
             mask_tab: false,
+            edit_group: false,
+            selected_clips: Default::default(),
+            clipboard: None,
+            thumbs: Default::default(),
+            gallery_tex: Default::default(),
+            wipe_still: None,
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -227,13 +254,16 @@ impl FacetApp {
             codec: info.codec.clone(),
             pixel_format: info.pixel_format.clone(),
         };
-        // v0.1 grades a single clip: replace any existing clip.
-        // TODO(v0.2): clip strip with many clips.
         let before = self.project.clone();
-        self.project.clips.clear();
-        self.project.grades.clear();
-        // Photos are viewed and shared in sRGB; video in Rec.709.
-        self.project.output_transform = if still.is_some() { OutputTransform::Srgb } else { OutputTransform::Rec709 };
+        if let Some(existing) = self.project.clips.iter().find(|c| c.path == path).map(|c| c.id) {
+            self.select_clip(existing);
+            return;
+        }
+        // The first clip decides the output: photos are viewed and shared in
+        // sRGB, video in Rec.709.
+        if self.project.clips.is_empty() {
+            self.project.output_transform = if still.is_some() { OutputTransform::Srgb } else { OutputTransform::Rec709 };
+        }
         let id = self.project.add_clip(path.to_path_buf(), guess, meta);
         self.history.record("Open clip", &before, &self.project);
         self.select_clip(id);
@@ -247,6 +277,12 @@ impl FacetApp {
         self.full_dirty = false;
         self.uploaded = None;
         self.clip = Some(id);
+        if !self.selected_clips.contains(&id) {
+            self.selected_clips = [id].into();
+        }
+        if self.editing_group().is_none() {
+            self.edit_group = false;
+        }
         self.transport = Transport { position: 0.0, speed: 0, looping: self.transport.looping };
         self.selected_layer = self.project.grade(id).and_then(|g| g.layers.first()).map(|l| l.id);
         let Some(clip) = self.project.clip(id) else { return };
@@ -307,9 +343,37 @@ impl FacetApp {
         clip.input_transform.prepare_with(self.still.as_ref().and_then(|s| s.icc_input.as_ref()))
     }
 
+    /// The group the current clip belongs to, when the layer list edits it.
+    fn editing_group(&self) -> Option<facet_project::GroupId> {
+        if !self.edit_group {
+            return None;
+        }
+        self.current_clip().and_then(|c| c.group).filter(|g| self.project.group(*g).is_some())
+    }
+
+    /// The grade the layer list edits: the clip's own, or its group's.
     fn grade_mut(&mut self) -> Option<&mut Grade> {
         let id = self.clip?;
-        Some(self.project.grade_mut(id))
+        match self.editing_group() {
+            Some(g) => self.project.group_mut(g).map(|g| &mut g.grade),
+            None => Some(self.project.grade_mut(id)),
+        }
+    }
+
+    /// A layer of the current clip or of its group (layer ids are unique).
+    fn layer(&self, id: u64) -> Option<&Layer> {
+        let clip = self.current_clip()?;
+        let own = self.project.grade(clip.id).and_then(|g| g.layers.iter().find(|l| l.id == id));
+        own.or_else(|| clip.group.and_then(|g| self.project.group(g)).and_then(|g| g.grade.layers.iter().find(|l| l.id == id)))
+    }
+
+    fn layer_mut(&mut self, id: u64) -> Option<&mut Layer> {
+        let clip = self.clip?;
+        let group = self.project.clip(clip).and_then(|c| c.group);
+        if self.project.grade(clip).map(|g| g.layers.iter().any(|l| l.id == id)).unwrap_or(false) {
+            return self.project.grade_mut(clip).layers.iter_mut().find(|l| l.id == id);
+        }
+        self.project.group_mut(group?)?.grade.layers.iter_mut().find(|l| l.id == id)
     }
 
     fn add_layer(&mut self, ops: Vec<Operation>) {
@@ -377,6 +441,330 @@ impl FacetApp {
         self.export_dialog.open = false;
     }
 
+    // ---- clip strip and grade management ------------------------------------------
+
+    fn clip_strip(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let defer = ctx.input(|i| i.pointer.any_down());
+        let clips: Vec<facet_project::Clip> = self.project.clips.clone();
+        let mut clicked: Option<(ClipId, egui::Modifiers)> = None;
+        let mut menu_action: Option<StripAction> = None;
+        egui::ScrollArea::horizontal().id_salt("strip").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for clip in &clips {
+                    self.thumbs.request(clip.id, clip.path.clone(), clip.metadata.frame_count);
+                    let input = self.input_stage(clip);
+                    let grade = self.project.effective_grade(clip.id, 0);
+                    let tex = self.thumbs.texture(&ctx, clip.id, &input, &grade, self.project.output_transform, defer);
+                    let selected = self.selected_clips.contains(&clip.id);
+                    let current = self.clip == Some(clip.id);
+                    let size = Vec2::new(crate::clip_strip::THUMB_WIDTH as f32, 90.0);
+                    let (rect, resp) = ui.allocate_exact_size(size + Vec2::new(0.0, 16.0), Sense::click());
+                    let img = Rect::from_min_size(rect.min, size);
+                    ui.painter().rect_filled(img, 2.0, Color32::from_gray(20));
+                    match tex {
+                        Some(t) => {
+                            let aspect = clip.metadata.width.max(1) as f32 / clip.metadata.height.max(1) as f32;
+                            let fit = Vec2::new(size.x.min(size.y * aspect), size.y.min(size.x / aspect));
+                            ui.painter().image(t, Rect::from_center_size(img.center(), fit), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            let msg = if self.thumbs.failed(clip.id) { "unreadable" } else { "…" };
+                            ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(12.0), Color32::GRAY);
+                        }
+                    }
+                    let border = if current { Color32::from_rgb(255, 200, 90) } else if selected { Color32::from_rgb(120, 160, 230) } else { Color32::from_gray(50) };
+                    ui.painter().rect_stroke(img, 2.0, Stroke::new(if current || selected { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
+                    let mut name = clip.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    if let Some(g) = clip.group.and_then(|g| self.project.group(g)) {
+                        name = format!("[{}] {name}", g.name);
+                    }
+                    ui.painter().text(Pos2::new(rect.left() + 2.0, img.bottom() + 2.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(11.0), Color32::from_gray(200));
+                    if resp.clicked() {
+                        clicked = Some((clip.id, ui.input(|i| i.modifiers)));
+                    }
+                    resp.context_menu(|ui| {
+                        if !self.selected_clips.contains(&clip.id) {
+                            clicked = Some((clip.id, egui::Modifiers::NONE));
+                        }
+                        let n = self.selected_clips.len().max(1);
+                        if ui.button("Copy grade").clicked() {
+                            menu_action = Some(StripAction::Copy(clip.id));
+                            ui.close();
+                        }
+                        if ui.add_enabled(self.clipboard.is_some(), egui::Button::new(format!("Paste grade to {n} clip(s)"))).clicked() {
+                            menu_action = Some(StripAction::Paste);
+                            ui.close();
+                        }
+                        if n > 1 && ui.button(format!("Apply this grade to {} selected", n - 1)).clicked() {
+                            menu_action = Some(StripAction::ApplyFrom(clip.id));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(format!("New group from {n} clip(s)")).clicked() {
+                            menu_action = Some(StripAction::NewGroup);
+                            ui.close();
+                        }
+                        let groups: Vec<(u64, String)> = self.project.groups.iter().map(|g| (g.id, g.name.clone())).collect();
+                        if !groups.is_empty() {
+                            ui.menu_button("Add to group", |ui| {
+                                for (id, name) in groups {
+                                    if ui.button(name).clicked() {
+                                        menu_action = Some(StripAction::JoinGroup(id));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        if clip.group.is_some() && ui.button("Remove from group").clicked() {
+                            menu_action = Some(StripAction::LeaveGroup);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Remove from project").clicked() {
+                            menu_action = Some(StripAction::Remove);
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        if self.thumbs.pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if let Some((id, m)) = clicked {
+            if m.command || m.ctrl {
+                if !self.selected_clips.remove(&id) {
+                    self.selected_clips.insert(id);
+                }
+                if self.selected_clips.is_empty() {
+                    self.selected_clips.insert(id);
+                }
+            } else if m.shift {
+                let pos = |x: ClipId| clips.iter().position(|c| c.id == x);
+                if let (Some(a), Some(b)) = (self.clip.and_then(pos), pos(id)) {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    self.selected_clips.extend(clips[lo..=hi].iter().map(|c| c.id));
+                }
+            } else {
+                self.selected_clips = [id].into();
+            }
+            if self.clip != Some(id) && !(m.command || m.ctrl || m.shift) {
+                self.select_clip(id);
+            }
+        }
+        if let Some(a) = menu_action {
+            self.strip_action(a);
+        }
+    }
+
+    /// A grade copy with fresh layer ids.
+    fn fresh_copy(&mut self, g: &Grade) -> Grade {
+        let mut g = g.clone();
+        for l in &mut g.layers {
+            l.id = self.project.alloc_id();
+        }
+        g
+    }
+
+    fn strip_action(&mut self, a: StripAction) {
+        let targets: Vec<ClipId> = self.selected_clips.iter().copied().collect();
+        match a {
+            StripAction::Copy(id) => {
+                self.clipboard = self.project.grade(id).cloned();
+                self.status = "Grade copied".into();
+            }
+            StripAction::Paste => {
+                let Some(g) = self.clipboard.clone() else { return };
+                for t in &targets {
+                    let copy = self.fresh_copy(&g);
+                    *self.project.grade_mut(*t) = copy;
+                }
+                self.status = format!("Pasted the grade to {} clip(s)", targets.len());
+            }
+            StripAction::ApplyFrom(src) => {
+                let Some(g) = self.project.grade(src).cloned() else { return };
+                let n = targets.iter().filter(|t| **t != src).count();
+                for t in targets.iter().filter(|t| **t != src) {
+                    let copy = self.fresh_copy(&g);
+                    *self.project.grade_mut(*t) = copy;
+                }
+                self.status = format!("Applied the grade to {n} clip(s)");
+            }
+            StripAction::NewGroup => {
+                let id = self.project.alloc_id();
+                let name = format!("Group {}", self.project.groups.len() + 1);
+                self.project.groups.push(facet_project::Group { id, name, grade: Grade::default() });
+                for t in &targets {
+                    if let Some(c) = self.project.clip_mut(*t) {
+                        c.group = Some(id);
+                    }
+                }
+            }
+            StripAction::JoinGroup(g) => {
+                for t in &targets {
+                    if let Some(c) = self.project.clip_mut(*t) {
+                        c.group = Some(g);
+                    }
+                }
+            }
+            StripAction::LeaveGroup => {
+                for t in &targets {
+                    if let Some(c) = self.project.clip_mut(*t) {
+                        c.group = None;
+                    }
+                }
+                // Groups nobody uses go away.
+                let used: std::collections::HashSet<u64> = self.project.clips.iter().filter_map(|c| c.group).collect();
+                self.project.groups.retain(|g| used.contains(&g.id));
+                self.edit_group = false;
+            }
+            StripAction::Remove => {
+                for t in &targets {
+                    self.project.clips.retain(|c| c.id != *t);
+                    self.project.grades.remove(t);
+                    self.thumbs.forget(*t);
+                }
+                self.selected_clips.clear();
+                match self.project.clips.first().map(|c| c.id) {
+                    Some(first) => self.select_clip(first),
+                    None => {
+                        self.clip = None;
+                        self.reader = None;
+                        self.source = None;
+                        self.preview = None;
+                        self.display_tex = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- stills gallery ------------------------------------------------------------
+
+    /// Where gallery images live: next to the saved project, else in the temp folder.
+    fn stills_dir(&self) -> PathBuf {
+        match &self.project_path {
+            Some(p) => p.with_extension("stills"),
+            None => std::env::temp_dir().join(format!("facet_stills_{}", std::process::id())),
+        }
+    }
+
+    /// Save the viewer's current image with the clip's grade.
+    fn grab_still(&mut self) {
+        let (Some(clip_id), Some(src)) = (self.clip, &self.source) else { return };
+        let Some(t) = self.engine.targets() else { return };
+        let (w, h) = (src.width(), src.height());
+        let bytes = match facet_gpu::context::read_texture(&self.gpu, &t.display, 8) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Could not grab still: {e}");
+                return;
+            }
+        };
+        let halves: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes);
+        // Gallery images are display references: keep them to 1920 wide.
+        let k = w.div_ceil(1920).max(1);
+        let (gw, gh) = (w / k, h / k);
+        let mut rgb = Vec::with_capacity((gw * gh * 3) as usize);
+        for y in 0..gh {
+            for x in 0..gw {
+                let i = (((y * k) * w + x * k) * 4) as usize;
+                for c in 0..3 {
+                    rgb.push((f16_to_f32(halves[i + c]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                }
+            }
+        }
+        let id = self.project.alloc_id();
+        let dir = self.stills_dir();
+        let file = dir.join(format!("still_{id}.png"));
+        let saved = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| image::save_buffer(&file, &rgb, gw, gh, image::ColorType::Rgb8).map_err(|e| e.to_string()));
+        if let Err(e) = saved {
+            self.status = format!("Could not save still: {e}");
+            return;
+        }
+        let frame = self.current_frame();
+        let name = format!("{} {}", self.current_clip().and_then(|c| c.path.file_stem()).unwrap_or_default().to_string_lossy(), frame + 1);
+        let grade = self.project.grade(clip_id).cloned().unwrap_or_default();
+        self.project.stills.push(facet_project::GalleryStill { id, name, clip: clip_id, frame, grade, image: file.display().to_string() });
+        self.status = "Still grabbed".into();
+    }
+
+    fn gallery_texture(&mut self, ctx: &egui::Context, still: &facet_project::GalleryStill) -> Option<egui::TextureId> {
+        if !self.gallery_tex.contains_key(&still.id) {
+            let img = image::open(&still.image).ok()?.to_rgb8();
+            let (w, h) = img.dimensions();
+            let ci = egui::ColorImage::from_rgb([w as usize, h as usize], img.as_raw());
+            self.gallery_tex.insert(still.id, ctx.load_texture(format!("still {}", still.id), ci, egui::TextureOptions::LINEAR));
+        }
+        self.gallery_tex.get(&still.id).map(|t| t.id())
+    }
+
+    fn gallery(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            widgets::section(ui, "Stills");
+            if ui.add_enabled(self.source.is_some(), egui::Button::new("Grab")).on_hover_text("Save this frame and its grade to the gallery (G)").clicked() {
+                self.grab_still();
+            }
+        });
+        let ctx = ui.ctx().clone();
+        let stills = self.project.stills.clone();
+        let mut apply = None;
+        let mut delete = None;
+        for s in &stills {
+            ui.push_id(s.id, |ui| {
+                ui.horizontal(|ui| {
+                    match self.gallery_texture(&ctx, s) {
+                        Some(t) => {
+                            ui.image((t, Vec2::new(64.0, 36.0)));
+                        }
+                        None => {
+                            ui.label("missing");
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(&s.name).small());
+                        ui.horizontal(|ui| {
+                            let wiping = self.wipe_still == Some(s.id);
+                            if ui.selectable_label(wiping, "Wipe").on_hover_text("Compare the viewer against this still").clicked() {
+                                self.wipe_still = if wiping { None } else { Some(s.id) };
+                                if self.wipe_still.is_some() && self.viewer.wipe.is_none() {
+                                    self.viewer.wipe = Some(0.5);
+                                }
+                            }
+                            if ui.small_button("Apply").on_hover_text("Replace the selected clips' grades with this still's").clicked() {
+                                apply = Some(s.grade.clone());
+                            }
+                            if ui.small_button("✕").clicked() {
+                                delete = Some(s.id);
+                            }
+                        });
+                    });
+                });
+            });
+        }
+        if let Some(g) = apply {
+            let targets: Vec<ClipId> = self.selected_clips.iter().copied().collect();
+            for t in targets {
+                let copy = self.fresh_copy(&g);
+                *self.project.grade_mut(t) = copy;
+            }
+        }
+        if let Some(id) = delete {
+            if let Some(s) = self.project.stills.iter().find(|s| s.id == id) {
+                // Only files Facet made in its own stills folder.
+                if Path::new(&s.image).parent() == Some(self.stills_dir().as_path()) {
+                    let _ = std::fs::remove_file(&s.image);
+                }
+            }
+            self.project.stills.retain(|s| s.id != id);
+            self.gallery_tex.remove(&id);
+            if self.wipe_still == Some(id) {
+                self.wipe_still = None;
+            }
+        }
+    }
+
     // ---- rendering ----------------------------------------------------------
 
     fn frame_count(&self) -> u64 {
@@ -439,7 +827,10 @@ impl FacetApp {
             None
         };
         let frame_no = index as u32;
-        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0, matte, frame: frame_no };
+        // Wiping against a gallery still: the GPU renders the graded frame
+        // everywhere and the viewer paints the still over the left part.
+        let wipe = if self.wipe_still.is_some() { None } else { self.viewer.wipe };
+        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: wipe.map(|f| (f * width as f32) as u32), flags: 0, matte, frame: frame_no };
         let Some(src) = &self.source else { return };
         let view = view_for(src.width());
         if self.last_view != Some(view) {
@@ -514,6 +905,9 @@ impl FacetApp {
                 cmd && i.key_pressed(Key::S),
             )
         });
+        if ctx.input(|i| !i.modifiers.command && i.key_pressed(Key::G)) {
+            self.grab_still();
+        }
         if undo {
             if let Some(p) = self.history.undo(&self.project) {
                 self.restore(p);
@@ -653,6 +1047,9 @@ impl eframe::App for FacetApp {
             });
         });
         egui::Panel::bottom("controls").default_size(330.0).resizable(true).show(ui, |ui| self.controls(ui));
+        if !self.project.clips.is_empty() {
+            egui::Panel::bottom("clip strip").resizable(false).show(ui, |ui| self.clip_strip(ui));
+        }
         egui::Panel::right("scopes").default_size(440.0).resizable(true).show(ui, |ui| self.scopes_panel(ui));
         egui::Panel::left("layers").default_size(270.0).resizable(true).show(ui, |ui| self.layers_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(14))).show(ui, |ui| self.viewer_panel(ui));
@@ -871,10 +1268,16 @@ impl FacetApp {
                     self.add_layer(vec![Operation::Primaries(Primaries::default())]);
                 }
             });
+            if let Some(g) = self.current_clip().and_then(|c| c.group).and_then(|g| self.project.group(g)).map(|g| g.name.clone()) {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.edit_group, false, "Clip");
+                    ui.selectable_value(&mut self.edit_group, true, format!("Group: {g}")).on_hover_text("Group layers apply after the clip's own, to every clip in the group");
+                });
+            }
             let selected = self.selected_layer;
             let mut select = None;
             let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
-            let grade = self.project.grade_mut(clip_id);
+            let Some(grade) = self.grade_mut() else { return };
             let n = grade.layers.len();
             // Top of the list is the last layer applied.
             for i in (0..n).rev() {
@@ -916,19 +1319,21 @@ impl FacetApp {
             if let Some(s) = select {
                 self.selected_layer = Some(s);
             }
+            ui.separator();
+            self.gallery(ui);
         });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         self.transport_bar(ui);
         ui.separator();
-        let Some(clip_id) = self.clip else { return };
+        let Some(_) = self.clip else { return };
         let Some(layer_id) = self.selected_layer else {
             ui.label("Select or add a layer to grade.");
             return;
         };
         let frame = self.current_frame();
-        let Some(shown) = self.project.grade(clip_id).and_then(|g| g.layers.iter().find(|l| l.id == layer_id)).map(|l| l.at(frame)) else { return };
+        let Some(shown) = self.layer(layer_id).map(|l| l.at(frame)) else { return };
         // The controls edit the layer as it is at this frame; the edit is
         // folded back into static values or keys.
         let mut layer = shown.clone();
@@ -1007,7 +1412,7 @@ impl FacetApp {
         }
         if layer != shown {
             let auto_key = self.auto_key;
-            if let Some(stored) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+            if let Some(stored) = self.layer_mut(layer_id) {
                 facet_core::anim::record_edit(stored, &shown, &layer, frame, auto_key);
             }
         }
@@ -1019,19 +1424,19 @@ impl FacetApp {
     /// Keyframe controls for the selected layer: key, delete, jump, auto key.
     fn key_bar(&mut self, ui: &mut egui::Ui) {
         let frame = self.current_frame();
-        let (Some(clip_id), Some(layer_id)) = (self.clip, self.selected_layer) else { return };
+        let (Some(_), Some(layer_id)) = (self.clip, self.selected_layer) else { return };
         if self.frame_count() <= 1 {
             return;
         }
-        let keys = self.project.grade(clip_id).and_then(|g| g.layers.iter().find(|l| l.id == layer_id)).map(facet_core::anim::key_frames).unwrap_or_default();
+        let keys = self.layer(layer_id).map(facet_core::anim::key_frames).unwrap_or_default();
         let on_key = keys.contains(&frame);
         if ui.button(if on_key { "◆" } else { "◇" }).on_hover_text("Keyframe every parameter of the layer here").clicked() {
-            if let Some(l) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+            if let Some(l) = self.layer_mut(layer_id) {
                 facet_core::anim::key_all(l, frame);
             }
         }
         if on_key && ui.small_button("Delete key").clicked() {
-            if let Some(l) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+            if let Some(l) = self.layer_mut(layer_id) {
                 facet_core::anim::remove_keys_at(l, frame);
             }
         }
@@ -1053,7 +1458,7 @@ impl FacetApp {
         let fps = self.fps();
         let cur = self.current_frame();
         let keys = match (self.clip, self.selected_layer) {
-            (Some(c), Some(l)) => self.project.grade(c).and_then(|g| g.layers.iter().find(|x| x.id == l)).map(facet_core::anim::key_frames).unwrap_or_default(),
+            (Some(_), Some(l)) => self.layer(l).map(facet_core::anim::key_frames).unwrap_or_default(),
             _ => Vec::new(),
         };
         ui.horizontal(|ui| {
@@ -1132,6 +1537,16 @@ impl FacetApp {
         let rect = Rect::from_center_size(avail.center() + self.viewer.pan, img * scale);
         let p = ui.painter_at(avail);
         p.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        if let (Some(sid), Some(w)) = (self.wipe_still, self.viewer.wipe) {
+            let still = self.project.stills.iter().find(|s| s.id == sid).cloned();
+            match still.and_then(|s| self.gallery_texture(ui.ctx(), &s)) {
+                Some(t) => {
+                    let left = Rect::from_min_max(rect.min, Pos2::new(rect.left() + w * rect.width(), rect.bottom()));
+                    p.image(t, left, Rect::from_min_max(Pos2::ZERO, Pos2::new(w, 1.0)), Color32::WHITE);
+                }
+                None => self.wipe_still = None,
+            }
+        }
         let handled = self.viewer_mask_tools(ui, &resp, rect, (dw, dh));
         // Split wipe handle; otherwise dragging pans.
         let wipe_id = resp.id.with("wipe_drag");
@@ -1151,7 +1566,8 @@ impl FacetApp {
                 ui.data_mut(|d| d.insert_temp(wipe_id, false));
             }
             p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.5, Color32::from_white_alpha(200)));
-            p.text(Pos2::new(x - 6.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, "before", egui::FontId::proportional(12.0), Color32::from_white_alpha(180));
+            let left_label = if self.wipe_still.is_some() { "still" } else { "before" };
+            p.text(Pos2::new(x - 6.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, left_label, egui::FontId::proportional(12.0), Color32::from_white_alpha(180));
             p.text(Pos2::new(x + 6.0, rect.top() + 6.0), egui::Align2::LEFT_TOP, "after", egui::FontId::proportional(12.0), Color32::from_white_alpha(180));
         } else if resp.dragged() {
             self.viewer.pan += resp.drag_delta();
@@ -1173,9 +1589,9 @@ impl FacetApp {
     fn viewer_mask_tools(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect, (dw, dh): (u32, u32)) -> bool {
         let (Some(clip_id), Some(layer_id)) = (self.clip, self.selected_layer) else { return false };
         let frame = self.current_frame();
-        let Some(grade) = self.project.grade(clip_id) else { return false };
-        let Some(index) = grade.layers.iter().position(|l| l.id == layer_id) else { return false };
-        let shown = grade.layers[index].at(frame);
+        let Some(shown) = self.layer(layer_id).map(|l| l.at(frame)) else { return false };
+        // Position in the rendered stack (clip layers, then the group's).
+        let Some(index) = self.project.combined_grade(clip_id).layers.iter().position(|l| l.id == layer_id) else { return false };
         let mut edited = shown.clone();
         let mut used = false;
         if self.mask_tab {
@@ -1201,7 +1617,7 @@ impl FacetApp {
         }
         if edited != shown {
             let auto_key = self.auto_key;
-            if let Some(stored) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+            if let Some(stored) = self.layer_mut(layer_id) {
                 facet_core::anim::record_edit(stored, &shown, &edited, frame, auto_key);
             }
         }
@@ -1292,6 +1708,18 @@ impl FacetApp {
                 ui.add_space(6.0);
             }
         });
+    }
+}
+
+/// IEEE half to f32 (the display texture is rgba16float).
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((h >> 10) & 0x1f) as i32;
+    let m = (h & 0x3ff) as f32;
+    sign * match e {
+        0 => m * 2f32.powi(-24),
+        31 => if m == 0.0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
 }
 
