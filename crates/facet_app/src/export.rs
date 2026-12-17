@@ -45,6 +45,7 @@ pub struct ExportRequest {
     pub source: PathBuf,
     pub output: PathBuf,
     pub input: InputStage,
+    /// The clip's layers then its group's, keyframes unresolved.
     pub grade: Grade,
     pub transform: OutputTransform,
     pub target: ExportTarget,
@@ -76,7 +77,9 @@ pub fn start(ctx: Arc<GpuContext>, req: ExportRequest) -> ExportJob {
 
 fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
     let e = |x: facet_io::IoError| x.to_string();
-    let cpu = Pipeline::with_input(req.input.clone(), &req.grade, req.transform);
+    // Keyframes resolve per frame; a static grade is uploaded once.
+    let animated = req.grade.is_animated();
+    let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(0), req.transform);
     let mut engine = GradeEngine::new(ctx);
     engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
     let codec = match &req.target {
@@ -123,8 +126,12 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
             (None, Some(f)) if index == 0 => f.clone(),
             _ => break,
         };
+        if animated && index > 0 {
+            let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(index), req.transform);
+            engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+        }
         let src = engine.upload(&frame, source.take());
-        engine.render(&src, &ViewOptions::default());
+        engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
         source = Some(src);
         if settings.width != info.width || settings.height != info.height {

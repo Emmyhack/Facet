@@ -2,6 +2,7 @@
 
 mod app;
 mod export;
+mod grade_ui;
 mod widgets;
 
 fn main() -> eframe::Result {

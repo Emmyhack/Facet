@@ -93,11 +93,14 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
     eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
     let src = eng.upload(frame, None);
     let flags = if working { FLAG_WORKING_OUTPUT } else { 0 };
-    eng.render(&src, &ViewOptions { flags, ..Default::default() });
+    const FRAME_NO: u32 = 17;
+    eng.render(&src, &ViewOptions { flags, frame: FRAME_NO, ..Default::default() });
     let gpu = eng.read_output().unwrap();
-    let aspect = frame.width as f32 / frame.height as f32;
-    let eval_at = |s: [f32; 3], pos: [f32; 2]| {
-        let cct = cpu.grade.apply_at(cpu.input.apply(s), pos, aspect);
+    let pyramid = cpu.pyramid(frame);
+    let eval_at = |s: [f32; 3], x: u32, y: u32| {
+        let src = cpu.input.apply(s);
+        let env = facet_core::pyramid::PixelEnv { x, y, width: frame.width, height: frame.height, frame: FRAME_NO, src, pyramid: pyramid.as_ref() };
+        let cct = cpu.grade.apply_env(src, &env);
         if working {
             cct
         } else {
@@ -108,8 +111,7 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
     for y in 0..frame.height {
         for x in 0..frame.width {
             let s = frame.signal_at(x, y);
-            let pos = [(x as f32 + 0.5) / frame.width as f32, (y as f32 + 0.5) / frame.height as f32];
-            let eval = |s: [f32; 3]| eval_at(s, pos);
+            let eval = |s: [f32; 3]| eval_at(s, x, y);
             let want = eval(s);
             let i = ((y * frame.width + x) * 4) as usize;
             let mut sens: Option<[f32; 3]> = None;
@@ -461,16 +463,42 @@ fn matte_view() {
     let t = eng.targets().unwrap();
     let bytes = facet_gpu::context::read_texture(&ctx, &t.display, 8).unwrap();
     let disp: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes);
-    let aspect = frame.width as f32 / frame.height as f32;
     let mut worst = 0.0f32;
     for y in 0..frame.height {
         for x in 0..frame.width {
-            let pos = [(x as f32 + 0.5) / frame.width as f32, (y as f32 + 0.5) / frame.height as f32];
-            let want = cpu.grade.matte_at(cpu.input.apply(frame.signal_at(x, y)), pos, aspect, 1);
+            let src = cpu.input.apply(frame.signal_at(x, y));
+            let env = facet_core::pyramid::PixelEnv { x, y, width: frame.width, height: frame.height, frame: 0, src, pyramid: None };
+            let want = cpu.grade.matte_env(src, &env, 1);
             let i = ((y * frame.width + x) * 4) as usize;
             worst = worst.max((f16_to_f32(disp[i]) - want).abs());
         }
     }
     // The display texture is half float.
     assert!(worst < 1e-3, "matte differs by {worst}");
+}
+
+/// Photo controls, including the spatial ones that read the blur pyramid,
+/// and a qualifier with denoise.
+#[test]
+fn photo_controls_and_pyramid() {
+    let frame = test_frame(21);
+    let tone = PhotoControls { highlights: -0.8, shadows: 0.6, whites: 0.3, blacks: -0.4, vibrance: 0.7, vignette: -0.6, vignette_midpoint: 0.3, vignette_feather: 0.6, grain: 0.5, grain_size: 1.7, ..Default::default() };
+    assert_parity("photo tone/vibrance/vignette/grain", run(&single(Operation::Photo(tone)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
+    for (name, c) in [
+        ("photo clarity", PhotoControls { clarity: 0.9, ..Default::default() }),
+        ("photo texture", PhotoControls { texture: -0.7, ..Default::default() }),
+        ("photo dehaze", PhotoControls { dehaze: 0.8, ..Default::default() }),
+        ("photo dehaze negative", PhotoControls { dehaze: -0.6, clarity: -0.4, ..Default::default() }),
+    ] {
+        assert_parity(name, run(&single(Operation::Photo(c)), InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, true));
+    }
+    let q = Qualifier { hue_center: 0.2, hue_width: 0.15, hue_softness: 0.1, luma_enabled: false, denoise: 6.0, ..Default::default() };
+    let g = Grade {
+        layers: vec![Layer {
+            mask: Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }], ..Default::default() },
+            operations: vec![Operation::Primaries(Primaries { exposure: 1.0, saturation: 1.4, ..Default::default() })],
+            ..Default::default()
+        }],
+    };
+    assert_parity("qualifier with denoise", run(&g, InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
 }

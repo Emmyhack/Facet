@@ -8,6 +8,7 @@ use crate::cpu::{hue_of, opponent};
 use crate::gamut;
 use crate::grade::*;
 use crate::math::{dot, Rgb};
+use crate::pyramid::PixelEnv;
 
 /// Smooth step from `lo` to `hi` (0 below, 1 above); a hard step at `lo`
 /// when the range is empty. (WGSL's smoothstep is undefined for lo >= hi.)
@@ -66,6 +67,17 @@ impl PreparedQualifier {
             k *= band(dot(x, self.luma_w), self.luma[1], self.luma[2], self.luma[3]);
         }
         k
+    }
+
+    /// Denoise keys on the layer input minus the source's fine detail
+    /// (radius `denoise` pixels at 1080 lines).
+    pub fn denoised(&self, x: Rgb, env: &PixelEnv) -> Rgb {
+        if self.denoise <= 0.0 {
+            return x;
+        }
+        let b = env.blur(self.denoise * env.height as f32 / 1080.0);
+        let s = env.src;
+        [x[0] - (s[0] - b[0]), x[1] - (s[1] - b[1]), x[2] - (s[2] - b[2])]
     }
 
     pub fn clean(&self, k: f32) -> f32 {
@@ -217,15 +229,20 @@ impl PreparedMask {
         Some(PreparedMask { invert: m.invert, components })
     }
 
-    /// The mask at a pixel. `x` is the layer input (what qualifiers key on).
-    pub fn value(&self, x: Rgb, pos: [f32; 2], aspect: f32) -> f32 {
+    pub fn needs_pyramid(&self) -> bool {
+        self.components.iter().any(|c| matches!(&c.source, PreparedSource::Qualifier(q) if q.denoise > 0.0))
+    }
+
+    /// The mask at a pixel. `x` is the layer input (what qualifiers key on);
+    /// `env` supplies the neighbourhood for qualifier denoise.
+    pub fn value(&self, x: Rgb, pos: [f32; 2], aspect: f32, env: &PixelEnv) -> f32 {
         let mut m: f32 = match self.components.first().map(|c| c.combine) {
             Some(Combine::Add) | None => 0.0,
             _ => 1.0,
         };
         for c in &self.components {
             let mut v = match &c.source {
-                PreparedSource::Qualifier(q) => q.clean(q.key(x)),
+                PreparedSource::Qualifier(q) => q.clean(q.key(q.denoised(x, env))),
                 PreparedSource::Window(w) => w.value(pos, aspect),
             };
             if c.invert {
@@ -330,7 +347,7 @@ mod tests {
         let circle = |x: f32| MaskComponent { source: MaskSource::Window(Window { shape: Shape::Circle { center: [x, 0.5], size: [0.2, 0.2], rotation: 0.0 }, feather_inside: 0.0, feather_outside: 0.0 }), ..Default::default() };
         let mut m = Mask { components: vec![circle(0.3), circle(0.6)], ..Default::default() };
         let pm = |m: &Mask| PreparedMask::new(m).unwrap();
-        let v = |m: &Mask, x: f32| pm(m).value([0.0; 3], [x, 0.5], 1.0);
+        let v = |m: &Mask, x: f32| pm(m).value([0.0; 3], [x, 0.5], 1.0, &PixelEnv::point([0.0; 3]));
         assert_eq!((v(&m, 0.2), v(&m, 0.7), v(&m, 0.95)), (1.0, 1.0, 0.0)); // union
         m.components[1].combine = Combine::Subtract;
         assert_eq!((v(&m, 0.2), v(&m, 0.45)), (1.0, 0.0));

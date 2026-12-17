@@ -10,6 +10,7 @@ use crate::gamut::{self, AP1, REC709};
 use crate::grade::*;
 use crate::lut::Lut;
 use crate::math::{dot, mix, Mat3, Rgb, M3};
+use crate::pyramid::PixelEnv;
 use crate::transfer::{acescct_decode, acescct_encode, spow};
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ pub enum PreparedOp {
     Curves(PreparedCurves),
     HueCurves(PreparedHueCurves),
     Lut(PreparedLut),
+    Photo(crate::photo::PreparedPhoto),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,23 +87,23 @@ impl PreparedGrade {
         PreparedGrade { layers }
     }
 
-    /// Apply the grade to one ACEScct pixel at the frame centre (for masks
-    /// with windows use [`PreparedGrade::apply_at`]).
+    /// Apply the grade to one ACEScct pixel with no position or
+    /// neighbourhood (windows see the frame centre, spatial ops a flat image).
     pub fn apply(&self, cct: Rgb) -> Rgb {
-        self.apply_at(cct, [0.5, 0.5], 1.0)
+        self.apply_env(cct, &PixelEnv::point(cct))
     }
 
-    /// Apply the grade to one ACEScct pixel at normalised position `pos`
-    /// (pixel centre / size) in a frame of `aspect` = width / height.
-    pub fn apply_at(&self, cct: Rgb, pos: [f32; 2], aspect: f32) -> Rgb {
+    /// Apply the grade to the pixel `env` describes (`cct` is normally `env.src`).
+    pub fn apply_env(&self, cct: Rgb, env: &PixelEnv) -> Rgb {
+        let (pos, aspect) = (env.pos(), env.aspect());
         let mut x = cct;
         for layer in &self.layers {
             let mut y = x;
             for op in &layer.ops {
-                y = op.apply(y);
+                y = op.apply_env(y, env);
             }
             let amount = match &layer.mask {
-                Some(m) => layer.opacity * m.value(x, pos, aspect),
+                Some(m) => layer.opacity * m.value(x, pos, aspect, env),
                 None => layer.opacity,
             };
             x = mix(x, y, amount);
@@ -110,20 +112,26 @@ impl PreparedGrade {
     }
 
     /// The mask of layer `index` (of the enabled layers) at a pixel: the matte view.
-    pub fn matte_at(&self, cct: Rgb, pos: [f32; 2], aspect: f32, index: usize) -> f32 {
+    pub fn matte_env(&self, cct: Rgb, env: &PixelEnv, index: usize) -> f32 {
+        let (pos, aspect) = (env.pos(), env.aspect());
         let mut x = cct;
         for (i, layer) in self.layers.iter().enumerate() {
-            let m = layer.mask.as_ref().map(|m| m.value(x, pos, aspect)).unwrap_or(1.0);
+            let m = layer.mask.as_ref().map(|m| m.value(x, pos, aspect, env)).unwrap_or(1.0);
             if i == index {
                 return m;
             }
             let mut y = x;
             for op in &layer.ops {
-                y = op.apply(y);
+                y = op.apply_env(y, env);
             }
             x = mix(x, y, layer.opacity * m);
         }
         1.0
+    }
+
+    /// Whether evaluating the grade reads the blur pyramid.
+    pub fn needs_pyramid(&self) -> bool {
+        self.layers.iter().any(|l| l.ops.iter().any(|o| o.needs_pyramid()) || l.mask.as_ref().map(|m| m.needs_pyramid()).unwrap_or(false))
     }
 
     pub fn has_windows(&self) -> bool {
@@ -154,6 +162,7 @@ fn prepare_op(op: &Operation) -> PreparedOp {
                 from_display: m.inverse().to_f32(),
             })
         }
+        Operation::Photo(p) => PreparedOp::Photo(crate::photo::PreparedPhoto::new(p)),
     }
 }
 
@@ -167,13 +176,23 @@ fn open_offset_curve(points: &[[f32; 2]]) -> Spline {
 }
 
 impl PreparedOp {
+    /// Apply at a single pixel with no neighbourhood (spatial ops see a flat image).
     pub fn apply(&self, x: Rgb) -> Rgb {
+        self.apply_env(x, &PixelEnv::point(x))
+    }
+
+    pub fn apply_env(&self, x: Rgb, env: &PixelEnv) -> Rgb {
         match self {
             PreparedOp::Primaries(p) => p.apply(x),
             PreparedOp::Curves(c) => c.apply(x),
             PreparedOp::HueCurves(h) => h.apply(x),
             PreparedOp::Lut(l) => l.apply(x),
+            PreparedOp::Photo(p) => p.apply(x, env),
         }
+    }
+
+    pub fn needs_pyramid(&self) -> bool {
+        matches!(self, PreparedOp::Photo(p) if p.p[4] != 0.0 || p.p[5] != 0.0 || p.p[6] != 0.0)
     }
 }
 

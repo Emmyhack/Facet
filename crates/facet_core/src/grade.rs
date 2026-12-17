@@ -250,6 +250,62 @@ pub enum Operation {
     Curves(Curves),
     HueCurves(HueCurves),
     Lut(LutOp),
+    Photo(PhotoControls),
+}
+
+/// Photo style controls (they work on video too). All amounts are -1..1
+/// unless noted; 0 is neutral.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhotoControls {
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    /// Mid scale local contrast (radius 2% of the height).
+    pub clarity: f32,
+    /// Fine detail (radius 0.25% of the height).
+    pub texture: f32,
+    pub dehaze: f32,
+    /// Saturation that favours muted colours.
+    pub vibrance: f32,
+    /// Negative darkens the corners.
+    pub vignette: f32,
+    /// Distance from the centre (0..1 of the half diagonal) where it starts.
+    pub vignette_midpoint: f32,
+    /// Width of the vignette ramp (0..1).
+    pub vignette_feather: f32,
+    /// 0..1
+    pub grain: f32,
+    /// Grain cell size in source pixels (1..4).
+    pub grain_size: f32,
+}
+
+impl Default for PhotoControls {
+    fn default() -> Self {
+        PhotoControls {
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            clarity: 0.0,
+            texture: 0.0,
+            dehaze: 0.0,
+            vibrance: 0.0,
+            vignette: 0.0,
+            vignette_midpoint: 0.5,
+            vignette_feather: 0.5,
+            grain: 0.0,
+            grain_size: 1.5,
+        }
+    }
+}
+
+impl PhotoControls {
+    /// Whether these settings read the blur pyramid.
+    pub fn is_spatial(&self) -> bool {
+        self.clarity != 0.0 || self.texture != 0.0 || self.dehaze != 0.0
+    }
 }
 
 impl Operation {
@@ -259,6 +315,7 @@ impl Operation {
             Operation::Curves(_) => "Curves",
             Operation::HueCurves(_) => "Hue curves",
             Operation::Lut(_) => "LUT",
+            Operation::Photo(_) => "Photo controls",
         }
     }
 
@@ -268,6 +325,7 @@ impl Operation {
             Operation::Curves(c) => *c == Curves::default(),
             Operation::HueCurves(h) => *h == HueCurves::default(),
             Operation::Lut(_) => false,
+            Operation::Photo(p) => *p == PhotoControls::default(),
         }
     }
 }

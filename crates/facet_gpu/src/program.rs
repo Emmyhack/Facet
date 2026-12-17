@@ -20,6 +20,7 @@ pub const OP_PRIMARIES: u32 = 3;
 pub const OP_CURVES: u32 = 4;
 pub const OP_HUE_CURVES: u32 = 5;
 pub const OP_LUT: u32 = 6;
+pub const OP_PHOTO: u32 = 7;
 
 /// `in_curve` value meaning: sample the input table at `in_table` in params.
 pub const CURVE_TABLE: u32 = 11;
@@ -52,7 +53,10 @@ pub struct Header {
     pub in_table: u32,
     /// Index of the layer whose mask the display shows (matte view), or NO_MATTE.
     pub matte_layer: u32,
-    pub _pad: [u32; 2],
+    /// Blur pyramid levels bound (0: none).
+    pub pyr_levels: u32,
+    /// Frame number within the clip (seeds grain).
+    pub frame: u32,
 }
 
 pub const NO_MATTE: u32 = u32::MAX;
@@ -65,6 +69,8 @@ pub struct Program {
     pub ops: Vec<[u32; 2]>,
     pub params: Vec<f32>,
     in_table: u32,
+    /// The grade reads the blur pyramid (the engine builds it each frame).
+    pub needs_pyramid: bool,
 }
 
 impl Program {
@@ -112,6 +118,11 @@ impl Program {
                         params.extend_from_slice(&l.lut.data);
                         ops.push([OP_LUT, off]);
                     }
+                    PreparedOp::Photo(ph) => {
+                        params.extend_from_slice(&ph.p);
+                        params.extend_from_slice(&ph.luma);
+                        ops.push([OP_PHOTO, off]);
+                    }
                 }
             }
             let off = params.len() as u32;
@@ -134,7 +145,7 @@ impl Program {
             }
             None => 0,
         };
-        Program { input: input.clone(), output: *output, ops, params, in_table }
+        Program { input: input.clone(), output: *output, ops, params, in_table, needs_pyramid: grade.needs_pyramid() }
     }
 
     pub fn header(&self, width: u32, height: u32, decode: &SignalDecode, wipe_x: i32, flags: u32) -> Header {
@@ -155,7 +166,8 @@ impl Program {
             flags,
             in_table: self.in_table,
             matte_layer: NO_MATTE,
-            _pad: [0; 2],
+            pyr_levels: if self.needs_pyramid { facet_core::pyramid::level_count(width, height) } else { 0 },
+            frame: 0,
         }
     }
 }
@@ -176,6 +188,7 @@ fn push_mask(p: &mut Vec<f32>, m: &facet_core::mask::PreparedMask) {
                 body.extend_from_slice(&q.luma);
                 body.extend_from_slice(&[q.clean_black, q.clean_white]);
                 body.extend_from_slice(&q.luma_w);
+                body.push(q.denoise);
                 1.0
             }
             PreparedSource::Window(w) => {

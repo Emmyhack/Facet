@@ -44,6 +44,9 @@ pub struct ViewOptions {
     pub flags: u32,
     /// Show this layer's mask (index among enabled layers) as grey: the matte view.
     pub matte: Option<u32>,
+    /// Frame number within the clip (seeds grain). Not a view setting, but
+    /// it travels with each render.
+    pub frame: u32,
 }
 
 pub struct Targets {
@@ -53,10 +56,33 @@ pub struct Targets {
     pub display_view: wgpu::TextureView,
 }
 
+/// The blur pyramid's two mip chains: `levels` holds the finished levels,
+/// `scratch` the horizontal blur.
+struct PyramidTextures {
+    levels: wgpu::Texture,
+    scratch: wgpu::Texture,
+    full_view: wgpu::TextureView,
+    source_size: (u32, u32),
+}
+
+struct PyramidPipelines {
+    layout0: [wgpu::BindGroupLayout; 2],
+    layout1: wgpu::BindGroupLayout,
+    empty_bind: wgpu::BindGroup,
+    first: [wgpu::ComputePipeline; 2],
+    down: wgpu::ComputePipeline,
+    blur_h: wgpu::ComputePipeline,
+    blur_v: wgpu::ComputePipeline,
+}
+
 pub struct GradeEngine {
     ctx: Arc<GpuContext>,
     layout: [wgpu::BindGroupLayout; 2],
     pipelines: [wgpu::ComputePipeline; 2],
+    pyr: PyramidPipelines,
+    pyramid: Option<PyramidTextures>,
+    /// Bound as the pyramid when the grade does not need one.
+    dummy_pyramid: wgpu::TextureView,
     header: wgpu::Buffer,
     ops: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -69,6 +95,15 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+fn float_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
         count: None,
     }
 }
@@ -109,11 +144,31 @@ impl GradeEngine {
                     },
                     storage_texture_entry(4, wgpu::TextureFormat::Rgba32Float),
                     storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
+                    float_texture_entry(6),
                 ],
             });
             let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("grade.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(SHADER.replace("{{INPUT_TEXTURE}}", decl).into()),
+            });
+            let layout0 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pyramid source"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    storage_entry(1),
+                    storage_entry(2),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture { sample_type: sample, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
+                ],
             });
             let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("grade"),
@@ -128,10 +183,52 @@ impl GradeEngine {
                 compilation_options: Default::default(),
                 cache: None,
             });
-            (layout, pipeline)
+            (layout, pipeline, module, layout0)
         };
-        let (lf, pf) = make(SourceFormat::F32);
-        let (lu, pu) = make(SourceFormat::U16);
+        let (lf, pf, module, l0f) = make(SourceFormat::F32);
+        let (lu, pu, module_u, l0u) = make(SourceFormat::U16);
+        let layout1 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pyramid level"),
+            entries: &[float_texture_entry(0), storage_texture_entry(1, wgpu::TextureFormat::Rgba32Float)],
+        });
+        let empty_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("empty"), entries: &[] });
+        let empty_bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("empty"), layout: &empty_layout, entries: &[] });
+        let pyr_pipeline = |module: &wgpu::ShaderModule, l0: &wgpu::BindGroupLayout, entry: &str| {
+            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: &[Some(l0), Some(&layout1)],
+                immediate_size: 0,
+            });
+            d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pyr = PyramidPipelines {
+            first: [pyr_pipeline(&module, &l0f, "pyr_first"), pyr_pipeline(&module_u, &l0u, "pyr_first")],
+            down: pyr_pipeline(&module, &empty_layout, "pyr_down"),
+            blur_h: pyr_pipeline(&module, &empty_layout, "pyr_blur_h"),
+            blur_v: pyr_pipeline(&module, &empty_layout, "pyr_blur_v"),
+            layout0: [l0f, l0u],
+            layout1,
+            empty_bind,
+        };
+        let dummy_pyramid = d
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("no pyramid"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let header = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grade header"),
             size: std::mem::size_of::<Header>() as u64,
@@ -147,6 +244,9 @@ impl GradeEngine {
             ctx,
             layout: [lf, lu],
             pipelines: [pf, pu],
+            pyr,
+            pyramid: None,
+            dummy_pyramid,
             header,
             program: None,
             targets: None,
@@ -261,12 +361,21 @@ impl GradeEngine {
         let wipe = view.wipe_x.map(|x| x as i32).unwrap_or(-1);
         let mut header = program.header(w, h, &src.decode, wipe, flags);
         header.matte_layer = view.matte.unwrap_or(crate::program::NO_MATTE);
+        header.frame = view.frame;
+        let levels = header.pyr_levels;
         self.ctx.queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         self.ensure_targets(w, h);
-        let t = self.targets.as_ref().unwrap();
         let idx = match src.format {
             SourceFormat::F32 => 0,
             SourceFormat::U16 => 1,
+        };
+        if levels > 0 {
+            self.encode_pyramid(enc, src, idx, levels);
+        }
+        let t = self.targets.as_ref().unwrap();
+        let pyr_view = match (&self.pyramid, levels) {
+            (Some(p), 1..) => &p.full_view,
+            _ => &self.dummy_pyramid,
         };
         let bind = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("grade"),
@@ -278,12 +387,78 @@ impl GradeEngine {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src.view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.output_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t.display_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(pyr_view) },
             ],
         });
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("grade"), timestamp_writes: None });
         pass.set_pipeline(&self.pipelines[idx]);
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+    }
+
+    /// Build the blur pyramid of the layer-stack input (see facet_core::pyramid).
+    fn encode_pyramid(&mut self, enc: &mut wgpu::CommandEncoder, src: &GpuSource, idx: usize, levels: u32) {
+        let (w, h) = (src.width(), src.height());
+        let d = &self.ctx.device;
+        let stale = self.pyramid.as_ref().map(|p| p.source_size != (w, h) || p.levels.mip_level_count() != levels).unwrap_or(true);
+        if stale {
+            let (w1, h1) = facet_core::pyramid::level_size(w, h, 1);
+            let make = |label| {
+                d.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w1, height: h1, depth_or_array_layers: 1 },
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba32Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+            let levels_tex = make("pyramid");
+            let scratch = make("pyramid scratch");
+            let full_view = levels_tex.create_view(&Default::default());
+            self.pyramid = Some(PyramidTextures { levels: levels_tex, scratch, full_view, source_size: (w, h) });
+        }
+        let p = self.pyramid.as_ref().unwrap();
+        let mip = |t: &wgpu::Texture, i: u32| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: i, mip_level_count: Some(1), ..Default::default() });
+        let group0 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pyramid source"),
+            layout: &self.pyr.layout0[idx],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.header.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.ops.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src.view) },
+            ],
+        });
+        let pass = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, g0: &wgpu::BindGroup, input: &wgpu::TextureView, output: &wgpu::TextureView, size: (u32, u32)| {
+            let g1 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pyramid level"),
+                layout: &self.pyr.layout1,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(output) },
+                ],
+            });
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pyramid"), timestamp_writes: None });
+            cp.set_pipeline(pipeline);
+            cp.set_bind_group(0, g0, &[]);
+            cp.set_bind_group(1, &g1, &[]);
+            cp.dispatch_workgroups(size.0.div_ceil(16), size.1.div_ceil(16), 1);
+        };
+        for k in 1..=levels {
+            let i = k - 1;
+            let size = facet_core::pyramid::level_size(w, h, k);
+            let (lv, sc) = (mip(&p.levels, i), mip(&p.scratch, i));
+            if k == 1 {
+                pass(enc, &self.pyr.first[idx], &group0, &sc, &lv, size);
+            } else {
+                pass(enc, &self.pyr.down, &self.pyr.empty_bind, &mip(&p.levels, i - 1), &lv, size);
+            }
+            pass(enc, &self.pyr.blur_h, &self.pyr.empty_bind, &lv, &sc, size);
+            pass(enc, &self.pyr.blur_v, &self.pyr.empty_bind, &sc, &lv, size);
+        }
     }
 
     /// Encode and submit.

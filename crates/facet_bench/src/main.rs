@@ -185,6 +185,50 @@ fn main() {
     let (lmean, lp95) = stats(lat);
     r.add("Parameter change to updated frame (1080p)", format!("{lmean:.2} ms (p95 {lp95:.2})"), "< 16 ms", lp95 < 16.0);
 
+    // ---- v0.2 spatial grade (information) ----------------------------------------
+    // Three layers plus photo controls reading the blur pyramid, a denoised
+    // qualifier and a feathered window: the heaviest v0.2 per-frame path.
+    {
+        let mut g = three_layer_grade(0.1);
+        g.layers.push(Layer {
+            id: 4,
+            operations: vec![Operation::Photo(PhotoControls { clarity: 0.5, dehaze: 0.3, texture: 0.2, shadows: 0.4, vibrance: 0.3, vignette: -0.4, grain: 0.2, ..Default::default() })],
+            mask: Mask {
+                components: vec![
+                    MaskComponent { source: MaskSource::Qualifier(Qualifier { hue_center: 0.08, hue_width: 0.08, denoise: 4.0, ..Default::default() }), ..Default::default() },
+                    MaskComponent { combine: Combine::Intersect, source: MaskSource::Window(Window::default()), ..Default::default() },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for (label, w, h) in [("1080p", W, H), ("UHD", 3840u32, 2160u32)] {
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    data.extend_from_slice(&[((x * 1023) / w) as u16, ((y * 1023) / h) as u16, ((x ^ y) & 1023) as u16, 1023]);
+                }
+            }
+            let f = facet_core::frame::Frame { width: w, height: h, data: facet_core::frame::PixelData::U16(data), decode: facet_core::frame::SignalDecode::full_rgb(10) };
+            let fs = eng.upload(&f, None);
+            eng.set_program(program(&g));
+            let mut t = Vec::new();
+            for i in 0..40 {
+                let start = Instant::now();
+                let mut enc = ctx.device.create_command_encoder(&Default::default());
+                eng.encode(&mut enc, &fs, &ViewOptions { frame: i, ..Default::default() });
+                scopes.encode(&mut enc, &eng.targets().unwrap().output_view, w, h);
+                ctx.queue.submit([enc.finish()]);
+                wait_gpu(&ctx);
+                if i >= 5 {
+                    t.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let (m, p95) = stats(t);
+            println!("  (v0.2 grade with pyramid, qualifier and window, {label}: {m:.2} ms, p95 {p95:.2})");
+        }
+    }
+
     // ---- 24 megapixel still -----------------------------------------------------
     {
         let (pw, ph) = (6000u32, 4000u32);

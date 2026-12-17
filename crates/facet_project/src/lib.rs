@@ -162,14 +162,19 @@ impl Project {
         self.groups.iter_mut().find(|g| g.id == id)
     }
 
+    /// A clip's layers then its group's, keyframes unresolved.
+    pub fn combined_grade(&self, clip: ClipId) -> Grade {
+        let mut layers = self.grade(clip).map(|g| g.layers.clone()).unwrap_or_default();
+        if let Some(g) = self.clip(clip).and_then(|c| c.group).and_then(|g| self.group(g)) {
+            layers.extend(g.grade.layers.iter().cloned());
+        }
+        Grade { layers }
+    }
+
     /// What renders for a clip at a frame: its own layers then its group's,
     /// with keyframes resolved.
     pub fn effective_grade(&self, clip: ClipId, frame: u64) -> Grade {
-        let mut layers = self.grade(clip).map(|g| g.at(frame).layers).unwrap_or_default();
-        if let Some(g) = self.clip(clip).and_then(|c| c.group).and_then(|g| self.group(g)) {
-            layers.extend(g.grade.at(frame).layers);
-        }
-        Grade { layers }
+        self.combined_grade(clip).at(frame)
     }
 
     pub fn to_json(&self) -> Result<String, ProjectError> {

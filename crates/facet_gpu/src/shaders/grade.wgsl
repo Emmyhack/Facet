@@ -12,7 +12,7 @@ struct Header {
     out_m0: vec4<f32>, out_m1: vec4<f32>, out_m2: vec4<f32>,
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
-    in_table: u32, matte_layer: u32, _p1: u32, _p2: u32,
+    in_table: u32, matte_layer: u32, pyr_levels: u32, frame: u32,
 };
 
 @group(0) @binding(0) var<uniform> H: Header;
@@ -21,6 +21,11 @@ struct Header {
 @group(0) @binding(3) var SRC: {{INPUT_TEXTURE}};
 @group(0) @binding(4) var OUT: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(5) var DISP: texture_storage_2d<rgba16float, write>;
+// Blur pyramid: mip k - 1 holds level k (facet_core::pyramid).
+@group(0) @binding(6) var PYR: texture_2d<f32>;
+// Pyramid build passes.
+@group(1) @binding(0) var PIN: texture_2d<f32>;
+@group(1) @binding(1) var POUT: texture_storage_2d<rgba32float, write>;
 
 const LOG2_10: f32 = 3.3219281;
 const LOG10_2: f32 = 0.30102999;
@@ -505,6 +510,132 @@ fn op_lut(o: u32, x: vec3<f32>) -> vec3<f32> {
     return cct3_encode(back);
 }
 
+// ---- blur pyramid (mirror facet_core::pyramid) ------------------------------
+
+var<private> PIXEL: vec2<u32>;
+var<private> SRC_CCT: vec3<f32>;
+
+fn pyr_sample(k: u32) -> vec3<f32> {
+    let d = textureDimensions(PYR, k - 1u);
+    let u = (f32(PIXEL.x) + 0.5) * f32(d.x) / f32(H.width) - 0.5;
+    let v = (f32(PIXEL.y) + 0.5) * f32(d.y) / f32(H.height) - 0.5;
+    let iu = floor(u);
+    let iv = floor(v);
+    let fu = u - iu;
+    let fv = v - iv;
+    let mx = i32(d.x) - 1;
+    let my = i32(d.y) - 1;
+    let x0 = clamp(i32(iu), 0, mx);
+    let x1 = clamp(i32(iu) + 1, 0, mx);
+    let y0 = clamp(i32(iv), 0, my);
+    let y1 = clamp(i32(iv) + 1, 0, my);
+    let p00 = textureLoad(PYR, vec2<i32>(x0, y0), i32(k) - 1).xyz;
+    let p10 = textureLoad(PYR, vec2<i32>(x1, y0), i32(k) - 1).xyz;
+    let p01 = textureLoad(PYR, vec2<i32>(x0, y1), i32(k) - 1).xyz;
+    let p11 = textureLoad(PYR, vec2<i32>(x1, y1), i32(k) - 1).xyz;
+    let top = p00 + (p10 - p00) * fu;
+    let bot = p01 + (p11 - p01) * fu;
+    return top + (bot - top) * fv;
+}
+
+fn blur_at(r: f32) -> vec3<f32> {
+    let n = H.pyr_levels;
+    if (r <= 1.0 || n == 0u) { return SRC_CCT; }
+    let t = min(flog2(r), f32(n));
+    let k0f = floor(t);
+    let f = t - k0f;
+    let k0 = u32(k0f);
+    var a = SRC_CCT;
+    if (k0 > 0u) { a = pyr_sample(k0); }
+    if (f == 0.0 || k0 >= n) { return a; }
+    let b = pyr_sample(k0 + 1u);
+    return a + (b - a) * f;
+}
+
+// ---- photo controls (mirror facet_core::photo) ------------------------------
+
+fn hash3(x: u32, y: u32, s: u32) -> u32 {
+    var h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (s * 0xcb1ab31fu);
+    h = h ^ (h >> 15u);
+    h = h * 0x2c1b3c6du;
+    h = h ^ (h >> 12u);
+    h = h * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return h;
+}
+
+fn rand3(x: u32, y: u32, s: u32) -> f32 {
+    return f32(hash3(x, y, s) >> 8u) * (2.0 / 16777216.0) - 1.0;
+}
+
+fn value_noise(gx: f32, gy: f32, seed: u32) -> f32 {
+    let fx = floor(gx);
+    let fy = floor(gy);
+    let ix = u32(fx);
+    let iy = u32(fy);
+    let tx = gx - fx;
+    let ty = gy - fy;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sy = ty * ty * (3.0 - 2.0 * ty);
+    let a = rand3(ix, iy, seed);
+    let b = rand3(ix + 1u, iy, seed);
+    let c = rand3(ix, iy + 1u, seed);
+    let d = rand3(ix + 1u, iy + 1u, seed);
+    let top = a + (b - a) * sx;
+    let bot = c + (d - c) * sx;
+    return top + (bot - top) * sy;
+}
+
+const STOP: f32 = 0.05707763;
+
+fn op_photo(o: u32, xin: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
+    let w = v3_at(o + 13u);
+    var x = xin;
+    let l = dot3(x, w);
+    let ws = 1.0 - soft_step(0.15, 0.45, l);
+    let wh = soft_step(0.38, 0.65, l);
+    let ww = soft_step(0.5, 0.8, l);
+    let wb = 1.0 - soft_step(0.0, 0.3, l);
+    x = x + vec3<f32>(STOP * (1.5 * (P[o + 1u] * ws + P[o] * wh) + P[o + 2u] * ww + P[o + 3u] * wb));
+    let h = f32(H.height);
+    if (P[o + 4u] != 0.0) {
+        let d = dot3(SRC_CCT, w) - dot3(blur_at(0.02 * h), w);
+        let u = clamp((dot3(x, w) - 0.1) / 0.7, 0.0, 1.0);
+        x = x + vec3<f32>(P[o + 4u] * 0.8 * d * (4.0 * u * (1.0 - u)));
+    }
+    if (P[o + 5u] != 0.0) {
+        let d = dot3(SRC_CCT, w) - dot3(blur_at(0.0025 * h), w);
+        x = x + vec3<f32>(P[o + 5u] * d);
+    }
+    if (P[o + 6u] != 0.0) {
+        let b = blur_at(0.05 * h);
+        let dark = clamp(min(min(acescct_decode(b.x), acescct_decode(b.y)), acescct_decode(b.z)), 0.0, 0.95);
+        let hz = P[o + 6u] * 0.8 * dark;
+        let lin = cct3_decode(x);
+        x = cct3_encode(max(lin - vec3<f32>(hz), lin * 0.1) / (1.0 - hz));
+    }
+    if (P[o + 7u] != 0.0) {
+        let a = x.x - 0.5 * (x.y + x.z);
+        let b = SQRT3_2 * (x.y - x.z);
+        let sat = sqrt(a * a + b * b);
+        var g: f32;
+        if (P[o + 7u] > 0.0) { g = 1.0 + P[o + 7u] * (1.0 - soft_step(0.0, 0.3, sat)); } else { g = 1.0 + P[o + 7u]; }
+        let l2 = dot3(x, w);
+        x = vec3<f32>(l2) + (x - vec3<f32>(l2)) * g;
+    }
+    if (P[o + 8u] != 0.0) {
+        let q = vec2<f32>((pos.x - 0.5) * 2.0, (pos.y - 0.5) * 2.0);
+        let d = sqrt(q.x * q.x + q.y * q.y) * 0.70710677;
+        x = x + vec3<f32>(P[o + 8u] * 2.0 * STOP * soft_step(P[o + 9u], P[o + 9u] + P[o + 10u], d));
+    }
+    if (P[o + 11u] > 0.0) {
+        let n = value_noise((f32(PIXEL.x) + 0.5) * P[o + 12u], (f32(PIXEL.y) + 0.5) * P[o + 12u], H.frame);
+        let t = clamp(dot3(x, w), 0.0, 1.0);
+        x = x + vec3<f32>(P[o + 11u] * 0.05 * n * (0.3 + 2.8 * t * (1.0 - t)));
+    }
+    return x;
+}
+
 // ---- masks (mirror facet_core::mask) -----------------------------------------
 
 fn soft_step(lo: f32, hi: f32, x: f32) -> f32 {
@@ -594,6 +725,13 @@ fn window_distance(kind: u32, o: u32, pos: vec2<f32>, aspect: f32) -> f32 {
     }
 }
 
+fn qualifier_input(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let dn = P[o + 17u];
+    if (dn <= 0.0) { return x; }
+    let b = blur_at(dn * f32(H.height) / 1080.0);
+    return x - (SRC_CCT - b);
+}
+
 fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
     let n = u32(P[o]);
     var c = o + 2u;
@@ -604,7 +742,7 @@ fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
         let body = c + 4u;
         var v: f32;
         if (kind == 1u) {
-            v = qualifier(body, x);
+            v = qualifier(body, qualifier_input(body, x));
         } else {
             v = 1.0 - soft_step(-P[body], P[body + 1u], window_distance(kind, body + 2u, pos, aspect));
         }
@@ -644,6 +782,7 @@ fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
             case 4u: { x = op_curves(op.y, x); }
             case 5u: { x = op_hue_curves(op.y, x); }
             case 6u: { x = op_lut(op.y, x); }
+            case 7u: { x = op_photo(op.y, x, pos); }
             default: {}
         }
     }
@@ -657,6 +796,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let code = vec3<f32>(textureLoad(SRC, px, 0).xyz);
     let s = mat_apply(H.dec_m0, H.dec_m1, H.dec_m2, code * H.dec_scale.xyz + H.dec_offset.xyz);
     let cct = input_stage(s);
+    PIXEL = gid.xy;
+    SRC_CCT = cct;
     let pos = vec2<f32>((f32(gid.x) + 0.5) / f32(H.width), (f32(gid.y) + 0.5) / f32(H.height));
     let aspect = f32(H.width) / f32(H.height);
     var graded = cct;
@@ -668,4 +809,65 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((H.flags & 1u) != 0u || i32(gid.x) < H.wipe_x) { disp = output_stage(cct); }
     if (H.matte_layer != 0xffffffffu) { disp = vec3<f32>(MATTE); }
     textureStore(DISP, px, vec4<f32>(clamp(disp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}
+
+// ---- pyramid build passes ----------------------------------------------------
+
+fn source_cct(p: vec2<i32>) -> vec3<f32> {
+    let code = vec3<f32>(textureLoad(SRC, p, 0).xyz);
+    let s = mat_apply(H.dec_m0, H.dec_m1, H.dec_m2, code * H.dec_scale.xyz + H.dec_offset.xyz);
+    return input_stage(s);
+}
+
+@compute @workgroup_size(16, 16)
+fn pyr_first(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = textureDimensions(POUT);
+    if (gid.x >= d.x || gid.y >= d.y) { return; }
+    let mx = i32(H.width) - 1;
+    let my = i32(H.height) - 1;
+    let x0 = min(2 * i32(gid.x), mx);
+    let x1 = min(2 * i32(gid.x) + 1, mx);
+    let y0 = min(2 * i32(gid.y), my);
+    let y1 = min(2 * i32(gid.y) + 1, my);
+    let v = ((source_cct(vec2<i32>(x0, y0)) + source_cct(vec2<i32>(x1, y0))) + (source_cct(vec2<i32>(x0, y1)) + source_cct(vec2<i32>(x1, y1)))) * 0.25;
+    textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(v, 1.0));
+}
+
+fn pin_at(x: i32, y: i32) -> vec3<f32> {
+    let d = vec2<i32>(textureDimensions(PIN));
+    return textureLoad(PIN, vec2<i32>(clamp(x, 0, d.x - 1), clamp(y, 0, d.y - 1)), 0).xyz;
+}
+
+@compute @workgroup_size(16, 16)
+fn pyr_down(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = textureDimensions(POUT);
+    if (gid.x >= d.x || gid.y >= d.y) { return; }
+    let x = 2 * i32(gid.x);
+    let y = 2 * i32(gid.y);
+    let v = ((pin_at(x, y) + pin_at(x + 1, y)) + (pin_at(x, y + 1) + pin_at(x + 1, y + 1))) * 0.25;
+    textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(v, 1.0));
+}
+
+fn tap5(m2: vec3<f32>, m1: vec3<f32>, c: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec3<f32> {
+    return (m2 + p2) * 0.0625 + (m1 + p1) * 0.25 + c * 0.375;
+}
+
+@compute @workgroup_size(16, 16)
+fn pyr_blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = textureDimensions(POUT);
+    if (gid.x >= d.x || gid.y >= d.y) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let v = tap5(pin_at(x - 2, y), pin_at(x - 1, y), pin_at(x, y), pin_at(x + 1, y), pin_at(x + 2, y));
+    textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(v, 1.0));
+}
+
+@compute @workgroup_size(16, 16)
+fn pyr_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = textureDimensions(POUT);
+    if (gid.x >= d.x || gid.y >= d.y) { return; }
+    let x = i32(gid.x);
+    let y = i32(gid.y);
+    let v = tap5(pin_at(x, y - 2), pin_at(x, y - 1), pin_at(x, y), pin_at(x, y + 1), pin_at(x, y + 2));
+    textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(v, 1.0));
 }

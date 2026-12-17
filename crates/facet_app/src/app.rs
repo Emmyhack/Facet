@@ -2,6 +2,7 @@
 //! transport, undo/redo, projects and export.
 
 use crate::export::{self, ExportJob, ExportRequest, ExportTarget};
+use crate::grade_ui::{self, Pick};
 use crate::widgets::{self, CurveStyle};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use facet_colour::{InputStage, InputTransform, OutputTransform, Pipeline};
@@ -125,6 +126,12 @@ pub struct FacetApp {
     status: String,
     export_dialog: ExportDialog,
     export_job: Option<ExportJob>,
+    /// What a click in the viewer does (the qualifier eyedropper).
+    pick: Pick,
+    /// Edits to unkeyed parameters start keyframe tracks.
+    auto_key: bool,
+    /// The controls panel shows the layer's mask instead of its operations.
+    mask_tab: bool,
 }
 
 impl FacetApp {
@@ -175,6 +182,9 @@ impl FacetApp {
             show_scopes: [true, true, true, false],
             export_dialog: ExportDialog { codec: ExportCodec::ProRes422Hq, still: ExportOptions::default(), open: false },
             export_job: None,
+            pick: Pick::None,
+            auto_key: false,
+            mask_tab: false,
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -358,7 +368,7 @@ impl FacetApp {
             source: clip.path.clone(),
             output,
             input: self.input_stage(&clip),
-            grade: self.project.grade(clip.id).cloned().unwrap_or_default(),
+            grade: self.project.combined_grade(clip.id),
             transform: self.project.output_transform,
             target,
             frame_count: clip.metadata.frame_count.max(1),
@@ -410,7 +420,7 @@ impl FacetApp {
             self.status = e;
         }
         let Some(clip) = self.project.clip(clip_id) else { return };
-        let key = (clip_id, self.project.grade(clip_id).cloned().unwrap_or_default(), clip.input_transform, self.project.output_transform);
+        let key = (clip_id, self.project.effective_grade(clip_id, index), clip.input_transform, self.project.output_transform);
         if self.last_program.as_ref() != Some(&key) {
             let cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
             let program = Program::new(&cpu.input, &cpu.grade, &cpu.output);
@@ -428,7 +438,8 @@ impl FacetApp {
         } else {
             None
         };
-        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0, matte };
+        let frame_no = index as u32;
+        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0, matte, frame: frame_no };
         let Some(src) = &self.source else { return };
         let view = view_for(src.width());
         if self.last_view != Some(view) {
@@ -916,77 +927,137 @@ impl FacetApp {
             ui.label("Select or add a layer to grade.");
             return;
         };
+        let frame = self.current_frame();
+        let Some(shown) = self.project.grade(clip_id).and_then(|g| g.layers.iter().find(|l| l.id == layer_id)).map(|l| l.at(frame)) else { return };
+        // The controls edit the layer as it is at this frame; the edit is
+        // folded back into static values or keys.
+        let mut layer = shown.clone();
         let mut import_lut = false;
-        let (curve_tab, hue_tab) = (&mut self.curve_tab, &mut self.hue_tab);
-        let grade = self.project.grade_mut(clip_id);
-        let Some(layer) = grade.layers.iter_mut().find(|l| l.id == layer_id) else { return };
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut layer.name).desired_width(140.0));
-            ui.label("Add:");
-            if ui.button("Primaries").clicked() {
-                layer.operations.push(Operation::Primaries(Primaries::default()));
-            }
-            if ui.button("Curves").clicked() {
-                layer.operations.push(Operation::Curves(Curves::default()));
-            }
-            if ui.button("Hue curves").clicked() {
-                layer.operations.push(Operation::HueCurves(HueCurves::default()));
-            }
-            if ui.button("LUT…").clicked() {
-                import_lut = true;
+            ui.selectable_value(&mut self.mask_tab, false, "Operations");
+            let mask_label = if layer.mask.is_active() { "Mask ●" } else { "Mask" };
+            ui.selectable_value(&mut self.mask_tab, true, mask_label);
+            ui.separator();
+            if !self.mask_tab {
+                ui.label("Add:");
+                if ui.button("Primaries").clicked() {
+                    layer.operations.push(Operation::Primaries(Primaries::default()));
+                }
+                if ui.button("Curves").clicked() {
+                    layer.operations.push(Operation::Curves(Curves::default()));
+                }
+                if ui.button("Hue curves").clicked() {
+                    layer.operations.push(Operation::HueCurves(HueCurves::default()));
+                }
+                if ui.button("Photo").on_hover_text("Highlights, shadows, clarity, dehaze, vibrance, vignette, grain").clicked() {
+                    layer.operations.push(Operation::Photo(PhotoControls::default()));
+                }
+                if ui.button("LUT…").clicked() {
+                    import_lut = true;
+                }
             }
         });
-        let mut remove = None;
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                for (k, op) in layer.operations.iter_mut().enumerate() {
-                    ui.push_id(k, |ui| {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(op.name()).strong());
-                                    if ui.small_button("Reset").clicked() {
-                                        reset_op(op);
-                                    }
-                                    if ui.small_button("✕").clicked() {
-                                        remove = Some(k);
+        if self.mask_tab {
+            grade_ui::mask_ui(ui, &mut layer.mask, &mut self.pick, &mut self.viewer.matte);
+        } else {
+            let (curve_tab, hue_tab) = (&mut self.curve_tab, &mut self.hue_tab);
+            let mut remove = None;
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for (k, op) in layer.operations.iter_mut().enumerate() {
+                        ui.push_id(k, |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(op.name()).strong());
+                                        if ui.small_button("Reset").clicked() {
+                                            reset_op(op);
+                                        }
+                                        if ui.small_button("✕").clicked() {
+                                            remove = Some(k);
+                                        }
+                                    });
+                                    match op {
+                                        Operation::Primaries(p) => primaries_ui(ui, p),
+                                        Operation::Curves(c) => curves_ui(ui, c, curve_tab),
+                                        Operation::HueCurves(h) => hue_curves_ui(ui, h, hue_tab),
+                                        Operation::Photo(p) => grade_ui::photo_ui(ui, p),
+                                        Operation::Lut(l) => {
+                                            ui.label(format!("{} ({} {:?})", Path::new(&l.source).file_name().unwrap_or_default().to_string_lossy(), l.lut.size, l.lut.kind));
+                                            egui::ComboBox::from_label("LUT space").selected_text(match l.space {
+                                                LutSpace::Working => "ACEScct",
+                                                LutSpace::Rec709 => "Rec.709 gamma 2.4",
+                                            })
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
+                                                ui.selectable_value(&mut l.space, LutSpace::Working, "ACEScct");
+                                            });
+                                        }
                                     }
                                 });
-                                match op {
-                                    Operation::Primaries(p) => primaries_ui(ui, p),
-                                    Operation::Curves(c) => curves_ui(ui, c, curve_tab),
-                                    Operation::HueCurves(h) => hue_curves_ui(ui, h, hue_tab),
-                                    Operation::Lut(l) => {
-                                        ui.label(format!("{} ({} {:?})", Path::new(&l.source).file_name().unwrap_or_default().to_string_lossy(), l.lut.size, l.lut.kind));
-                                        egui::ComboBox::from_label("LUT space").selected_text(match l.space {
-                                            LutSpace::Working => "ACEScct",
-                                            LutSpace::Rec709 => "Rec.709 gamma 2.4",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
-                                            ui.selectable_value(&mut l.space, LutSpace::Working, "ACEScct");
-                                        });
-                                    }
-                                }
                             });
                         });
-                    });
-                }
+                    }
+                });
             });
-        });
-        if let Some(k) = remove {
-            layer.operations.remove(k);
+            if let Some(k) = remove {
+                layer.operations.remove(k);
+            }
+        }
+        if layer != shown {
+            let auto_key = self.auto_key;
+            if let Some(stored) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+                facet_core::anim::record_edit(stored, &shown, &layer, frame, auto_key);
+            }
         }
         if import_lut {
             self.import_lut();
         }
     }
 
+    /// Keyframe controls for the selected layer: key, delete, jump, auto key.
+    fn key_bar(&mut self, ui: &mut egui::Ui) {
+        let frame = self.current_frame();
+        let (Some(clip_id), Some(layer_id)) = (self.clip, self.selected_layer) else { return };
+        if self.frame_count() <= 1 {
+            return;
+        }
+        let keys = self.project.grade(clip_id).and_then(|g| g.layers.iter().find(|l| l.id == layer_id)).map(facet_core::anim::key_frames).unwrap_or_default();
+        let on_key = keys.contains(&frame);
+        if ui.button(if on_key { "◆" } else { "◇" }).on_hover_text("Keyframe every parameter of the layer here").clicked() {
+            if let Some(l) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+                facet_core::anim::key_all(l, frame);
+            }
+        }
+        if on_key && ui.small_button("Delete key").clicked() {
+            if let Some(l) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+                facet_core::anim::remove_keys_at(l, frame);
+            }
+        }
+        if let Some(prev) = keys.iter().rev().find(|&&k| k < frame) {
+            if ui.small_button("◀◆").on_hover_text("Previous key").clicked() {
+                self.transport.position = *prev as f64;
+            }
+        }
+        if let Some(next) = keys.iter().find(|&&k| k > frame) {
+            if ui.small_button("◆▶").on_hover_text("Next key").clicked() {
+                self.transport.position = *next as f64;
+            }
+        }
+        ui.toggle_value(&mut self.auto_key, "Auto key").on_hover_text("Changing a parameter keys it at this frame");
+    }
+
     fn transport_bar(&mut self, ui: &mut egui::Ui) {
         let n = self.frame_count();
         let fps = self.fps();
         let cur = self.current_frame();
+        let keys = match (self.clip, self.selected_layer) {
+            (Some(c), Some(l)) => self.project.grade(c).and_then(|g| g.layers.iter().find(|x| x.id == l)).map(facet_core::anim::key_frames).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         ui.horizontal(|ui| {
+            self.key_bar(ui);
             let t = &mut self.transport;
             if ui.button("⏮").clicked() {
                 t.position = 0.0;
@@ -1002,11 +1073,24 @@ impl FacetApp {
             }
             ui.checkbox(&mut t.looping, "Loop");
             let mut f = cur as f64;
-            let width = (ui.available_width() - 260.0).max(100.0);
+            let width = (ui.available_width() - 480.0).max(100.0);
             ui.spacing_mut().slider_width = width;
-            if ui.add(egui::Slider::new(&mut f, 0.0..=(n.saturating_sub(1)) as f64).step_by(1.0).show_value(false)).changed() {
+            let slider = ui.add(egui::Slider::new(&mut f, 0.0..=(n.saturating_sub(1)) as f64).step_by(1.0).show_value(false));
+            if slider.changed() {
                 t.position = f;
                 t.speed = 0;
+            }
+            // Key markers of the selected layer under the scrubber.
+            if n > 1 {
+                for k in &keys {
+                    let x = slider.rect.left() + 6.0 + (*k as f32 / (n - 1) as f32) * (slider.rect.width() - 12.0);
+                    let y = slider.rect.bottom() - 2.0;
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![Pos2::new(x, y - 4.0), Pos2::new(x + 4.0, y), Pos2::new(x, y + 4.0), Pos2::new(x - 4.0, y)],
+                        Color32::from_rgb(255, 200, 90),
+                        Stroke::NONE,
+                    ));
+                }
             }
             let secs = cur as f64 / fps;
             let fr = (fps.round() as u64).max(1);
@@ -1048,9 +1132,11 @@ impl FacetApp {
         let rect = Rect::from_center_size(avail.center() + self.viewer.pan, img * scale);
         let p = ui.painter_at(avail);
         p.image(tex, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        let handled = self.viewer_mask_tools(ui, &resp, rect, (dw, dh));
         // Split wipe handle; otherwise dragging pans.
         let wipe_id = resp.id.with("wipe_drag");
-        if let Some(w) = self.viewer.wipe {
+        if handled {
+        } else if let Some(w) = self.viewer.wipe {
             let x = rect.left() + w * rect.width();
             let near = resp.hover_pos().map(|h| (h.x - x).abs() < 8.0).unwrap_or(false);
             if resp.dragged() && (near || ui.data(|d| d.get_temp::<bool>(wipe_id).unwrap_or(false))) {
@@ -1080,6 +1166,69 @@ impl FacetApp {
             (false, None) => "Fit".to_string(),
         };
         p.text(avail.left_top() + Vec2::new(8.0, 6.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(12.0), Color32::from_white_alpha(160));
+    }
+
+    /// Window handles and the qualifier eyedropper for the selected layer.
+    /// Returns true when the pointer was used (the viewer must not pan).
+    fn viewer_mask_tools(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect, (dw, dh): (u32, u32)) -> bool {
+        let (Some(clip_id), Some(layer_id)) = (self.clip, self.selected_layer) else { return false };
+        let frame = self.current_frame();
+        let Some(grade) = self.project.grade(clip_id) else { return false };
+        let Some(index) = grade.layers.iter().position(|l| l.id == layer_id) else { return false };
+        let shown = grade.layers[index].at(frame);
+        let mut edited = shown.clone();
+        let mut used = false;
+        if self.mask_tab {
+            used = grade_ui::window_overlay(ui, resp, rect, &mut edited.mask);
+        }
+        if let Pick::Qualifier(ci) = self.pick {
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if let (true, Some(pos)) = (resp.clicked(), resp.interact_pointer_pos()) {
+                used = true;
+                let widen = ui.input(|i| i.modifiers.shift);
+                let ix = ((pos.x - rect.left()) / rect.width() * dw as f32).floor() as i64;
+                let iy = ((pos.y - rect.top()) / rect.height() * dh as f32).floor() as i64;
+                let samples = self.layer_input_samples(clip_id, index, frame, ix, iy);
+                if let Some(MaskSource::Qualifier(q)) = edited.mask.components.get_mut(ci).map(|c| &mut c.source) {
+                    grade_ui::key_from_samples(q, &samples, widen);
+                }
+                if !widen {
+                    self.pick = Pick::None;
+                }
+            }
+        }
+        if edited != shown {
+            let auto_key = self.auto_key;
+            if let Some(stored) = self.project.grade_mut(clip_id).layers.iter_mut().find(|l| l.id == layer_id) {
+                facet_core::anim::record_edit(stored, &shown, &edited, frame, auto_key);
+            }
+        }
+        used
+    }
+
+    /// The input of layer `index` (what its qualifier keys on) in a 3x3 area
+    /// around source pixel (x, y).
+    fn layer_input_samples(&self, clip_id: ClipId, index: usize, frame: u64, x: i64, y: i64) -> Vec<facet_core::math::Rgb> {
+        let (Some(reader), Some(clip)) = (&self.reader, self.project.clip(clip_id)) else { return Vec::new() };
+        let Some(f) = reader.get(frame) else { return Vec::new() };
+        let input = self.input_stage(clip);
+        let before = Grade { layers: self.project.effective_grade(clip_id, frame).layers.into_iter().take(index).collect() };
+        let prepared = facet_core::PreparedGrade::new(&before);
+        let mut out = Vec::new();
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (px, py) = (x + dx, y + dy);
+                if px < 0 || py < 0 || px >= f.width as i64 || py >= f.height as i64 {
+                    continue;
+                }
+                let src = input.apply(f.signal_at(px as u32, py as u32));
+                let env = facet_core::pyramid::PixelEnv { x: px as u32, y: py as u32, width: f.width, height: f.height, frame: frame as u32, src, pyramid: None };
+                out.push(prepared.apply_env(src, &env));
+            }
+        }
+        out
     }
 
     fn scopes_panel(&mut self, ui: &mut egui::Ui) {
@@ -1152,6 +1301,7 @@ fn reset_op(op: &mut Operation) {
         Operation::Curves(c) => *c = Curves::default(),
         Operation::HueCurves(h) => *h = HueCurves::default(),
         Operation::Lut(_) => {}
+        Operation::Photo(p) => *p = PhotoControls::default(),
     }
 }
 

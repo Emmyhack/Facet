@@ -10,6 +10,8 @@ use facet_core::gamut::{self, Chromaticities};
 use facet_core::math::{Mat3, Rgb, M3};
 use std::sync::Arc;
 use facet_core::transfer::{acescct_decode, acescct_encode, SampledCurves, TransferFn};
+use facet_core::frame::Frame;
+use facet_core::pyramid::{PixelEnv, Pyramid};
 use facet_core::{Grade, PreparedGrade};
 use serde::{Deserialize, Serialize};
 
@@ -232,10 +234,18 @@ impl Pipeline {
         self.output.apply(self.grade.apply(self.input.apply(signal)))
     }
 
-    /// Process a pixel at normalised position `pos` (pixel centre / size) in a
-    /// frame of `aspect` = width / height: needed when masks use windows.
-    pub fn process_at(&self, signal: Rgb, pos: [f32; 2], aspect: f32) -> Rgb {
-        self.output.apply(self.grade.apply_at(self.input.apply(signal), pos, aspect))
+    /// The blur pyramid the grade needs for `frame`, if any.
+    pub fn pyramid(&self, frame: &Frame) -> Option<Pyramid> {
+        self.grade.needs_pyramid().then(|| Pyramid::build(frame.width, frame.height, |x, y| self.input.apply(frame.signal_at(x, y))))
+    }
+
+    /// The graded working value (ACEScct) of pixel (x, y): the CPU reference
+    /// for a whole frame, including windows and spatial ops. `pyramid` comes
+    /// from [`Pipeline::pyramid`]; `frame_no` seeds grain.
+    pub fn grade_pixel(&self, frame: &Frame, x: u32, y: u32, frame_no: u32, pyramid: Option<&Pyramid>) -> Rgb {
+        let src = self.input.apply(frame.signal_at(x, y));
+        let env = PixelEnv { x, y, width: frame.width, height: frame.height, frame: frame_no, src, pyramid };
+        self.grade.apply_env(src, &env)
     }
 
     /// The source pixel without the grade (the "before" view).
