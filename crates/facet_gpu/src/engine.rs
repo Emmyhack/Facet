@@ -42,6 +42,8 @@ pub struct ViewOptions {
     pub wipe_x: Option<u32>,
     /// Extra program flags (see `program::FLAG_*`).
     pub flags: u32,
+    /// Show this layer's mask (index among enabled layers) as grey: the matte view.
+    pub matte: Option<u32>,
 }
 
 pub struct Targets {
@@ -257,7 +259,8 @@ impl GradeEngine {
             flags |= FLAG_BEFORE;
         }
         let wipe = view.wipe_x.map(|x| x as i32).unwrap_or(-1);
-        let header = program.header(w, h, &src.decode, wipe, flags);
+        let mut header = program.header(w, h, &src.decode, wipe, flags);
+        header.matte_layer = view.matte.unwrap_or(crate::program::NO_MATTE);
         self.ctx.queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         self.ensure_targets(w, h);
         let t = self.targets.as_ref().unwrap();

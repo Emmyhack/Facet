@@ -1,13 +1,16 @@
 //! Facet colour engine core: colour maths, the grade data model and the CPU
 //! reference implementation of every operation. No UI, no GPU, no IO.
 
+pub mod anim;
 pub mod cpu;
 pub mod curve;
 pub mod fmath;
 pub mod frame;
 pub mod gamut;
+pub mod geometry;
 pub mod grade;
 pub mod lut;
+pub mod mask;
 pub mod math;
 pub mod transfer;
 

@@ -95,8 +95,9 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
     let flags = if working { FLAG_WORKING_OUTPUT } else { 0 };
     eng.render(&src, &ViewOptions { flags, ..Default::default() });
     let gpu = eng.read_output().unwrap();
-    let eval = |s: [f32; 3]| {
-        let cct = cpu.grade.apply(cpu.input.apply(s));
+    let aspect = frame.width as f32 / frame.height as f32;
+    let eval_at = |s: [f32; 3], pos: [f32; 2]| {
+        let cct = cpu.grade.apply_at(cpu.input.apply(s), pos, aspect);
         if working {
             cct
         } else {
@@ -107,6 +108,8 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
     for y in 0..frame.height {
         for x in 0..frame.width {
             let s = frame.signal_at(x, y);
+            let pos = [(x as f32 + 0.5) / frame.width as f32, (y as f32 + 0.5) / frame.height as f32];
+            let eval = |s: [f32; 3]| eval_at(s, pos);
             let want = eval(s);
             let i = ((y * frame.width + x) * 4) as usize;
             let mut sens: Option<[f32; 3]> = None;
@@ -395,4 +398,79 @@ fn f16_to_f32(h: u16) -> f32 {
         (s << 31) | ((e + 127 - 15) << 23) | (m << 13)
     };
     f32::from_bits(bits)
+}
+
+fn window(shape: Shape, fi: f32, fo: f32, combine: Combine, invert: bool) -> MaskComponent {
+    MaskComponent { enabled: true, combine, invert, source: MaskSource::Window(Window { shape, feather_inside: fi, feather_outside: fo }) }
+}
+
+/// Power windows of every shape, feathers inside and out, every combine
+/// mode and inversion, plus qualifiers keyed on the layer input.
+#[test]
+fn masks() {
+    let frame = test_frame(11);
+    let mut r = Rng(77);
+    let shapes = [
+        Shape::Circle { center: [0.4, 0.55], size: [0.3, 0.15], rotation: 30.0 },
+        Shape::Linear { center: [0.6, 0.4], size: [0.25, 0.2], rotation: -15.0, roundness: 0.4 },
+        Shape::Polygon { points: vec![[0.1, 0.1], [0.8, 0.2], [0.6, 0.9], [0.3, 0.6], [0.15, 0.8]] },
+        Shape::Gradient { center: [0.5, 0.5], rotation: 135.0 },
+    ];
+    for (i, shape) in shapes.iter().enumerate() {
+        let mask = Mask { components: vec![window(shape.clone(), 0.05, 0.1, Combine::Add, false)], ..Default::default() };
+        let g = Grade { layers: vec![Layer { mask, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() }] };
+        assert_parity(&format!("window {i}"), run(&g, InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
+    }
+    // Combination: circle, minus a rectangle, intersected with an inverted gradient, all inverted.
+    let mask = Mask {
+        invert: true,
+        components: vec![
+            window(shapes[0].clone(), 0.0, 0.2, Combine::Add, false),
+            window(shapes[1].clone(), 0.1, 0.0, Combine::Subtract, false),
+            window(shapes[3].clone(), 0.05, 0.05, Combine::Intersect, true),
+        ],
+        ..Default::default()
+    };
+    let q = Qualifier { hue_center: 0.1, hue_width: 0.15, hue_softness: 0.1, sat_low: 0.02, sat_high: 0.6, sat_softness: 0.05, luma_low: 0.2, luma_high: 0.8, luma_softness: 0.1, clean_black: 0.05, clean_white: 0.1, ..Default::default() };
+    let qual = Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }], ..Default::default() };
+    let layers = vec![
+        Layer { id: 1, mask, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() },
+        Layer { id: 2, opacity: 0.8, mask: qual, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() },
+    ];
+    let g = Grade { layers };
+    assert_parity("combined windows + qualifier, working", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, true));
+    assert_parity("combined windows + qualifier, display", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, false));
+}
+
+/// The matte view shows the selected layer's mask in grey.
+#[test]
+fn matte_view() {
+    let Some(ctx) = ctx() else { return };
+    let frame = test_frame(3);
+    let q = Qualifier { hue_center: 0.3, hue_width: 0.2, hue_softness: 0.1, luma_enabled: false, ..Default::default() };
+    let layers = vec![
+        Layer { id: 1, operations: vec![Operation::Primaries(Primaries { exposure: 0.7, ..Default::default() })], ..Default::default() },
+        Layer { id: 2, mask: Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }, window(Shape::default(), 0.0, 0.1, Combine::Intersect, false)], ..Default::default() }, ..Default::default() },
+    ];
+    let g = Grade { layers };
+    let cpu = Pipeline::new(InputTransform::Rec709, &g, OutputTransform::Rec709);
+    let mut eng = GradeEngine::new(ctx.clone());
+    eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+    let src = eng.upload(&frame, None);
+    eng.render(&src, &ViewOptions { matte: Some(1), ..Default::default() });
+    let t = eng.targets().unwrap();
+    let bytes = facet_gpu::context::read_texture(&ctx, &t.display, 8).unwrap();
+    let disp: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes);
+    let aspect = frame.width as f32 / frame.height as f32;
+    let mut worst = 0.0f32;
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let pos = [(x as f32 + 0.5) / frame.width as f32, (y as f32 + 0.5) / frame.height as f32];
+            let want = cpu.grade.matte_at(cpu.input.apply(frame.signal_at(x, y)), pos, aspect, 1);
+            let i = ((y * frame.width + x) * 4) as usize;
+            worst = worst.max((f16_to_f32(disp[i]) - want).abs());
+        }
+    }
+    // The display texture is half float.
+    assert!(worst < 1e-3, "matte differs by {worst}");
 }

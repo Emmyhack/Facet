@@ -74,6 +74,8 @@ struct Viewer {
     before: bool,
     /// Split wipe position as a fraction of the width.
     wipe: Option<f32>,
+    /// Show the selected layer's mask in grey.
+    matte: bool,
 }
 
 struct Transport {
@@ -165,7 +167,7 @@ impl FacetApp {
             last_change: std::time::Instant::now(),
             last_view: None,
             needs_render: true,
-            viewer: Viewer { zoom: None, pan: Vec2::ZERO, before: false, wipe: None },
+            viewer: Viewer { zoom: None, pan: Vec2::ZERO, before: false, wipe: None, matte: false },
             transport: Transport { position: 0.0, speed: 0, looping: true },
             selected_layer: None,
             curve_tab: CurveTab::Master,
@@ -419,7 +421,14 @@ impl FacetApp {
             self.last_program = Some(key);
             self.needs_render = true;
         }
-        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0 };
+        // Matte view: the selected layer's mask, as an index among enabled layers.
+        let matte = if self.viewer.matte {
+            let layers = &self.last_program.as_ref().map(|k| k.1.layers.clone()).unwrap_or_default();
+            layers.iter().filter(|l| l.enabled).position(|l| Some(l.id) == self.selected_layer).map(|i| i as u32)
+        } else {
+            None
+        };
+        let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: self.viewer.wipe.map(|f| (f * width as f32) as u32), flags: 0, matte };
         let Some(src) = &self.source else { return };
         let view = view_for(src.width());
         if self.last_view != Some(view) {

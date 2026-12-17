@@ -22,6 +22,8 @@ pub struct PreparedGrade {
 pub struct PreparedLayer {
     pub opacity: f32,
     pub ops: Vec<PreparedOp>,
+    /// None: the whole frame.
+    pub mask: Option<crate::mask::PreparedMask>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,22 +80,54 @@ impl PreparedGrade {
             .layers
             .iter()
             .filter(|l| l.enabled)
-            .map(|l| PreparedLayer { opacity: l.opacity.clamp(0.0, 1.0), ops: l.operations.iter().map(prepare_op).collect() })
+            .map(|l| PreparedLayer { opacity: l.opacity.clamp(0.0, 1.0), ops: l.operations.iter().map(prepare_op).collect(), mask: crate::mask::PreparedMask::new(&l.mask) })
             .collect();
         PreparedGrade { layers }
     }
 
-    /// Apply the grade to one ACEScct pixel.
+    /// Apply the grade to one ACEScct pixel at the frame centre (for masks
+    /// with windows use [`PreparedGrade::apply_at`]).
     pub fn apply(&self, cct: Rgb) -> Rgb {
+        self.apply_at(cct, [0.5, 0.5], 1.0)
+    }
+
+    /// Apply the grade to one ACEScct pixel at normalised position `pos`
+    /// (pixel centre / size) in a frame of `aspect` = width / height.
+    pub fn apply_at(&self, cct: Rgb, pos: [f32; 2], aspect: f32) -> Rgb {
         let mut x = cct;
         for layer in &self.layers {
             let mut y = x;
             for op in &layer.ops {
                 y = op.apply(y);
             }
-            x = mix(x, y, layer.opacity);
+            let amount = match &layer.mask {
+                Some(m) => layer.opacity * m.value(x, pos, aspect),
+                None => layer.opacity,
+            };
+            x = mix(x, y, amount);
         }
         x
+    }
+
+    /// The mask of layer `index` (of the enabled layers) at a pixel: the matte view.
+    pub fn matte_at(&self, cct: Rgb, pos: [f32; 2], aspect: f32, index: usize) -> f32 {
+        let mut x = cct;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let m = layer.mask.as_ref().map(|m| m.value(x, pos, aspect)).unwrap_or(1.0);
+            if i == index {
+                return m;
+            }
+            let mut y = x;
+            for op in &layer.ops {
+                y = op.apply(y);
+            }
+            x = mix(x, y, layer.opacity * m);
+        }
+        1.0
+    }
+
+    pub fn has_windows(&self) -> bool {
+        self.layers.iter().any(|l| l.mask.as_ref().map(|m| m.components.iter().any(|c| matches!(c.source, crate::mask::PreparedSource::Window(_)))).unwrap_or(false))
     }
 }
 

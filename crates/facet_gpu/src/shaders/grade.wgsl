@@ -12,7 +12,7 @@ struct Header {
     out_m0: vec4<f32>, out_m1: vec4<f32>, out_m2: vec4<f32>,
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
-    in_table: u32, _p0: u32, _p1: u32, _p2: u32,
+    in_table: u32, matte_layer: u32, _p1: u32, _p2: u32,
 };
 
 @group(0) @binding(0) var<uniform> H: Header;
@@ -505,15 +505,139 @@ fn op_lut(o: u32, x: vec3<f32>) -> vec3<f32> {
     return cct3_encode(back);
 }
 
-fn grade(cct: vec3<f32>) -> vec3<f32> {
+// ---- masks (mirror facet_core::mask) -----------------------------------------
+
+fn soft_step(lo: f32, hi: f32, x: f32) -> f32 {
+    if (hi <= lo) {
+        if (x >= lo) { return 1.0; }
+        return 0.0;
+    }
+    let t = clamp((x - lo) / (hi - lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn band(v: f32, lo: f32, hi: f32, soft: f32) -> f32 {
+    return soft_step(lo - soft, lo, v) * (1.0 - soft_step(hi, hi + soft, v));
+}
+
+fn qualifier(o: u32, x: vec3<f32>) -> f32 {
+    let a = x.x - 0.5 * (x.y + x.z);
+    let b = SQRT3_2 * (x.y - x.z);
+    var k = 1.0;
+    if (P[o] != 0.0) {
+        let h = hue_of(a, b) - P[o + 1u] + 0.5;
+        let d = abs(h - floor(h) - 0.5);
+        k = k * (1.0 - soft_step(P[o + 2u], P[o + 2u] + P[o + 3u], d));
+    }
+    if (P[o + 4u] != 0.0) {
+        k = k * band(sqrt(a * a + b * b), P[o + 5u], P[o + 6u], P[o + 7u]);
+    }
+    if (P[o + 8u] != 0.0) {
+        k = k * band(dot3(x, v3_at(o + 14u)), P[o + 9u], P[o + 10u], P[o + 11u]);
+    }
+    let range = max(1.0 - P[o + 13u] - P[o + 12u], 1e-4);
+    return clamp((k - P[o + 12u]) / range, 0.0, 1.0);
+}
+
+fn to_local(p: vec2<f32>, o: u32, aspect: f32) -> vec2<f32> {
+    let d = vec2<f32>(p.x - P[o] * aspect, p.y - P[o + 1u]);
+    let c = P[o + 4u];
+    let s = P[o + 5u];
+    return vec2<f32>(d.x * c + d.y * s, -d.x * s + d.y * c);
+}
+
+fn window_distance(kind: u32, o: u32, pos: vec2<f32>, aspect: f32) -> f32 {
+    let p = vec2<f32>(pos.x * aspect, pos.y);
+    switch kind {
+        case 2u: {
+            let q = to_local(p, o, aspect);
+            let r = vec2<f32>(P[o + 2u], P[o + 3u]);
+            let k0 = sqrt((q.x / r.x) * (q.x / r.x) + (q.y / r.y) * (q.y / r.y));
+            let k1 = sqrt((q.x / (r.x * r.x)) * (q.x / (r.x * r.x)) + (q.y / (r.y * r.y)) * (q.y / (r.y * r.y)));
+            if (k1 < 1e-12) { return -min(r.x, r.y); }
+            return k0 * (k0 - 1.0) / k1;
+        }
+        case 3u: {
+            let q = to_local(p, o, aspect);
+            let b = vec2<f32>(P[o + 2u], P[o + 3u]);
+            let rr = P[o + 6u] * min(b.x, b.y);
+            let qa = vec2<f32>(abs(q.x) - b.x + rr, abs(q.y) - b.y + rr);
+            let outside = sqrt(max(qa.x, 0.0) * max(qa.x, 0.0) + max(qa.y, 0.0) * max(qa.y, 0.0));
+            return outside + min(max(qa.x, qa.y), 0.0) - rr;
+        }
+        case 4u: {
+            let n = u32(P[o]);
+            if (n < 3u) { return 1.0; }
+            let v0 = vec2<f32>(P[o + 1u] * aspect, P[o + 2u]);
+            var d = (p.x - v0.x) * (p.x - v0.x) + (p.y - v0.y) * (p.y - v0.y);
+            var s = 1.0;
+            var j = n - 1u;
+            for (var i = 0u; i < n; i = i + 1u) {
+                let vi = vec2<f32>(P[o + 1u + 2u * i] * aspect, P[o + 2u + 2u * i]);
+                let vj = vec2<f32>(P[o + 1u + 2u * j] * aspect, P[o + 2u + 2u * j]);
+                let e = vj - vi;
+                let w = p - vi;
+                let t = clamp((w.x * e.x + w.y * e.y) / max(e.x * e.x + e.y * e.y, 1e-12), 0.0, 1.0);
+                let bb = vec2<f32>(w.x - e.x * t, w.y - e.y * t);
+                d = min(d, bb.x * bb.x + bb.y * bb.y);
+                let c1 = p.y >= vi.y;
+                let c2 = p.y < vj.y;
+                let c3 = e.x * w.y > e.y * w.x;
+                if ((c1 && c2 && c3) || (!c1 && !c2 && !c3)) { s = -s; }
+                j = i;
+            }
+            return s * sqrt(d);
+        }
+        default: {
+            return -((p.x - P[o] * aspect) * P[o + 2u] + (p.y - P[o + 1u]) * P[o + 3u]);
+        }
+    }
+}
+
+fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
+    let n = u32(P[o]);
+    var c = o + 2u;
+    var m = 0.0;
+    if (n > 0u && P[c + 1u] != 0.0) { m = 1.0; }
+    for (var i = 0u; i < n; i = i + 1u) {
+        let kind = u32(P[c]);
+        let body = c + 4u;
+        var v: f32;
+        if (kind == 1u) {
+            v = qualifier(body, x);
+        } else {
+            v = 1.0 - soft_step(-P[body], P[body + 1u], window_distance(kind, body + 2u, pos, aspect));
+        }
+        if (P[c + 2u] != 0.0) { v = 1.0 - v; }
+        let combine = u32(P[c + 1u]);
+        if (combine == 0u) { m = max(m, v); }
+        else if (combine == 1u) { m = m * (1.0 - v); }
+        else { m = min(m, v); }
+        c = body + u32(P[c + 3u]);
+    }
+    if (P[o + 1u] != 0.0) { m = 1.0 - m; }
+    return m;
+}
+
+var<private> MATTE: f32 = 1.0;
+
+fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
     var x = cct;
     var layer_in = cct;
+    var layer_index = 0u;
     for (var i = 0u; i < H.op_count; i = i + 1u) {
         let op = OPS[i];
         switch op.x {
             case 1u: { layer_in = x; }
             case 2u: {
-                let t = P[op.y];
+                var t = P[op.y];
+                var m = 1.0;
+                if (P[op.y + 1u] != 0.0) {
+                    m = mask_value(op.y + 2u, layer_in, pos, aspect);
+                    t = t * m;
+                }
+                if (layer_index == H.matte_layer) { MATTE = m; }
+                layer_index = layer_index + 1u;
                 x = layer_in + (x - layer_in) * t;
             }
             case 3u: { x = op_primaries(op.y, x); }
@@ -533,12 +657,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let code = vec3<f32>(textureLoad(SRC, px, 0).xyz);
     let s = mat_apply(H.dec_m0, H.dec_m1, H.dec_m2, code * H.dec_scale.xyz + H.dec_offset.xyz);
     let cct = input_stage(s);
+    let pos = vec2<f32>((f32(gid.x) + 0.5) / f32(H.width), (f32(gid.y) + 0.5) / f32(H.height));
+    let aspect = f32(H.width) / f32(H.height);
     var graded = cct;
-    if ((H.flags & 4u) == 0u) { graded = grade(cct); }
+    if ((H.flags & 4u) == 0u) { graded = grade(cct, pos, aspect); }
     var out: vec3<f32>;
     if ((H.flags & 2u) != 0u) { out = graded; } else { out = output_stage(graded); }
     textureStore(OUT, px, vec4<f32>(out, 1.0));
     var disp = out;
     if ((H.flags & 1u) != 0u || i32(gid.x) < H.wipe_x) { disp = output_stage(cct); }
+    if (H.matte_layer != 0xffffffffu) { disp = vec3<f32>(MATTE); }
     textureStore(DISP, px, vec4<f32>(clamp(disp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
 }

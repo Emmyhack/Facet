@@ -50,8 +50,12 @@ pub struct Header {
     pub flags: u32,
     /// Params offset of the input table: n, then 3 * n samples.
     pub in_table: u32,
-    pub _pad: [u32; 3],
+    /// Index of the layer whose mask the display shows (matte view), or NO_MATTE.
+    pub matte_layer: u32,
+    pub _pad: [u32; 2],
 }
+
+pub const NO_MATTE: u32 = u32::MAX;
 
 /// The parts of a render that depend on the grade (not on the frame).
 #[derive(Clone, Debug)]
@@ -112,6 +116,13 @@ impl Program {
             }
             let off = params.len() as u32;
             params.push(layer.opacity);
+            match &layer.mask {
+                Some(m) => {
+                    params.push(1.0);
+                    push_mask(&mut params, m);
+                }
+                None => params.push(0.0),
+            }
             ops.push([OP_LAYER_END, off]);
         }
         let in_table = match &input.table {
@@ -143,8 +154,60 @@ impl Program {
             wipe_x,
             flags,
             in_table: self.in_table,
-            _pad: [0; 3],
+            matte_layer: NO_MATTE,
+            _pad: [0; 2],
         }
+    }
+}
+
+/// Mask layout: [count, invert] then per component
+/// [kind, combine, invert, len, params(len)]. Kinds: 1 qualifier, 2 ellipse,
+/// 3 rectangle, 4 polygon, 5 half plane.
+fn push_mask(p: &mut Vec<f32>, m: &facet_core::mask::PreparedMask) {
+    use facet_core::grade::Combine;
+    use facet_core::mask::{PreparedShape, PreparedSource};
+    p.extend_from_slice(&[m.components.len() as f32, m.invert as u32 as f32]);
+    for c in &m.components {
+        let mut body: Vec<f32> = Vec::new();
+        let kind = match &c.source {
+            PreparedSource::Qualifier(q) => {
+                body.extend_from_slice(&q.hue);
+                body.extend_from_slice(&q.sat);
+                body.extend_from_slice(&q.luma);
+                body.extend_from_slice(&[q.clean_black, q.clean_white]);
+                body.extend_from_slice(&q.luma_w);
+                1.0
+            }
+            PreparedSource::Window(w) => {
+                body.extend_from_slice(&[w.feather_in, w.feather_out]);
+                match &w.shape {
+                    PreparedShape::Ellipse { c, r, cs } => {
+                        body.extend_from_slice(&[c[0], c[1], r[0], r[1], cs[0], cs[1]]);
+                        2.0
+                    }
+                    PreparedShape::Rect { c, b, cs, round } => {
+                        body.extend_from_slice(&[c[0], c[1], b[0], b[1], cs[0], cs[1], *round]);
+                        3.0
+                    }
+                    PreparedShape::Polygon { pts } => {
+                        body.push(pts.len() as f32);
+                        body.extend(pts.iter().flatten());
+                        4.0
+                    }
+                    PreparedShape::HalfPlane { c, dir } => {
+                        body.extend_from_slice(&[c[0], c[1], dir[0], dir[1]]);
+                        5.0
+                    }
+                }
+            }
+        };
+        let combine = match c.combine {
+            Combine::Add => 0.0,
+            Combine::Subtract => 1.0,
+            Combine::Intersect => 2.0,
+        };
+        p.extend_from_slice(&[kind, combine, c.invert as u32 as f32, body.len() as f32]);
+        p.extend(body);
     }
 }
 

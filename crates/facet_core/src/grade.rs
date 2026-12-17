@@ -35,6 +35,8 @@ pub struct Layer {
     pub blend: BlendMode,
     pub mask: Mask,
     pub operations: Vec<Operation>,
+    /// Keyframed parameters (empty: everything is static).
+    pub tracks: Vec<Track>,
 }
 
 impl Default for Layer {
@@ -45,8 +47,9 @@ impl Default for Layer {
             enabled: true,
             opacity: 1.0,
             blend: BlendMode::Normal,
-            mask: Mask::None,
+            mask: Mask::default(),
             operations: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -59,12 +62,185 @@ pub enum BlendMode {
     Normal,
 }
 
-/// Layer mask. v0.1 has none; qualifiers and windows arrive in v0.2.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Mask {
+/// Layer mask: where the layer applies. An empty mask is the whole frame.
+/// Components combine in order onto the first one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mask {
+    pub enabled: bool,
+    pub invert: bool,
+    pub components: Vec<MaskComponent>,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Mask { enabled: true, invert: false, components: Vec::new() }
+    }
+}
+
+impl Mask {
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.components.iter().any(|c| c.enabled)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaskComponent {
+    pub enabled: bool,
+    pub combine: Combine,
+    pub invert: bool,
+    pub source: MaskSource,
+}
+
+impl Default for MaskComponent {
+    fn default() -> Self {
+        MaskComponent { enabled: true, combine: Combine::Add, invert: false, source: MaskSource::Window(Window::default()) }
+    }
+}
+
+/// How a component joins the mask built so far (m) with its own value (c).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Combine {
+    /// max(m, c)
     #[default]
-    None,
+    Add,
+    /// m * (1 - c)
+    Subtract,
+    /// min(m, c)
+    Intersect,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MaskSource {
+    Qualifier(Qualifier),
+    Window(Window),
+}
+
+/// HSL key on the layer input (ACEScct), using the hue curves' axes: hue is
+/// the opponent angle (0..1, 0 = red), saturation the opponent chroma and
+/// luma the AP1 weighted sum. Ranges are soft edged by `*_softness`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Qualifier {
+    pub hue_enabled: bool,
+    pub hue_center: f32,
+    /// Half width of the fully keyed hue range.
+    pub hue_width: f32,
+    pub hue_softness: f32,
+    pub sat_enabled: bool,
+    pub sat_low: f32,
+    pub sat_high: f32,
+    pub sat_softness: f32,
+    pub luma_enabled: bool,
+    pub luma_low: f32,
+    pub luma_high: f32,
+    pub luma_softness: f32,
+    /// Matte values at or below this become 0.
+    pub clean_black: f32,
+    /// Matte values at or above 1 - this become 1.
+    pub clean_white: f32,
+    /// Blur radius of the matte in pixels (removes chatter and noise).
+    pub denoise: f32,
+}
+
+impl Default for Qualifier {
+    fn default() -> Self {
+        Qualifier {
+            hue_enabled: true,
+            hue_center: 0.0,
+            hue_width: 0.05,
+            hue_softness: 0.05,
+            sat_enabled: true,
+            sat_low: 0.02,
+            sat_high: 2.0,
+            sat_softness: 0.02,
+            luma_enabled: true,
+            luma_low: 0.0,
+            luma_high: 1.5,
+            luma_softness: 0.05,
+            clean_black: 0.0,
+            clean_white: 0.0,
+            denoise: 0.0,
+        }
+    }
+}
+
+/// A power window. Coordinates: x across the width and y down the height,
+/// both 0..1; lengths in units of the image height (so a circle stays round).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Window {
+    pub shape: Shape,
+    /// Softness inside the edge (height units).
+    pub feather_inside: f32,
+    /// Softness outside the edge (height units).
+    pub feather_outside: f32,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Window { shape: Shape::default(), feather_inside: 0.0, feather_outside: 0.05 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Shape {
+    /// Ellipse: `size` holds the two radii, `rotation` is in degrees.
+    Circle { center: [f32; 2], size: [f32; 2], rotation: f32 },
+    /// Rectangle: `size` holds the half width and half height; `roundness`
+    /// (0..1) rounds the corners.
+    Linear { center: [f32; 2], size: [f32; 2], rotation: f32, roundness: f32 },
+    /// Closed polygon (image x/y coordinates), up to [`Shape::MAX_POINTS`].
+    Polygon { points: Vec<[f32; 2]> },
+    /// Half plane through `center`: 1 on the side `rotation` (degrees,
+    /// 0 = up) points to, softened by the feathers.
+    Gradient { center: [f32; 2], rotation: f32 },
+}
+
+impl Shape {
+    pub const MAX_POINTS: usize = 32;
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Shape::Circle { center: [0.5, 0.5], size: [0.25, 0.25], rotation: 0.0 }
+    }
+}
+
+/// Keyframes for one numeric parameter of a layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Track {
+    /// JSON pointer into the layer, e.g. `/operations/0/exposure`.
+    pub path: String,
+    /// Sorted by frame.
+    pub keys: Vec<Key>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Key {
+    /// Frame number within the clip.
+    pub frame: u64,
+    pub value: f32,
+    /// Easing of the segment from this key to the next.
+    pub easing: Easing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Easing {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    /// Keep this key's value until the next key.
+    Hold,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
