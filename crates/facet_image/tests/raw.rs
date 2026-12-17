@@ -123,6 +123,18 @@ fn raw_samples_open() {
         match facet_image::load(&p) {
             Ok(s) => {
                 let r = s.info.raw.as_ref().unwrap();
+                // Plausible: finite, not black or blown out, with detail.
+                let (w, h) = (s.frame.width, s.frame.height);
+                let lum: Vec<f32> = (0..64 * 64).map(|i| {
+                    let c = s.frame.signal_at((i % 64) * (w - 1) / 63, (i / 64) * (h - 1) / 63);
+                    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+                }).collect();
+                let mean = lum.iter().sum::<f32>() / lum.len() as f32;
+                let sd = (lum.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / lum.len() as f32).sqrt();
+                if !lum.iter().all(|v| v.is_finite()) || !(0.002..0.95).contains(&mean) || sd < 0.002 {
+                    failed.push(format!("{}: implausible picture (mean {mean}, sd {sd})", p.display()));
+                }
+                print!("mean {mean:.3} sd {sd:.3}  ");
                 println!("{:<40} {:>5}x{:<5} {} {} ({:.2} s)", p.file_name().unwrap().to_string_lossy(), s.frame.width, s.frame.height, r.make, r.model, t.elapsed().as_secs_f64());
             }
             Err(e) => failed.push(format!("{}: {e}", p.display())),
