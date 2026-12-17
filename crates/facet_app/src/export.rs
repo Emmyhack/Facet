@@ -52,6 +52,8 @@ pub struct ExportRequest {
     pub frame_count: u64,
     /// Crop, orientation and lens correction.
     pub geometry: Option<(facet_core::geometry::Geometry, Option<facet_core::geometry::LensCorrection>)>,
+    /// How a camera RAW source is developed.
+    pub raw: facet_image::RawOptions,
 }
 
 pub enum ExportTarget {
@@ -88,7 +90,7 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
     let codec = match &req.target {
         ExportTarget::Still(opts) => {
             // Full resolution, rgba32float, the same GPU program as the viewer.
-            let still = facet_image::load(&req.source).map_err(|x| x.to_string())?;
+            let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
             let src = engine.upload(&still.frame, None);
             engine.render(&src, &ViewOptions::default());
             let rgba = engine.read_output().map_err(|x| x.to_string())?;
@@ -105,7 +107,7 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
     };
     // A still exported as video becomes a one frame clip.
     let (mut decoder, still_frame, info) = if facet_io::is_still(&req.source) {
-        let s = facet_image::load(&req.source).map_err(|x| x.to_string())?;
+        let s = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
         let info = facet_io::still_media_info(&s.info);
         (None, Some(s.frame), info)
     } else {
@@ -270,6 +272,7 @@ mod tests {
             target: ExportTarget::Still(facet_image::ExportOptions::default()),
             frame_count: 1,
             geometry: None,
+            raw: Default::default(),
         };
         let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
@@ -285,6 +288,7 @@ mod tests {
             target: ExportTarget::Still(png.clone()),
             frame_count: 1,
             geometry: Some((geo, None)),
+            raw: Default::default(),
         };
         run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let t = image::open(&turned).unwrap().into_rgb8();

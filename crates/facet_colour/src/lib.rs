@@ -5,6 +5,7 @@
 //! Working space: ACEScct (AP1 primaries, ACEScct encoding).
 
 pub mod metrics;
+pub mod raw;
 
 use facet_core::gamut::{self, Chromaticities};
 use facet_core::math::{Mat3, Rgb, M3};

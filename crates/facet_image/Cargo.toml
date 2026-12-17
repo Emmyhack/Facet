@@ -19,4 +19,8 @@ kamadak-exif = "0.6"
 libheif-rs = "3.0"
 rayon = "1"
 
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
 [dev-dependencies]

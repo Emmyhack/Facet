@@ -8,11 +8,13 @@
 
 pub mod icc;
 pub mod metadata;
+pub mod raw;
 
 mod decode;
 mod encode;
 
-pub use decode::{load, probe};
+pub use decode::{load, load_with, probe};
+pub use raw::{Highlights, RawOptions};
 pub use encode::{save, ExportOptions, StillFormat};
 pub use metadata::{CameraInfo, Metadata};
 
@@ -52,6 +54,8 @@ pub enum Format {
     Tiff,
     Exr,
     Heic,
+    /// Camera RAW (LibRaw).
+    Raw,
 }
 
 impl Format {
@@ -64,13 +68,17 @@ impl Format {
             "tif" | "tiff" => Format::Tiff,
             "exr" => Format::Exr,
             "heic" | "heif" | "hif" => Format::Heic,
+            e if raw::RAW_EXTENSIONS.contains(&e) => Format::Raw,
             _ => return None,
         })
     }
 }
 
-/// File extensions opened as stills.
-pub const EXTENSIONS: [&str; 11] = ["jpg", "jpeg", "png", "webp", "tif", "tiff", "exr", "heic", "heif", "hif", "jpe"];
+/// File extensions opened as stills (RAW included).
+pub const EXTENSIONS: [&str; 37] = [
+    "jpg", "jpeg", "png", "webp", "tif", "tiff", "exr", "heic", "heif", "hif", "jpe", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf",
+    "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw",
+];
 
 pub fn is_still(path: &Path) -> bool {
     Format::from_path(path).is_some()
@@ -96,6 +104,8 @@ pub struct StillInfo {
     /// Orientation applied on decode (EXIF value 1-8).
     pub orientation: u8,
     pub metadata: Metadata,
+    /// Camera RAW colour and shooting details.
+    pub raw: Option<raw::RawDetails>,
 }
 
 pub struct Still {

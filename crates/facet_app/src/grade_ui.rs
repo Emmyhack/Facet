@@ -49,6 +49,8 @@ pub enum Pick {
     None,
     /// The next click samples a colour into this mask component's qualifier.
     Qualifier(usize),
+    /// The RAW white balance eyedropper.
+    WhiteBalance,
 }
 
 fn shape_label(s: &Shape) -> &'static str {

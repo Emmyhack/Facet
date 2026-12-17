@@ -19,6 +19,14 @@ pub fn probe(path: &Path) -> Result<StillInfo, ImageError> {
 
 /// Decode a still (upright) with its profile and metadata.
 pub fn load(path: &Path) -> Result<Still, ImageError> {
+    load_with(path, &crate::RawOptions::default())
+}
+
+/// As [`load`], with options for camera RAW files.
+pub fn load_with(path: &Path, raw: &crate::RawOptions) -> Result<Still, ImageError> {
+    if Format::from_path(path) == Some(Format::Raw) {
+        return crate::raw::load_raw(path, raw);
+    }
     let (info, frame) = decode(path, true)?;
     Ok(Still { frame: frame.expect("decoded"), info })
 }
@@ -26,6 +34,8 @@ pub fn load(path: &Path) -> Result<Still, ImageError> {
 fn decode(path: &Path, pixels: bool) -> Result<(StillInfo, Option<Frame>), ImageError> {
     let format = Format::from_path(path).ok_or_else(|| ImageError::Unsupported(format!("{} is not a supported image", path.display())))?;
     match format {
+        Format::Raw if !pixels => crate::raw::probe_raw(path).map(|i| (i, None)),
+        Format::Raw => crate::raw::load_raw(path, &crate::RawOptions::default()).map(|s| (s.info, Some(s.frame))),
         Format::Heic => decode_heif(path, pixels),
         _ => decode_image(path, format, pixels),
     }
@@ -81,7 +91,7 @@ fn decode_image(path: &Path, format: Format, pixels: bool) -> Result<(StillInfo,
     if icc.is_none() {
         icc_input = meta.exif.as_deref().and_then(crate::icc::input_from_exif);
     }
-    let info = StillInfo { format, width, height, bit_depth, float, icc, icc_input, icc_note, orientation: orientation_code(orientation), metadata: meta };
+    let info = StillInfo { format, width, height, bit_depth, float, icc, icc_input, icc_note, orientation: orientation_code(orientation), metadata: meta, raw: None };
     if !pixels {
         return Ok((info, None));
     }
@@ -170,7 +180,7 @@ fn decode_heif(path: &Path, pixels: bool) -> Result<(StillInfo, Option<Frame>), 
             icc = None;
         }
     }
-    let info = StillInfo { format: Format::Heic, width, height, bit_depth: bits, float: false, icc, icc_input, icc_note, orientation: 1, metadata: meta };
+    let info = StillInfo { format: Format::Heic, width, height, bit_depth: bits, float: false, icc, icc_input, icc_note, orientation: 1, metadata: meta, raw: None };
     if !pixels {
         return Ok((info, None));
     }

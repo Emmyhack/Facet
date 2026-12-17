@@ -274,7 +274,7 @@ pub fn planckian_xy(t: f64) -> (f64, f64) {
 }
 
 /// Scene white for a temperature and tint: Planckian xy, shifted in CIE 1960 v.
-fn scene_white(temperature: f64, tint: f64) -> (f64, f64) {
+pub fn scene_white(temperature: f64, tint: f64) -> (f64, f64) {
     let (x, y) = planckian_xy(temperature);
     let d = -2.0 * x + 12.0 * y + 3.0;
     let (u, v) = (4.0 * x / d, 6.0 * y / d);

@@ -1116,6 +1116,7 @@ dependencies = [
 name = "facet_image"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "exr",
  "facet_colour",
  "facet_core",
@@ -1124,6 +1125,7 @@ dependencies = [
  "kamadak-exif",
  "lcms2",
  "libheif-rs",
+ "pkg-config",
  "png",
  "rayon",
  "thiserror 2.0.21",

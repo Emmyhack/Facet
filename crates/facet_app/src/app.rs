@@ -16,6 +16,7 @@ use facet_io::reader::{ClipReader, Want};
 use facet_project::{ClipId, ClipMetadata, History, Project};
 use facet_scopes::gpu::{GpuScopes, ScopeKind};
 use facet_scopes::{ScopeLayout, HI, LO, SKIN_LINE_DEGREES};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -117,7 +118,7 @@ pub struct FacetApp {
     reader: Option<ClipReader>,
     source: Option<GpuSource>,
     uploaded: Option<(ClipId, u64)>,
-    last_program: Option<(ClipId, Grade, InputTransform, OutputTransform)>,
+    last_program: Option<(ClipId, Grade, InputTransform, OutputTransform, facet_project::RawSettings)>,
     /// Profile, metadata and format of the current clip when it is a still.
     still: Option<StillInfo>,
     preview: Option<Preview>,
@@ -158,6 +159,7 @@ pub struct FacetApp {
     /// Aspect preset for the crop (None: free).
     crop_aspect: Option<f32>,
     lens_query: String,
+    still_infos: HashMap<PathBuf, Option<StillInfo>>,
 }
 
 impl FacetApp {
@@ -220,6 +222,7 @@ impl FacetApp {
             last_geometry: None,
             crop_aspect: None,
             lens_query: String::new(),
+            still_infos: HashMap::new(),
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -318,7 +321,7 @@ impl FacetApp {
         if let Some(note) = self.still.as_ref().and_then(|s| s.icc_note.clone()) {
             self.status = format!("Embedded profile not used ({note}); choose the input transform manually");
         }
-        match ClipReader::open(&clip.path, id, self.cache.clone()) {
+        match ClipReader::open_with(&clip.path, id, self.cache.clone(), &raw_options(&clip.raw, false)) {
             Ok(r) => {
                 let i = r.info();
                 let keep = self.status.starts_with("Embedded profile not used");
@@ -387,8 +390,19 @@ impl FacetApp {
         (!clip.geometry.is_identity() || lens.is_some()).then_some((clip.geometry, lens))
     }
 
+    /// Profile and RAW details of any clip's still (probed once per path).
+    fn still_info(&mut self, clip: &facet_project::Clip) -> Option<StillInfo> {
+        if self.clip == Some(clip.id) {
+            return self.still.clone();
+        }
+        if !facet_io::is_still(&clip.path) {
+            return None;
+        }
+        self.still_infos.entry(clip.path.clone()).or_insert_with(|| facet_image::probe(&clip.path).ok()).clone()
+    }
+
     fn input_stage(&self, clip: &facet_project::Clip) -> InputStage {
-        clip.input_transform.prepare_with(self.still.as_ref().and_then(|s| s.icc_input.as_ref()))
+        input_stage_for(clip, self.still.as_ref())
     }
 
     /// The group the current clip belongs to, when the layer list edits it.
@@ -485,6 +499,7 @@ impl FacetApp {
             target,
             frame_count: clip.metadata.frame_count.max(1),
             geometry: self.clip_geometry(&clip),
+            raw: raw_options(&clip.raw, false),
         };
         self.export_job = Some(export::start(self.gpu.clone(), req));
         self.export_dialog.open = false;
@@ -612,7 +627,7 @@ impl FacetApp {
             ui.horizontal(|ui| {
                 for clip in &clips {
                     self.thumbs.request(clip.id, clip.path.clone(), clip.metadata.frame_count);
-                    let input = self.input_stage(clip);
+                    let input = input_stage_for(clip, self.still_info(clip).as_ref());
                     let grade = self.project.effective_grade(clip.id, 0);
                     let geometry = self.clip_geometry(clip);
                     let tex = self.thumbs.texture(&ctx, clip.id, &input, &grade, self.project.output_transform, geometry, defer);
@@ -969,7 +984,7 @@ impl FacetApp {
             self.status = e;
         }
         let Some(clip) = self.project.clip(clip_id) else { return };
-        let key = (clip_id, self.project.effective_grade(clip_id, index), clip.input_transform, self.project.output_transform);
+        let key = (clip_id, self.project.effective_grade(clip_id, index), clip.input_transform, self.project.output_transform, clip.raw);
         if self.last_program.as_ref() != Some(&key) {
             let cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
             let program = Program::new(&cpu.input, &cpu.grade, &cpu.output);
@@ -1401,14 +1416,24 @@ impl FacetApp {
                 (InputTransform::IccProfile, Some(d)) => format!("Embedded profile: {d}"),
                 _ => t.label().to_string(),
             };
-            egui::ComboBox::from_label("Input").width(190.0).selected_text(label(clip.input_transform)).show_ui(ui, |ui| {
-                if profile.is_some() {
-                    ui.selectable_value(&mut clip.input_transform, InputTransform::IccProfile, label(InputTransform::IccProfile));
-                }
-                for t in InputTransform::ALL {
-                    ui.selectable_value(&mut clip.input_transform, t, t.label());
-                }
-            });
+            let mut reload = false;
+            if let Some(raw) = self.still.as_ref().and_then(|s| s.raw.as_ref()) {
+                reload = raw_ui(ui, raw, &mut clip.raw, &mut self.pick);
+            } else {
+                egui::ComboBox::from_label("Input").width(190.0).selected_text(label(clip.input_transform)).show_ui(ui, |ui| {
+                    if profile.is_some() {
+                        ui.selectable_value(&mut clip.input_transform, InputTransform::IccProfile, label(InputTransform::IccProfile));
+                    }
+                    for t in InputTransform::ALL {
+                        ui.selectable_value(&mut clip.input_transform, t, t.label());
+                    }
+                });
+            }
+            if reload {
+                // Highlight recovery happens in LibRaw: develop the file again.
+                self.select_clip(clip_id);
+                return;
+            }
             if let Some(s) = &self.still {
                 let m = &s.metadata;
                 let mut parts = Vec::new();
@@ -1759,7 +1784,68 @@ impl FacetApp {
 
     /// Window handles and the qualifier eyedropper for the selected layer.
     /// Returns true when the pointer was used (the viewer must not pan).
+    /// Viewer pixel to source pixel (through crop, rotation and lens correction).
+    fn viewer_to_source(&self, pos: egui::Pos2, rect: Rect, (dw, dh): (u32, u32)) -> (i64, i64) {
+        let ix = ((pos.x - rect.left()) / rect.width() * dw as f32).floor() as i64;
+        let iy = ((pos.y - rect.top()) / rect.height() * dh as f32).floor() as i64;
+        match (self.current_clip().and_then(|c| self.clip_geometry(c)), &self.source) {
+            (Some((g, l)), Some(src)) if ix >= 0 && iy >= 0 => {
+                let map = facet_core::geometry::GeometryMap::new(&g, l.as_ref(), src.width(), src.height());
+                let (pts, _) = map.sample_points(ix as u32, iy as u32);
+                (pts[1][0].floor() as i64, pts[1][1].floor() as i64)
+            }
+            _ => (ix, iy),
+        }
+    }
+
+    /// The RAW white balance eyedropper: neutralise a 5x5 area of the source.
+    fn viewer_wb_pick(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect, size: (u32, u32)) -> bool {
+        if self.pick != Pick::WhiteBalance {
+            return false;
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let (true, Some(pos)) = (resp.clicked(), resp.interact_pointer_pos()) else { return false };
+        self.pick = Pick::None;
+        let (x, y) = self.viewer_to_source(pos, rect, size);
+        let (Some(reader), Some(clip_id), Some(raw)) = (&self.reader, self.clip, self.still.as_ref().and_then(|s| s.raw.as_ref())) else { return true };
+        let Some(f) = reader.get(0) else { return true };
+        let mut sum = [0.0f64; 3];
+        let mut n = 0;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let (px, py) = (x + dx, y + dy);
+                if px >= 0 && py >= 0 && px < f.width as i64 && py < f.height as i64 {
+                    let s = f.signal_at(px as u32, py as u32);
+                    for c in 0..3 {
+                        sum[c] += s[c] as f64;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            return true;
+        }
+        let mean = sum.map(|v| (v / n as f64) as f32);
+        if mean.iter().any(|v| *v >= 0.999) {
+            self.status = "White balance: that area is clipped, pick a brighter neutral that is not".into();
+            return true;
+        }
+        let mul = raw.colour.multipliers_from_sample(mean);
+        let before = self.project.clone();
+        if let Some(c) = self.project.clip_mut(clip_id) {
+            c.raw.white_balance = facet_colour::raw::WhiteBalance::Custom { mul };
+        }
+        self.history.record("White balance", &before, &self.project);
+        true
+    }
+
     fn viewer_mask_tools(&mut self, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect, (dw, dh): (u32, u32)) -> bool {
+        if self.viewer_wb_pick(ui, resp, rect, (dw, dh)) {
+            return true;
+        }
         let (Some(clip_id), Some(layer_id)) = (self.clip, self.selected_layer) else { return false };
         let frame = self.current_frame();
         let Some(shown) = self.layer(layer_id).map(|l| l.at(frame)) else { return false };
@@ -1777,17 +1863,8 @@ impl FacetApp {
             if let (true, Some(pos)) = (resp.clicked(), resp.interact_pointer_pos()) {
                 used = true;
                 let widen = ui.input(|i| i.modifiers.shift);
-                let ix = ((pos.x - rect.left()) / rect.width() * dw as f32).floor() as i64;
-                let iy = ((pos.y - rect.top()) / rect.height() * dh as f32).floor() as i64;
                 // Viewer pixels are output pixels: map them back to the source.
-                let (ix, iy) = match (self.current_clip().and_then(|c| self.clip_geometry(c)), &self.source) {
-                    (Some((g, l)), Some(src)) if ix >= 0 && iy >= 0 => {
-                        let map = facet_core::geometry::GeometryMap::new(&g, l.as_ref(), src.width(), src.height());
-                        let (pts, _) = map.sample_points(ix as u32, iy as u32);
-                        (pts[1][0].floor() as i64, pts[1][1].floor() as i64)
-                    }
-                    _ => (ix, iy),
-                };
+                let (ix, iy) = self.viewer_to_source(pos, rect, (dw, dh));
                 let samples = self.layer_input_samples(clip_id, index, frame, ix, iy);
                 if let Some(MaskSource::Qualifier(q)) = edited.mask.components.get_mut(ci).map(|c| &mut c.source) {
                     grade_ui::key_from_samples(q, &samples, widen);
@@ -1972,4 +2049,62 @@ fn hue_curves_ui(ui: &mut egui::Ui, h: &mut HueCurves, tab: &mut HueTab) {
     };
     let id = ui.scope_id().with(("hue", *tab as u8));
     widgets::curve_editor(ui, id, points, Vec2::new(320.0, 200.0), &style);
+}
+
+/// The input stage of a clip: a RAW photo's camera matrix and white balance,
+/// otherwise its input transform (with the still's embedded profile).
+pub fn input_stage_for(clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {
+    match still.and_then(|s| s.raw.as_ref()) {
+        Some(raw) => raw.colour.input_stage(&clip.raw.white_balance),
+        None => clip.input_transform.prepare_with(still.and_then(|s| s.icc_input.as_ref())),
+    }
+}
+
+pub fn raw_options(raw: &facet_project::RawSettings, half_size: bool) -> facet_image::RawOptions {
+    let highlights = match raw.highlights {
+        0 => facet_image::Highlights::Clip,
+        1 => facet_image::Highlights::Unclip,
+        2 => facet_image::Highlights::Blend,
+        n => facet_image::Highlights::Rebuild(n),
+    };
+    facet_image::RawOptions { half_size, highlights, ..Default::default() }
+}
+
+/// RAW development controls. Returns true when the file must be developed again.
+fn raw_ui(ui: &mut egui::Ui, raw: &facet_image::raw::RawDetails, s: &mut facet_project::RawSettings, pick: &mut Pick) -> bool {
+    use facet_colour::raw::WhiteBalance;
+    ui.label(egui::RichText::new(format!("RAW  {} {}  ISO {:.0}  f/{:.1}  {:.0} mm", raw.make, raw.model, raw.iso, raw.aperture, raw.focal)).small().weak());
+    let wb = &mut s.white_balance;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_label("White balance").width(120.0).selected_text(wb.label()).show_ui(ui, |ui| {
+            for (p, name) in WhiteBalance::PRESETS {
+                ui.selectable_value(wb, p, name);
+            }
+            let k = wb.kelvin().unwrap_or((raw.colour.as_shot_kelvin(), 0.0));
+            ui.selectable_value(wb, WhiteBalance::Temperature { kelvin: k.0, tint: k.1 }, "Temperature");
+        });
+        let armed = *pick == Pick::WhiteBalance;
+        if ui.selectable_label(armed, "Pick").on_hover_text("Click a neutral in the viewer").clicked() {
+            *pick = if armed { Pick::None } else { Pick::WhiteBalance };
+        }
+    });
+    if let WhiteBalance::Temperature { kelvin, tint } = wb {
+        ui.add(egui::Slider::new(kelvin, 2000.0..=12000.0).logarithmic(true).text("K"));
+        ui.add(egui::Slider::new(tint, -100.0..=100.0).text("tint"));
+    } else if *wb == WhiteBalance::AsShot {
+        ui.label(egui::RichText::new(format!("As shot: about {:.0} K", raw.colour.as_shot_kelvin())).small().weak());
+    }
+    let before = s.highlights;
+    let name = |h: u8| match h {
+        0 => "Clip".to_string(),
+        1 => "Unclip".to_string(),
+        2 => "Blend".to_string(),
+        n => format!("Rebuild {}", n - 2),
+    };
+    egui::ComboBox::from_label("Highlights").width(120.0).selected_text(name(s.highlights)).show_ui(ui, |ui| {
+        for h in 0..=9u8 {
+            ui.selectable_value(&mut s.highlights, h, name(h));
+        }
+    });
+    s.highlights != before
 }

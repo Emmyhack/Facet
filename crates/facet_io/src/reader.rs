@@ -38,11 +38,16 @@ pub struct ClipReader {
 impl ClipReader {
     /// Open `path`. `source` must be unique per clip (it keys the cache).
     pub fn open(path: &Path, source: u64, cache: Arc<Mutex<FrameCache>>) -> Result<ClipReader, IoError> {
+        Self::open_with(path, source, cache, &facet_image::RawOptions::default())
+    }
+
+    /// As [`open`](Self::open), developing camera RAW files with `raw`.
+    pub fn open_with(path: &Path, source: u64, cache: Arc<Mutex<FrameCache>>, raw: &facet_image::RawOptions) -> Result<ClipReader, IoError> {
         let (tx, rx) = channel();
         let error = Arc::new(Mutex::new(None));
         if crate::is_still(path) {
-            // TODO(v0.2): decode large stills off the UI thread (a 36 MP JPEG takes ~0.15 s).
-            let still = facet_image::load(path)?;
+            // TODO: decode large stills off the UI thread (a 36 MP JPEG takes ~0.15 s, a RAW ~1 s).
+            let still = facet_image::load_with(path, raw)?;
             let info = crate::still_media_info(&still.info);
             cache.lock().unwrap().insert((source, 0), Arc::new(still.frame));
             return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true });

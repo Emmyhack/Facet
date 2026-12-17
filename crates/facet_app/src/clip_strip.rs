@@ -39,7 +39,9 @@ impl Default for Thumbnails {
 /// Decode a representative frame (the middle of a clip, a still's image) at thumbnail size.
 pub fn decode_thumbnail(path: &std::path::Path, frame_count: u64) -> Option<Frame> {
     let frame = if facet_io::is_still(path) {
-        facet_image::load(path).ok()?.frame
+        // RAW: half size development is plenty and four times faster.
+        let raw = facet_image::RawOptions { half_size: true, ..Default::default() };
+        facet_image::load_with(path, &raw).ok()?.frame
     } else {
         let mut d = facet_io::decode::VideoDecoder::open(path).ok()?;
         d.frame_at(frame_count / 2).or_else(|_| d.frame_at(0)).ok()?

@@ -210,6 +210,61 @@ impl Metadata {
     }
 }
 
+/// An EXIF block from camera details (RAW formats LibRaw reads but whose
+/// EXIF is not in a TIFF structure, such as CR3 and RAF).
+#[allow(clippy::too_many_arguments)]
+pub fn exif_from_camera(make: &str, model: &str, lens_make: &str, lens: &str, focal: f32, focal_35: f32, aperture: f32, iso: f32, shutter: f32, timestamp: i64) -> Result<Vec<u8>, ImageError> {
+    use exif::Rational;
+    let f = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+    let ascii = |s: &str| Value::Ascii(vec![s.as_bytes().to_vec()]);
+    let rat = |v: f32, den: u32| Value::Rational(vec![Rational { num: (v * den as f32).round().max(0.0) as u32, denom: den }]);
+    let mut fields = Vec::new();
+    for (tag, s) in [(Tag::Make, make), (Tag::Model, model), (Tag::LensMake, lens_make), (Tag::LensModel, lens)] {
+        if !s.is_empty() {
+            fields.push(f(tag, ascii(s)));
+        }
+    }
+    if focal > 0.0 {
+        fields.push(f(Tag::FocalLength, rat(focal, 100)));
+    }
+    if focal_35 > 0.0 {
+        fields.push(f(Tag::FocalLengthIn35mmFilm, Value::Short(vec![focal_35.round() as u16])));
+    }
+    if aperture > 0.0 {
+        fields.push(f(Tag::FNumber, rat(aperture, 100)));
+    }
+    if iso > 0.0 {
+        fields.push(f(Tag::PhotographicSensitivity, Value::Short(vec![iso.round().min(65535.0) as u16])));
+    }
+    if shutter > 0.0 {
+        let v = if shutter < 1.0 { Value::Rational(vec![Rational { num: 1, denom: (1.0 / shutter).round() as u32 }]) } else { rat(shutter, 10) };
+        fields.push(f(Tag::ExposureTime, v));
+    }
+    if timestamp > 0 {
+        // UTC; EXIF has no zone here and LibRaw already folded it in.
+        let days = timestamp.div_euclid(86_400);
+        let secs = timestamp.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        let s = format!("{y:04}:{m:02}:{d:02} {:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+        fields.push(f(Tag::DateTimeOriginal, ascii(&s)));
+    }
+    exif_block(&fields)
+}
+
+/// Days since 1970-01-01 to (year, month, day) (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 pub fn descriptive_fields(exif: &[u8]) -> Vec<Field> {
     match exif::Reader::new().read_raw(exif.to_vec()) {
         Ok(x) => x.fields().filter(|f| f.ifd_num == In::PRIMARY && !is_structural(f.tag)).cloned().collect(),
