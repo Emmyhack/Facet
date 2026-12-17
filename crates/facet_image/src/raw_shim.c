@@ -1,3 +1,4 @@
+#include <stdio.h>
 /* Thin C layer over LibRaw: compiled against the installed headers so Rust
  * never depends on LibRaw's struct layouts. */
 #include <libraw.h>
@@ -79,7 +80,15 @@ int facet_raw_process(facet_raw *h, int half_size, int highlight, int quality, c
     lr->params.half_size = half_size;
     lr->params.highlight = highlight;
     lr->params.user_qual = quality;
+    // LibRaw forgets the camera when unpacking fails: keep its name for the error.
+    char camera[160];
+    snprintf(camera, sizeof camera, "%s %s", lr->idata.make, lr->idata.model);
     int r = libraw_unpack(lr);
+    if (r == LIBRAW_FILE_UNSUPPORTED && camera[0] != ' ') {
+        // A camera LibRaw knows, in a compression it cannot decode.
+        snprintf(err, errlen, "LibRaw %s cannot decode this %s file's compression (for example Nikon's High Efficiency NEF)", libraw_version(), camera);
+        return r;
+    }
     if (r != LIBRAW_SUCCESS) { copy_str(err, libraw_strerror(r), errlen); return r; }
     r = libraw_dcraw_process(lr);
     if (r != LIBRAW_SUCCESS) { copy_str(err, libraw_strerror(r), errlen); return r; }
