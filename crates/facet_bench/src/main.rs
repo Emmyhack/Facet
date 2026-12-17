@@ -6,6 +6,7 @@
 //! * Scopes update at >= 30 fps during playback.
 //! * Cold launch < 2 s.
 //! * Memory < 2 GB for a 1080p project with 50 clips.
+//! * v0.2: UHD plays in real time with proxies (3 layers + scopes).
 
 use facet_colour::{InputTransform, OutputTransform, Pipeline};
 use facet_core::grade::*;
@@ -42,22 +43,22 @@ fn media_dir() -> PathBuf {
     d
 }
 
-/// A 1080p ProRes 422 HQ clip with moving gradients and fine noise (hard to compress).
-fn make_clip(path: &Path) {
+/// A ProRes 422 HQ clip with moving gradients and fine noise (hard to compress).
+fn make_clip(path: &Path, (w, h): (u32, u32), frames: u32) {
     if path.exists() {
         return;
     }
-    println!("Generating {} ({FRAMES} frames)...", path.display());
-    let mut enc = VideoEncoder::create(path, ExportSettings { codec: ExportCodec::ProRes422Hq, width: W, height: H, fps_num: 24, fps_den: 1, tag: OutputTag::Rec709 }).unwrap();
+    println!("Generating {} ({frames} frames)...", path.display());
+    let mut enc = VideoEncoder::create(path, ExportSettings { codec: ExportCodec::ProRes422Hq, width: w, height: h, fps_num: 24, fps_den: 1, tag: OutputTag::Rec709 }).unwrap();
     let mut seed = 1u32;
-    for f in 0..FRAMES {
-        let mut d = Vec::with_capacity((W * H * 4) as usize);
-        for y in 0..H {
-            for x in 0..W {
+    for f in 0..frames {
+        let mut d = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let n = (seed >> 24) as f32 / 255.0 * 0.06;
-                let t = f as f32 / FRAMES as f32;
-                let (fx, fy) = (x as f32 / W as f32, y as f32 / H as f32);
+                let t = f as f32 / frames as f32;
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
                 d.extend_from_slice(&[(fx + t).fract() * 0.9 + n, fy * 0.8 + n, (1.0 - fx * fy) * 0.7 + n, 1.0]);
             }
         }
@@ -99,6 +100,51 @@ fn program(grade: &Grade) -> Program {
     Program::new(&p.input, &p.grade, &p.output)
 }
 
+/// Play `path` at 24 fps as the viewer does (decode thread, upload, grade,
+/// scopes). Returns (achieved fps, dropped frames).
+fn playback(ctx: &Arc<GpuContext>, eng: &mut GradeEngine, scopes: &GpuScopes, path: &Path, frames: u64) -> (f64, u32) {
+    let cache = Arc::new(Mutex::new(FrameCache::new(1 << 30)));
+    let reader = ClipReader::open(path, 1, cache).unwrap();
+    let (w, h) = (reader.info().width, reader.info().height);
+    let frame_dur = Duration::from_secs_f64(1.0 / 24.0);
+    reader.request(Want { index: 0, playing: true, reverse: false });
+    std::thread::sleep(Duration::from_millis(300)); // pre-roll, as when pressing play
+    let start = Instant::now();
+    let (mut shown, mut dropped) = (0u32, 0u32);
+    let mut src = None;
+    for i in 0..frames {
+        let due = start + frame_dur * i as u32;
+        reader.request(Want { index: i, playing: true, reverse: false });
+        // Wait until the frame's display time for it to be decoded.
+        let frame = loop {
+            if let Some(f) = reader.get(i) {
+                break Some(f);
+            }
+            if Instant::now() > due + frame_dur {
+                break None;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
+        match frame {
+            Some(f) => {
+                let s = eng.upload(&f, src.take());
+                let mut enc = ctx.device.create_command_encoder(&Default::default());
+                eng.encode(&mut enc, &s, &ViewOptions::default());
+                scopes.encode(&mut enc, &eng.targets().unwrap().output_view, w, h);
+                ctx.queue.submit([enc.finish()]);
+                wait_gpu(ctx);
+                src = Some(s);
+                shown += 1;
+            }
+            None => dropped += 1,
+        }
+        if let Some(sleep) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(sleep);
+        }
+    }
+    (shown as f64 / start.elapsed().as_secs_f64(), dropped)
+}
+
 fn wait_gpu(ctx: &GpuContext) {
     ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 }
@@ -112,7 +158,7 @@ fn stats(mut v: Vec<f64>) -> (f64, f64) {
 fn main() {
     let mut r = Report { rows: Vec::new() };
     let clip = media_dir().join("bench_1080p_prores_hq.mov");
-    make_clip(&clip);
+    make_clip(&clip, (W, H), FRAMES);
     let ctx = GpuContext::headless().expect("GPU required for benchmarks");
     println!("\nFacet benchmarks on {}\n", ctx.adapter_name);
 
@@ -316,48 +362,24 @@ fn main() {
     }
 
     // ---- real time playback --------------------------------------------------
-    let cache = Arc::new(Mutex::new(FrameCache::new(1 << 30)));
-    let reader = ClipReader::open(&clip, 1, cache.clone()).unwrap();
-    let fps = 24.0;
-    let frame_dur = Duration::from_secs_f64(1.0 / fps);
-    reader.request(Want { index: 0, playing: true, reverse: false });
-    std::thread::sleep(Duration::from_millis(300)); // pre-roll, as when pressing play
-    let start = Instant::now();
-    let mut shown = 0u32;
-    let mut dropped = 0u32;
-    let mut src = None;
-    for i in 0..FRAMES as u64 {
-        let due = start + frame_dur * i as u32;
-        reader.request(Want { index: i, playing: true, reverse: false });
-        // Wait until the frame's display time for it to be decoded.
-        let frame = loop {
-            if let Some(f) = reader.get(i) {
-                break Some(f);
-            }
-            if Instant::now() > due + frame_dur {
-                break None;
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        };
-        match frame {
-            Some(f) => {
-                let s = eng.upload(&f, src.take());
-                let mut enc = ctx.device.create_command_encoder(&Default::default());
-                eng.encode(&mut enc, &s, &ViewOptions::default());
-                scopes.encode(&mut enc, &eng.targets().unwrap().output_view, W, H);
-                ctx.queue.submit([enc.finish()]);
-                wait_gpu(&ctx);
-                src = Some(s);
-                shown += 1;
-            }
-            None => dropped += 1,
-        }
-        if let Some(sleep) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(sleep);
-        }
-    }
-    let achieved = shown as f64 / start.elapsed().as_secs_f64();
+    eng.set_program(program(&three_layer_grade(0.0)));
+    let (achieved, dropped) = playback(&ctx, &mut eng, &scopes, &clip, FRAMES as u64);
     r.add("1080p ProRes playback, 3 layers + scopes", format!("{achieved:.1} fps, {dropped} dropped"), ">= 24 fps", dropped == 0 && achieved >= 23.5);
+
+    // ---- v0.2: UHD with proxies ---------------------------------------------------
+    {
+        let uhd = media_dir().join("bench_uhd_prores_hq.mov");
+        make_clip(&uhd, (3840, 2160), 96);
+        let proxy = media_dir().join("bench_uhd_proxy.mov");
+        let t = Instant::now();
+        let done = std::sync::atomic::AtomicU64::new(0);
+        facet_io::proxy::make_proxy(&uhd, &proxy, 2, &done, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        println!("    (UHD to half size proxy: {:.1} fps)", done.into_inner() as f64 / t.elapsed().as_secs_f64());
+        let (direct, d_dropped) = playback(&ctx, &mut eng, &scopes, &uhd, 96);
+        println!("    (UHD source without proxy: {direct:.1} fps, {d_dropped} dropped)");
+        let (achieved, dropped) = playback(&ctx, &mut eng, &scopes, &proxy, 96);
+        r.add("UHD playback with proxy, 3 layers + scopes", format!("{achieved:.1} fps, {dropped} dropped"), ">= 24 fps", dropped == 0 && achieved >= 23.5);
+    }
 
     // ---- memory ----------------------------------------------------------------
     let frame_bytes = frames[0].byte_size();

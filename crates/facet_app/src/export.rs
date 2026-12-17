@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub struct ExportJob {
-    pub output: PathBuf,
     pub total: u64,
     pub done: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
@@ -63,20 +62,25 @@ pub enum ExportTarget {
 
 /// Start rendering on a worker thread. Uses the GPU pipeline, exactly as the viewer does.
 pub fn start(ctx: Arc<GpuContext>, req: ExportRequest) -> ExportJob {
+    let total = req.frame_count.max(1);
+    spawn(total, move |done, cancel| run(ctx, req, done, cancel))
+}
+
+/// Run `work` on a worker thread as a job with progress (`done` out of
+/// `total`) and cancellation.
+pub fn spawn(total: u64, work: impl FnOnce(&AtomicU64, &AtomicBool) -> Result<Vec<String>, String> + Send + 'static) -> ExportJob {
     let done = Arc::new(AtomicU64::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
     let (d, c, r) = (done.clone(), cancel.clone(), result.clone());
-    let output = req.output.clone();
-    let total = req.frame_count.max(1);
     let handle = std::thread::Builder::new()
-        .name("facet-export".into())
+        .name("facet-job".into())
         .spawn(move || {
-            let res = run(ctx, req, &d, &c);
+            let res = work(&d, &c);
             *r.lock().unwrap() = Some(res);
         })
         .ok();
-    ExportJob { output, total, done, cancel, result, handle }
+    ExportJob { total: total.max(1), done, cancel, result, handle }
 }
 
 fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {

@@ -1,7 +1,7 @@
 //! The Facet application: viewer, scopes, layer stack, grading controls,
 //! transport, undo/redo, projects and export.
 
-use crate::export::{self, ExportJob, ExportRequest, ExportTarget};
+use crate::export::{self, ExportRequest, ExportTarget};
 use crate::grade_ui::{self, Pick};
 use crate::widgets::{self, CurveStyle};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
@@ -136,7 +136,10 @@ pub struct FacetApp {
     show_scopes: [bool; 4],
     status: String,
     export_dialog: ExportDialog,
-    export_job: Option<ExportJob>,
+    queue: crate::render_queue::RenderQueue,
+    show_queue: bool,
+    /// Play proxies where a clip has one (exports always use the source).
+    use_proxies: bool,
     /// What a click in the viewer does (the qualifier eyedropper).
     pick: Pick,
     /// Edits to unkeyed parameters start keyframe tracks.
@@ -209,7 +212,9 @@ impl FacetApp {
             hue_tab: HueTab::HueHue,
             show_scopes: [true, true, true, false],
             export_dialog: ExportDialog { codec: ExportCodec::ProRes422Hq, still: ExportOptions::default(), open: false },
-            export_job: None,
+            queue: Default::default(),
+            show_queue: false,
+            use_proxies: true,
             pick: Pick::None,
             auto_key: false,
             mask_tab: false,
@@ -300,6 +305,121 @@ impl FacetApp {
         self.select_clip(id);
     }
 
+    /// Open the current clip again (proxies toggled, RAW developed again),
+    /// keeping the playhead.
+    fn reopen_clip(&mut self) {
+        let Some(id) = self.clip else { return };
+        let position = self.transport.position;
+        self.select_clip(id);
+        self.transport.position = position;
+    }
+
+    fn proxy_dir(&self) -> PathBuf {
+        match &self.project_path {
+            Some(p) => p.with_extension("proxies"),
+            None => std::env::temp_dir().join(format!("facet_proxies_{}", std::process::id())),
+        }
+    }
+
+    /// Queue proxies (ProRes 422 Proxy at 1/divisor size) for the selected video clips.
+    fn queue_proxies(&mut self, divisor: u32) {
+        let dir = self.proxy_dir();
+        let mut n = 0;
+        let ids: Vec<ClipId> = self.selected_clips.iter().copied().chain(self.clip).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        for id in ids {
+            let Some(clip) = self.project.clip(id) else { continue };
+            if facet_io::is_still(&clip.path) {
+                continue;
+            }
+            let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let output = dir.join(format!("{stem}_{id}_{divisor}.mov"));
+            if self.queue.writes(&output) {
+                continue;
+            }
+            let work = crate::render_queue::Work::Proxy { clip: id, source: clip.path.clone(), output, divisor, frames: clip.metadata.frame_count.max(1) };
+            self.queue.push(format!("Proxy {stem} (1/{divisor})"), work);
+            n += 1;
+        }
+        self.status = if n == 0 { "No video clips selected for proxies".into() } else { format!("Queued {n} prox{}", if n == 1 { "y" } else { "ies" }) };
+    }
+
+    fn tick_queue(&mut self) {
+        let (finished, proxies) = self.queue.tick(&self.gpu);
+        for (label, r) in finished {
+            self.status = match r {
+                Ok(w) if w.is_empty() => format!("{label}: done"),
+                Ok(w) => format!("{label}: done ({})", w.join("; ")),
+                Err(e) => format!("{label}: {e}"),
+            };
+        }
+        for p in proxies {
+            if let Some(c) = self.project.clip_mut(p.clip) {
+                c.proxy = Some(p.path);
+            }
+            if self.clip == Some(p.clip) && self.use_proxies {
+                self.reopen_clip();
+            }
+        }
+    }
+
+    fn queue_window(&mut self, ctx: &egui::Context) {
+        if !self.show_queue {
+            return;
+        }
+        let mut open = true;
+        let mut cancel = None;
+        egui::Window::new("Render queue").open(&mut open).default_width(420.0).show(ctx, |ui| {
+            use crate::render_queue::State;
+            if self.queue.items.is_empty() {
+                ui.label(egui::RichText::new("Nothing queued. Exports and proxies wait here and run one at a time.").weak());
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for item in &self.queue.items {
+                    ui.horizontal(|ui| {
+                        match &item.state {
+                            State::Waiting(_) => {
+                                ui.label("⏳");
+                            }
+                            State::Running(job, _) => {
+                                ui.add(egui::ProgressBar::new(job.progress()).desired_width(90.0).show_percentage());
+                            }
+                            State::Done(Ok(_)) => {
+                                ui.label(egui::RichText::new("✔").color(Color32::from_rgb(120, 200, 120)));
+                            }
+                            State::Done(Err(_)) => {
+                                ui.label(egui::RichText::new("✖").color(Color32::from_rgb(230, 110, 90)));
+                            }
+                            State::Moving => {}
+                        }
+                        let r = ui.label(&item.label);
+                        let tip = match &item.state {
+                            State::Done(Err(e)) => format!("{}\n{e}", item.output.display()),
+                            _ => item.output.display().to_string(),
+                        };
+                        r.on_hover_text(tip);
+                        if matches!(item.state, State::Waiting(_) | State::Running(..)) && ui.small_button("Cancel").clicked() {
+                            cancel = Some(item.id);
+                        }
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                let label = if self.queue.paused { "Resume" } else { "Pause" };
+                if ui.button(label).on_hover_text("Pausing lets the running job finish").clicked() {
+                    self.queue.paused = !self.queue.paused;
+                }
+                if ui.button("Clear finished").clicked() {
+                    self.queue.clear_finished();
+                }
+            });
+        });
+        if let Some(id) = cancel {
+            self.queue.cancel(id);
+        }
+        self.show_queue = open;
+    }
+
     fn select_clip(&mut self, id: ClipId) {
         self.reader = None;
         self.source = None;
@@ -321,7 +441,13 @@ impl FacetApp {
         if let Some(note) = self.still.as_ref().and_then(|s| s.icc_note.clone()) {
             self.status = format!("Embedded profile not used ({note}); choose the input transform manually");
         }
-        match ClipReader::open_with(&clip.path, id, self.cache.clone(), &raw_options(&clip.raw, false)) {
+        // A proxy keeps its source's frame numbering and signal, at a smaller size.
+        // TODO: grain is sized in source pixels, so it looks coarser on a proxy (exports are right).
+        let proxy = clip.proxy.as_ref().filter(|p| self.use_proxies && p.exists());
+        let path = proxy.unwrap_or(&clip.path);
+        // The cache keys frames by source: proxy frames must not pass for the source's.
+        let source = if proxy.is_some() { id | 1 << 63 } else { id };
+        match ClipReader::open_with(path, source, self.cache.clone(), &raw_options(&clip.raw, false)) {
             Ok(r) => {
                 let i = r.info();
                 let keep = self.status.starts_with("Embedded profile not used");
@@ -501,7 +627,12 @@ impl FacetApp {
             geometry: self.clip_geometry(&clip),
             raw: raw_options(&clip.raw, false),
         };
-        self.export_job = Some(export::start(self.gpu.clone(), req));
+        if self.queue.writes(&req.output) {
+            self.status = format!("{} is already in the render queue", req.output.display());
+            return;
+        }
+        self.queue.push(format!("Export {stem}"), crate::render_queue::Work::Export(Box::new(req)));
+        self.status = format!("Added {stem} to the render queue");
         self.export_dialog.open = false;
     }
 
@@ -1212,24 +1343,13 @@ impl eframe::App for FacetApp {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).small());
-                if let Some(job) = &self.export_job {
-                    match job.finished() {
-                        None => {
-                            ui.add(egui::ProgressBar::new(job.progress()).desired_width(200.0).text(format!("Exporting {}/{}", job.done.load(std::sync::atomic::Ordering::Relaxed), job.total)));
-                            if ui.small_button("Cancel").clicked() {
-                                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                        }
-                        Some(r) => {
-                            self.status = match r {
-                                Ok(w) if w.is_empty() => format!("Exported {}", job.output.display()),
-                                Ok(w) => format!("Exported {} ({})", job.output.display(), w.join("; ")),
-                                Err(e) => format!("Export failed: {e}"),
-                            };
-                            self.export_job = None;
-                        }
-                    }
+                if let Some((label, p)) = self.queue.progress() {
+                    ui.add(egui::ProgressBar::new(p).desired_width(200.0).text(label));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                let waiting = self.queue.waiting();
+                if !self.queue.items.is_empty() && ui.small_button(if waiting > 0 { format!("Queue ({waiting} waiting)") } else { "Queue".to_string() }).clicked() {
+                    self.show_queue = !self.show_queue;
                 }
             });
         });
@@ -1241,6 +1361,8 @@ impl eframe::App for FacetApp {
         egui::Panel::left("layers").default_size(270.0).resizable(true).show(ui, |ui| self.layers_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(14))).show(ui, |ui| self.viewer_panel(ui));
         self.export_window(&ctx);
+        self.queue_window(&ctx);
+        self.tick_queue();
 
         // Undo bookkeeping: one step per discrete change, one per drag gesture.
         let dragging = ctx.input(|i| i.pointer.any_down());
@@ -1301,9 +1423,28 @@ impl FacetApp {
                 }
                 ui.separator();
                 let what = if self.still.is_some() { "Export image…" } else { "Export video…" };
-                if ui.add_enabled(has_clip && self.export_job.is_none(), egui::Button::new(what)).clicked() {
+                if ui.add_enabled(has_clip, egui::Button::new(what)).clicked() {
                     self.export_dialog.open = true;
                 }
+                if ui.button("Render queue…").clicked() {
+                    self.show_queue = true;
+                }
+                ui.menu_button("Proxies for selected clips", |ui| {
+                    if ui.button("Half size").clicked() {
+                        self.queue_proxies(2);
+                    }
+                    if ui.button("Quarter size").clicked() {
+                        self.queue_proxies(4);
+                    }
+                    if ui.button("Remove proxies").clicked() {
+                        for id in self.selected_clips.clone() {
+                            if let Some(c) = self.project.clip_mut(id) {
+                                c.proxy = None;
+                            }
+                        }
+                        self.reopen_clip();
+                    }
+                });
             });
             ui.menu_button("Edit", |ui| {
                 let undo = self.history.undo_label().map(|l| format!("Undo {l}   ⌘Z")).unwrap_or("Undo".into());
@@ -1332,6 +1473,10 @@ impl FacetApp {
                 if ui.button("100% (1)").clicked() {
                     self.viewer.zoom = Some(1.0);
                     self.viewer.pan = Vec2::ZERO;
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.use_proxies, "Play proxies").on_hover_text("Exports always use the source media").changed() {
+                    self.reopen_clip();
                 }
                 ui.separator();
                 for (i, name) in ["Waveform", "RGB parade", "Vectorscope", "Histogram"].iter().enumerate() {
@@ -1431,7 +1576,7 @@ impl FacetApp {
             }
             if reload {
                 // Highlight recovery happens in LibRaw: develop the file again.
-                self.select_clip(clip_id);
+                self.reopen_clip();
                 return;
             }
             if let Some(s) = &self.still {

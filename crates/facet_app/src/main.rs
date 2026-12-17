@@ -4,6 +4,7 @@ mod app;
 mod clip_strip;
 mod export;
 mod grade_ui;
+mod render_queue;
 mod widgets;
 
 fn main() -> eframe::Result {
