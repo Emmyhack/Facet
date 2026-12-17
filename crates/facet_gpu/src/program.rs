@@ -60,7 +60,13 @@ pub struct Header {
     pub frame: u32,
     /// Params offset of the output LUT (a display transform), 0 for none.
     pub out_lut: u32,
-    pub _pad: [u32; 3],
+    /// Linear light clip before the output curve (the mastering peak).
+    pub out_peak: f32,
+    /// 1: the display texture shows an SDR preview of HDR output (`disp_m`).
+    pub preview: u32,
+    pub _pad: u32,
+    /// Output gamut to Rec.709, for the preview.
+    pub disp_m: [f32; 12],
 }
 
 pub const NO_MATTE: u32 = u32::MAX;
@@ -180,7 +186,10 @@ impl Program {
             pyr_levels: if self.needs_pyramid { facet_core::pyramid::level_count(width, height) } else { 0 },
             frame: 0,
             out_lut: self.out_lut,
-            _pad: [0; 3],
+            out_peak: self.output.peak,
+            preview: self.output.preview.is_some() as u32,
+            _pad: 0,
+            disp_m: self.output.preview.unwrap_or(M3::IDENTITY).to_padded_rows(),
         }
     }
 }

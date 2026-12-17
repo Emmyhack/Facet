@@ -35,6 +35,15 @@ pub struct MediaInfo {
     pub codec: String,
     pub pixel_format: String,
     pub is_still: bool,
+    /// The stream's transfer characteristic tag, when it is an HDR one.
+    pub hdr: Option<HdrTransfer>,
+}
+
+/// HDR transfer characteristics a video stream can declare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdrTransfer {
+    Pq,
+    Hlg,
 }
 
 impl MediaInfo {
@@ -58,7 +67,7 @@ pub fn is_still(path: &Path) -> bool {
 /// MediaInfo for a still (a one frame clip).
 pub fn still_media_info(i: &facet_image::StillInfo) -> MediaInfo {
     let depth = if i.float { "32 bit float".to_string() } else { format!("{} bit", i.bit_depth) };
-    MediaInfo { width: i.width, height: i.height, fps_num: 24, fps_den: 1, frame_count: 1, codec: format!("{:?}", i.format).to_uppercase(), pixel_format: depth, is_still: true }
+    MediaInfo { width: i.width, height: i.height, fps_num: 24, fps_den: 1, frame_count: 1, codec: format!("{:?}", i.format).to_uppercase(), pixel_format: depth, is_still: true, hdr: None }
 }
 
 pub fn init() {

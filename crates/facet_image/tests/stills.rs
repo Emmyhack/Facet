@@ -342,3 +342,46 @@ fn real_photo_round_trip() {
     let _ = std::fs::remove_file(&out);
     assert!(mean < 0.5, "{mean}");
 }
+
+/// HDR and P3 stills: PNG carries cICP (always 16 bit for HDR), EXR records
+/// the output primaries, and 8 bit formats refuse HDR.
+#[test]
+fn hdr_and_p3_stills() {
+    let d = dir("hdr");
+    let (w, h) = (64u32, 32u32);
+    let meta = facet_image::Metadata::default();
+    for (output, cicp) in [(OutputTransform::Rec2020Pq, (9u8, 16u8)), (OutputTransform::Rec2020Hlg, (9, 18)), (OutputTransform::DisplayP3, (12, 13))] {
+        let p = Pipeline::new(InputTransform::AcesCg, &Grade::default(), output);
+        let rgba: Vec<f32> = (0..w * h).flat_map(|i| {
+            let v = 4.0 * (i % w) as f32 / (w - 1) as f32;
+            let o = p.process([v, v * 0.5, v * 0.25]);
+            [o[0], o[1], o[2], 1.0]
+        }).collect();
+        let png = d.join(format!("{output:?}.png"));
+        facet_image::save(&png, &rgba, w, h, output, &meta, &ExportOptions { format: StillFormat::Png { sixteen_bit: false }, ..Default::default() }).unwrap();
+        let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap()));
+        let reader = dec.read_info().unwrap();
+        let info = reader.info();
+        let c = info.coding_independent_code_points.expect("cICP chunk");
+        assert_eq!((c.color_primaries, c.transfer_function, c.matrix_coefficients, c.is_video_full_range_image), (cicp.0, cicp.1, 0, true), "{output:?}");
+        assert_eq!(info.bit_depth == png::BitDepth::Sixteen, output.is_hdr(), "{output:?}");
+        assert!(info.icc_profile.is_some());
+
+        let exr_path = d.join(format!("{output:?}.exr"));
+        facet_image::save(&exr_path, &rgba, w, h, output, &meta, &ExportOptions { format: StillFormat::Exr, ..Default::default() }).unwrap();
+        let img = exr::prelude::read_first_rgba_layer_from_file(&exr_path, |res, _| vec![[0f32; 3]; res.0 * res.1], move |px: &mut Vec<[f32; 3]>, pos, (r, g, b, _): (f32, f32, f32, f32)| px[pos.1 * w as usize + pos.0] = [r, g, b]).unwrap();
+        let red = img.attributes.chromaticities.unwrap().red;
+        let want = output.gamut().r;
+        assert!((red.0 as f64 - want.0).abs() < 1e-4 && (red.1 as f64 - want.1).abs() < 1e-4, "{output:?} EXR red primary {red:?}");
+        // Linear light (reference white 1.0), clipped at the peak for HDR.
+        let top = img.layer_data.channel_data.pixels[w as usize - 1][0];
+        let want_top = output.curve().decode(rgba[(w as usize - 1) * 4]);
+        assert!((top - want_top).abs() < 1e-3 * want_top, "{output:?} EXR top {top} vs {want_top}");
+        assert!(top <= output.peak() * 1.001 && top > 1.5, "{output:?} EXR top {top}");
+
+        let jpg = d.join(format!("{output:?}.jpg"));
+        let r = facet_image::save(&jpg, &rgba, w, h, output, &meta, &ExportOptions::default());
+        assert_eq!(r.is_err(), output.is_hdr(), "{output:?} JPEG");
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}

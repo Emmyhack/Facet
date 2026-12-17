@@ -1,6 +1,6 @@
 //! GPU scopes: one accumulation pass with atomics, then one pass per image.
 
-use crate::{ycbcr_rows, ScopeData, ScopeLayout};
+use crate::{ScopeData, ScopeLayout};
 use bytemuck::{Pod, Zeroable};
 use facet_gpu::context::{read_buffer, GpuContext, GpuError};
 use std::sync::Arc;
@@ -52,6 +52,8 @@ pub struct GpuScopes {
     images: [ScopeImage; 4],
     /// Brightness of the scope traces.
     pub gain: f32,
+    /// Y'CbCr matrix of the output (BT.2020 for HDR).
+    pub matrix: facet_core::frame::YuvMatrix,
 }
 
 impl GpuScopes {
@@ -139,6 +141,7 @@ impl GpuScopes {
             layout,
             ctx,
             gain: 40.0,
+            matrix: facet_core::frame::YuvMatrix::Bt709,
         }
     }
 
@@ -153,7 +156,7 @@ impl GpuScopes {
     /// Encode accumulation and image passes for a graded rgba32float texture.
     pub fn encode(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, width: u32, height: u32) {
         let l = self.layout;
-        let m = ycbcr_rows();
+        let m = self.matrix.to_ycbcr().0;
         let row = |r: [f32; 3]| [r[0], r[1], r[2], 0.0];
         let s = Settings {
             width,

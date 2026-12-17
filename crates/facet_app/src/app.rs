@@ -334,7 +334,11 @@ impl FacetApp {
             Some(s) if s.icc_input.is_some() => InputTransform::IccProfile,
             Some(s) if s.float => InputTransform::LinearRec709,
             Some(_) => InputTransform::Srgb,
-            None => InputTransform::Rec709,
+            None => match info.hdr {
+                Some(facet_io::HdrTransfer::Pq) => InputTransform::Rec2020Pq,
+                Some(facet_io::HdrTransfer::Hlg) => InputTransform::Rec2020Hlg,
+                None => InputTransform::Rec709,
+            },
         };
         let meta = ClipMetadata {
             width: info.width,
@@ -1589,6 +1593,7 @@ impl FacetApp {
             self.last_view = Some(view);
             self.needs_render = true;
         }
+        self.scopes.matrix = facet_scopes::matrix_for(self.project.output_transform.is_hdr());
         // A change: render the preview now if there is one, the full frame otherwise.
         let full = if self.needs_render {
             self.needs_render = false;
@@ -1974,8 +1979,10 @@ impl FacetApp {
         let mut go = false;
         let still = self.still.as_ref();
         let title = if still.is_some() { "Export image" } else { "Export video" };
+        let hdr = self.project.output_transform.is_hdr();
         egui::Window::new(title).open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             ui.label(format!("Output transform baked in: {}", self.project.output_transform.label()));
+            let warn = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).small().color(Color32::from_rgb(230, 180, 90)));
             match still {
                 None => {
                     egui::ComboBox::from_label("Codec").selected_text(self.export_dialog.codec.label()).show_ui(ui, |ui| {
@@ -1983,6 +1990,11 @@ impl FacetApp {
                             ui.selectable_value(&mut self.export_dialog.codec, c, c.label());
                         }
                     });
+                    if hdr && self.export_dialog.codec == ExportCodec::H264 {
+                        warn(ui, "HDR needs 10 bit: choose ProRes or H.265.");
+                    } else if self.project.output_transform == OutputTransform::Rec2020Pq {
+                        ui.label(egui::RichText::new("HDR10: mastering display (P3 D65, 1000 nits) and measured MaxCLL/MaxFALL are written.").small().weak());
+                    }
                 }
                 Some(info) => {
                     let o = &mut self.export_dialog.still;
@@ -2001,6 +2013,9 @@ impl FacetApp {
                             ui.checkbox(sixteen_bit, "16 bit");
                         }
                         StillFormat::Tiff16 | StillFormat::Exr => {}
+                    }
+                    if hdr && !matches!(o.format, StillFormat::Png { .. } | StillFormat::Tiff16 | StillFormat::Exr) {
+                        warn(ui, "HDR stills export as PNG (16 bit, cICP), TIFF or EXR.");
                     }
                     ui.label(egui::RichText::new(format!("The {} ICC profile is embedded.", self.project.output_transform.label())).small().weak());
                     ui.separator();
@@ -2678,10 +2693,10 @@ impl FacetApp {
                 let txt = |pos: Pos2, s: &str| p.text(pos, egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(10.0), Color32::from_rgba_unmultiplied(220, 190, 110, 150));
                 match kind {
                     ScopeKind::Waveform | ScopeKind::Parade => {
-                        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                        for (v, label) in waveform_graticule(self.project.output_transform) {
                             let y = rect.bottom() - (v - LO) / (HI - LO) * rect.height();
                             p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], g);
-                            txt(Pos2::new(rect.left() + 3.0, y - 6.0), &format!("{}", (v * 100.0) as i32));
+                            txt(Pos2::new(rect.left() + 3.0, y - 6.0), &label);
                         }
                         if *kind == ScopeKind::Parade {
                             for k in 1..3 {
@@ -2698,7 +2713,7 @@ impl FacetApp {
                         p.line_segment([Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)], g);
                         p.line_segment([Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())], g);
                         // 75% bar targets.
-                        let m = facet_core::frame::YuvMatrix::Bt709.to_ycbcr().0;
+                        let m = facet_scopes::matrix_for(self.project.output_transform.is_hdr()).to_ycbcr().0;
                         for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("Yl", [0.75, 0.75, 0.0]), ("G", [0.0, 0.75, 0.0]), ("Cy", [0.0, 0.75, 0.75]), ("B", [0.0, 0.0, 0.75]), ("Mg", [0.75, 0.0, 0.75])] {
                             let cb = m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2];
                             let cr = m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2];
@@ -2860,4 +2875,42 @@ fn raw_ui(ui: &mut egui::Ui, raw: &facet_image::raw::RawDetails, s: &mut facet_p
         }
     });
     s.highlights != before
+}
+
+/// Waveform graticule lines (signal value, label) for an output: percent for
+/// SDR, nits for HDR (PQ and HLG signals at 0 to 1000 nits).
+pub fn waveform_graticule(output: OutputTransform) -> Vec<(f32, String)> {
+    if !output.is_hdr() {
+        return [0.0f32, 0.25, 0.5, 0.75, 1.0].iter().map(|v| (*v, format!("{}", (v * 100.0) as i32))).collect();
+    }
+    let curve = output.curve();
+    let white = facet_core::transfer::REFERENCE_WHITE_NITS;
+    let mut lines = vec![(0.0, "0 nits".to_string())];
+    for nits in [1.0f32, 10.0, 100.0, 203.0, 400.0, 1000.0, 4000.0, 10000.0] {
+        let v = curve.encode(nits / white);
+        if v <= 1.0001 {
+            lines.push((v, format!("{nits}")));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_graticule_in_nits() {
+        let pq = waveform_graticule(OutputTransform::Rec2020Pq);
+        let at = |g: &[(f32, String)], l: &str| g.iter().find(|(_, s)| s == l).map(|(v, _)| *v);
+        // ST 2084: 100 nits 0.508, 203 nits 0.581, 1000 nits 0.752, 10000 nits 1.0.
+        assert!((at(&pq, "100").unwrap() - 0.508).abs() < 1e-3);
+        assert!((at(&pq, "203").unwrap() - 0.581).abs() < 1e-3);
+        assert!((at(&pq, "1000").unwrap() - 0.752).abs() < 1e-3);
+        assert!((at(&pq, "10000").unwrap() - 1.0).abs() < 1e-3);
+        let hlg = waveform_graticule(OutputTransform::Rec2020Hlg);
+        assert!((at(&hlg, "203").unwrap() - 0.75).abs() < 1e-4);
+        assert!(at(&hlg, "1000").is_none(), "beyond HLG's 1.0 signal");
+        assert_eq!(waveform_graticule(OutputTransform::Rec709).len(), 5);
+    }
 }

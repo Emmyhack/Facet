@@ -115,12 +115,41 @@ pub fn rgb_profile(c: &Chromaticities, curve: &ToneCurve, description: &str) -> 
 /// The profile embedded in exported stills for an output transform.
 pub fn output_profile(output: OutputTransform) -> Result<Vec<u8>, ImageError> {
     match output {
-        OutputTransform::Srgb => {
-            // IEC 61966-2.1 piecewise curve as ICC parametric type 4.
-            let curve = ToneCurve::new_parametric(4, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]).map_err(|e| ImageError::Icc(e.to_string()))?;
-            rgb_profile(&gamut::REC709, &curve, "sRGB IEC61966-2.1")
-        }
+        // IEC 61966-2.1 piecewise curve as ICC parametric type 4.
+        OutputTransform::Srgb => rgb_profile(&gamut::REC709, &srgb_curve()?, "sRGB IEC61966-2.1"),
         OutputTransform::Rec709 => rgb_profile(&gamut::REC709, &ToneCurve::new(2.4), "Rec.709 gamma 2.4 (BT.1886)"),
+        OutputTransform::DisplayP3 => rgb_profile(&gamut::DISPLAY_P3, &srgb_curve()?, "Display P3"),
+        OutputTransform::Rec2020Pq | OutputTransform::Rec2020Hlg => {
+            // A fallback for readers that ignore cICP: the curve sampled to
+            // relative light (PQ: 1.0 = 10000 nits; HLG: scene light 0..1).
+            use facet_core::transfer::{HLG_REFERENCE, REFERENCE_WHITE_NITS};
+            let pq = output == OutputTransform::Rec2020Pq;
+            let curve = output.curve();
+            let table: Vec<u16> = (0..4096)
+                .map(|i| {
+                    let lin = curve.decode(i as f32 / 4095.0);
+                    let rel = if pq { lin * REFERENCE_WHITE_NITS / 10000.0 } else { lin * HLG_REFERENCE };
+                    (rel.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
+                })
+                .collect();
+            let name = if pq { "Rec.2020 PQ (ST 2084)" } else { "Rec.2020 HLG (BT.2100)" };
+            rgb_profile(&gamut::REC2020, &ToneCurve::new_tabulated(&table), name)
+        }
+    }
+}
+
+fn srgb_curve() -> Result<ToneCurve, ImageError> {
+    ToneCurve::new_parametric(4, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]).map_err(|e| ImageError::Icc(e.to_string()))
+}
+
+/// ITU-T H.273 code points (primaries, transfer) for an output transform.
+pub fn cicp(output: OutputTransform) -> (u8, u8) {
+    match output {
+        OutputTransform::Rec709 => (1, 1),
+        OutputTransform::Srgb => (1, 13),
+        OutputTransform::DisplayP3 => (12, 13),
+        OutputTransform::Rec2020Pq => (9, 16),
+        OutputTransform::Rec2020Hlg => (9, 18),
     }
 }
 

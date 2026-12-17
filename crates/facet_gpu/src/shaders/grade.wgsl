@@ -13,7 +13,8 @@ struct Header {
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
     in_table: u32, matte_layer: u32, pyr_levels: u32, frame: u32,
-    out_lut: u32, pad0: u32, pad1: u32, pad2: u32,
+    out_lut: u32, out_peak: f32, preview: u32, pad0: u32,
+    disp_m0: vec4<f32>, disp_m1: vec4<f32>, disp_m2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> H: Header;
@@ -271,6 +272,50 @@ fn apple_encode(x: f32) -> f32 {
     return 0.0;
 }
 
+// ---- HDR (mirrors facet_core::transfer) ---------------------------------
+
+const REF_WHITE: f32 = 203.0;
+const PQ_M1: f32 = 2610.0 / 16384.0;
+const PQ_M2: f32 = 2523.0 / 4096.0 * 128.0;
+const PQ_C1: f32 = 3424.0 / 4096.0;
+const PQ_C2: f32 = 2413.0 / 4096.0 * 32.0;
+const PQ_C3: f32 = 2392.0 / 4096.0 * 32.0;
+
+fn pq_encode(x: f32) -> f32 {
+    let y = abs(x) * (REF_WHITE / 10000.0);
+    let ym = upow(y, PQ_M1);
+    let v = upow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2);
+    return select(v, -v, x < 0.0);
+}
+
+fn pq_decode(v: f32) -> f32 {
+    let vp = upow(abs(v), 1.0 / PQ_M2);
+    let num = max(vp - PQ_C1, 0.0);
+    let den = max(PQ_C2 - PQ_C3 * vp, 1e-6);
+    let y = upow(num / den, 1.0 / PQ_M1) * (10000.0 / REF_WHITE);
+    return select(y, -y, v < 0.0);
+}
+
+const HLG_A: f32 = 0.17883277;
+const HLG_B: f32 = 0.28466892;
+const HLG_C: f32 = 0.55991073;
+const HLG_REF: f32 = 0.26496256;
+
+fn hlg_encode(x: f32) -> f32 {
+    let e = abs(x) * HLG_REF;
+    var v: f32;
+    if (e <= 1.0 / 12.0) { v = sqrt(3.0 * e); } else { v = HLG_A * ln_(12.0 * e - HLG_B) + HLG_C; }
+    return select(v, -v, x < 0.0);
+}
+
+fn hlg_decode(v: f32) -> f32 {
+    let a = abs(v);
+    var e: f32;
+    if (a <= 0.5) { e = a * a / 3.0; } else { e = (exp_((a - HLG_C) / HLG_A) + HLG_B) / 12.0; }
+    let y = e / HLG_REF;
+    return select(y, -y, v < 0.0);
+}
+
 fn tf_decode(id: u32, x: f32) -> f32 {
     switch id {
         case 1u: { return spow(x, 2.4); }
@@ -283,6 +328,8 @@ fn tf_decode(id: u32, x: f32) -> f32 {
         case 8u: { return bmd_decode(x); }
         case 9u: { return apple_decode(x); }
         case 10u: { return acescct_decode(x); }
+        case 12u: { return pq_decode(x); }
+        case 13u: { return hlg_decode(x); }
         default: { return x; }
     }
 }
@@ -299,6 +346,8 @@ fn tf_encode(id: u32, x: f32) -> f32 {
         case 8u: { return bmd_encode(x); }
         case 9u: { return apple_encode(x); }
         case 10u: { return acescct_encode(x); }
+        case 12u: { return pq_encode(x); }
+        case 13u: { return hlg_encode(x); }
         default: { return x; }
     }
 }
@@ -337,10 +386,19 @@ fn output_stage(cct: vec3<f32>) -> vec3<f32> {
     var lin: vec3<f32>;
     if (H.out_lut != 0u) {
         lin = lut_apply(H.out_lut, cct);
-        return vec3<f32>(tf_encode(H.out_curve, lin.x), tf_encode(H.out_curve, lin.y), tf_encode(H.out_curve, lin.z));
+    } else {
+        lin = mat_apply(H.out_m0, H.out_m1, H.out_m2, cct3_decode(cct));
     }
-    lin = mat_apply(H.out_m0, H.out_m1, H.out_m2, cct3_decode(cct));
+    lin = min(lin, vec3<f32>(H.out_peak));
     return vec3<f32>(tf_encode(H.out_curve, lin.x), tf_encode(H.out_curve, lin.y), tf_encode(H.out_curve, lin.z));
+}
+
+// Mirrors OutputStage::preview: HDR output shown on an SDR viewer.
+fn preview(out: vec3<f32>) -> vec3<f32> {
+    if (H.preview == 0u) { return out; }
+    let dec = vec3<f32>(tf_decode(H.out_curve, out.x), tf_decode(H.out_curve, out.y), tf_decode(H.out_curve, out.z));
+    let lin = clamp(mat_apply(H.disp_m0, H.disp_m1, H.disp_m2, dec), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec3<f32>(srgb_encode(lin.x), srgb_encode(lin.y), srgb_encode(lin.z));
 }
 
 // ---- splines --------------------------------------------------------------
@@ -817,6 +875,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(OUT, px, vec4<f32>(out, 1.0));
     var disp = out;
     if ((H.flags & 1u) != 0u || i32(gid.x) < H.wipe_x) { disp = output_stage(cct); }
+    if ((H.flags & 2u) == 0u) { disp = preview(disp); }
     if (H.matte_layer != 0xffffffffu) { disp = vec3<f32>(MATTE); }
     textureStore(DISP, px, vec4<f32>(clamp(disp, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
 }

@@ -5,7 +5,6 @@ use crate::metadata::{descriptive_fields, encode_raw_profile, irb_from_iptc, Met
 use crate::ImageError;
 use exif::{Context, Field, In, Tag, Value};
 use facet_colour::OutputTransform;
-use facet_core::gamut;
 use std::borrow::Cow;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -103,6 +102,10 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
     }
     let icc = output_profile(output)?;
     let mut warnings = Vec::new();
+    if output.is_hdr() && !matches!(opts.format, StillFormat::Png { .. } | StillFormat::Tiff16 | StillFormat::Exr) {
+        // TODO(v0.3): HDR HEIC needs nclx transfer/matrix setters libheif-rs lacks.
+        return Err(ImageError::Unsupported(format!("{} stills export as PNG, TIFF or EXR, not {}", output.label(), opts.format.label())));
+    }
     let enc = |e: &dyn std::fmt::Display| ImageError::Encode(e.to_string());
     // Write to a temporary file and rename, so a failed export never leaves a
     // truncated file (or replaces a good one).
@@ -142,8 +145,11 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
             StillFormat::Png { sixteen_bit } => {
                 let mut info = png::Info::with_size(width, height);
                 info.color_type = png::ColorType::Rgb;
+                // HDR needs the precision: always 16 bit.
+                let sixteen_bit = sixteen_bit || output.is_hdr();
                 info.bit_depth = if sixteen_bit { png::BitDepth::Sixteen } else { png::BitDepth::Eight };
                 info.icc_profile = Some(Cow::Owned(icc.clone()));
+
                 info.exif_metadata = meta.exif.clone().map(Cow::Owned);
                 let file = BufWriter::new(std::fs::File::create(&tmp)?);
                 let mut e = png::Encoder::with_info(file, info).map_err(|x| enc(&x))?;
@@ -154,6 +160,12 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
                     e.add_ztxt_chunk("Raw profile type iptc".into(), encode_raw_profile("iptc", x)).map_err(|x| enc(&x))?;
                 }
                 let mut w = e.write_header().map_err(|x| enc(&x))?;
+                if output.is_hdr() || output == OutputTransform::DisplayP3 {
+                    // cICP (PNG 3rd edition), before IDAT: primaries, transfer,
+                    // matrix 0 (RGB), full range. png 0.18 reads it but does not write it.
+                    let (primaries, transfer) = crate::icc::cicp(output);
+                    w.write_chunk(png::chunk::ChunkType(*b"cICP"), &[primaries, transfer, 0, 1]).map_err(|x| enc(&x))?;
+                }
                 let data: Vec<u8> = if sixteen_bit {
                     rgba.chunks_exact(4).flat_map(|p| [q16(p[0]), q16(p[1]), q16(p[2])]).flat_map(u16::to_be_bytes).collect()
                 } else {
@@ -248,7 +260,7 @@ fn write_exr(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputT
     });
     let layer = Layer::new((w, height as usize), LayerAttributes::default(), Encoding::FAST_LOSSLESS, channels);
     let mut img = Image::from_layer(layer);
-    let c = gamut::REC709;
+    let c = output.gamut();
     let v = |p: (f64, f64)| Vec2(p.0 as f32, p.1 as f32);
     img.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities { red: v(c.r), green: v(c.g), blue: v(c.b), white: v(c.w) });
     img.write().to_file(path).map_err(|e| ImageError::Encode(e.to_string()))

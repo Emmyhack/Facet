@@ -239,6 +239,50 @@ fn output_transforms() {
     }
 }
 
+/// The HDR outputs clip at their peak, and the viewer shows an sRGB preview
+/// of them (in the half float display texture).
+#[test]
+fn hdr_peak_and_preview() {
+    let Some(ctx) = ctx() else { return };
+    // Bright LogC4 input: highlights far above 1000 nits.
+    let frame = test_frame(9);
+    for ot in [OutputTransform::Rec2020Pq, OutputTransform::Rec2020Hlg, OutputTransform::Rec709] {
+        let cpu = Pipeline::new(InputTransform::LogC4Awg4, &Grade::default(), ot);
+        let mut eng = GradeEngine::new(ctx.clone());
+        eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+        let src = eng.upload(&frame, None);
+        eng.render(&src, &ViewOptions::default());
+        let out = eng.read_output().unwrap();
+        let disp = eng.read_display().unwrap();
+        let (mut worst, mut worst_own, mut peak) = (0.0f32, 0.0f32, f32::MIN);
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                let i = ((y * frame.width + x) * 4) as usize;
+                let want_out = cpu.process(frame.signal_at(x, y));
+                let want = cpu.output.preview(want_out);
+                let from_gpu = cpu.output.preview([out[i], out[i + 1], out[i + 2]]);
+                for c in 0..3 {
+                    worst_own = worst_own.max((disp[i + c] - from_gpu[c].clamp(0.0, 1.0)).abs());
+                    peak = peak.max(out[i + c]);
+                    worst = worst.max((disp[i + c] - want[c].clamp(0.0, 1.0)).abs());
+                }
+            }
+        }
+        println!("{ot:?}: brightest output {peak}, preview worst {worst:.2e}, from the GPU output {worst_own:.2e}");
+        // The preview function itself matches to half float precision. Against
+        // the CPU end to end, the output's 1e-4 parity is amplified by the
+        // steep PQ decode and the sRGB toe: viewer only, never output pixels.
+        assert!(worst_own < 1e-3, "{ot:?} preview function {worst_own}");
+        assert!(worst < 5e-3, "{ot:?} preview {worst}");
+        if ot.is_hdr() {
+            // Clipped at the mastering peak: PQ 1000 nits is 0.7518; HLG tops out at 1.0.
+            let limit = if ot == OutputTransform::Rec2020Pq { 0.7519 } else { 1.0 + 1e-4 };
+            assert!(peak <= limit, "{ot:?} peak {peak}");
+            assert!(peak > limit - 0.01, "{ot:?} highlights should reach the peak, got {peak}");
+        }
+    }
+}
+
 #[test]
 fn primaries() {
     let frame = test_frame(3);

@@ -33,6 +33,10 @@ pub enum InputTransform {
     LogC4Awg4,
     BmdFilmGen5,
     AppleLog,
+    /// HDR video: Rec.2020 with ST 2084 PQ (1.0 linear = 203 nits).
+    Rec2020Pq,
+    /// HDR video: Rec.2020 with BT.2100 HLG (phones, broadcast).
+    Rec2020Hlg,
     /// The ICC profile embedded in a still image. Resolved with
     /// [`InputTransform::prepare_with`]; without a profile it falls back to sRGB.
     IccProfile,
@@ -41,7 +45,7 @@ pub enum InputTransform {
 impl InputTransform {
     /// The camera and display transforms (everything but [`InputTransform::IccProfile`],
     /// which is only offered for stills that carry a profile).
-    pub const ALL: [InputTransform; 12] = [
+    pub const ALL: [InputTransform; 14] = [
         InputTransform::Rec709,
         InputTransform::Srgb,
         InputTransform::LinearRec709,
@@ -54,6 +58,8 @@ impl InputTransform {
         InputTransform::LogC4Awg4,
         InputTransform::BmdFilmGen5,
         InputTransform::AppleLog,
+        InputTransform::Rec2020Pq,
+        InputTransform::Rec2020Hlg,
     ];
 
     pub fn label(self) -> &'static str {
@@ -70,6 +76,8 @@ impl InputTransform {
             InputTransform::LogC4Awg4 => "ARRI LogC4 / AWG4",
             InputTransform::BmdFilmGen5 => "Blackmagic Film Gen 5",
             InputTransform::AppleLog => "Apple Log / Rec.2020",
+            InputTransform::Rec2020Pq => "Rec.2020 PQ (HDR)",
+            InputTransform::Rec2020Hlg => "Rec.2020 HLG (HDR)",
             InputTransform::IccProfile => "Embedded ICC profile",
         }
     }
@@ -86,6 +94,8 @@ impl InputTransform {
             InputTransform::LogC4Awg4 => TransferFn::LogC4,
             InputTransform::BmdFilmGen5 => TransferFn::BmdFilmGen5,
             InputTransform::AppleLog => TransferFn::AppleLog,
+            InputTransform::Rec2020Pq => TransferFn::Pq,
+            InputTransform::Rec2020Hlg => TransferFn::Hlg,
         }
     }
 
@@ -100,7 +110,7 @@ impl InputTransform {
             InputTransform::LogC3Awg3 => gamut::AWG3,
             InputTransform::LogC4Awg4 => gamut::AWG4,
             InputTransform::BmdFilmGen5 => gamut::BMD_WIDE_GAMUT_GEN5,
-            InputTransform::AppleLog => gamut::REC2020,
+            InputTransform::AppleLog | InputTransform::Rec2020Pq | InputTransform::Rec2020Hlg => gamut::REC2020,
         }
     }
 
@@ -152,27 +162,75 @@ pub enum OutputTransform {
     Rec709,
     /// sRGB primaries and piecewise sRGB curve.
     Srgb,
+    /// Display P3 (P3 primaries, D65, sRGB curve).
+    DisplayP3,
+    /// Rec.2020 primaries, ST 2084 PQ, mastered to a 1000 nit peak.
+    Rec2020Pq,
+    /// Rec.2020 primaries, BT.2100 HLG.
+    Rec2020Hlg,
 }
 
+/// Peak luminance of the PQ output, in nits.
+pub const PQ_PEAK_NITS: f32 = 1000.0;
+
 impl OutputTransform {
-    pub const ALL: [OutputTransform; 2] = [OutputTransform::Rec709, OutputTransform::Srgb];
+    pub const ALL: [OutputTransform; 5] =
+        [OutputTransform::Rec709, OutputTransform::Srgb, OutputTransform::DisplayP3, OutputTransform::Rec2020Pq, OutputTransform::Rec2020Hlg];
 
     pub fn label(self) -> &'static str {
         match self {
             OutputTransform::Rec709 => "Rec.709 (gamma 2.4)",
             OutputTransform::Srgb => "sRGB",
+            OutputTransform::DisplayP3 => "Display P3",
+            OutputTransform::Rec2020Pq => "Rec.2020 PQ (1000 nit)",
+            OutputTransform::Rec2020Hlg => "Rec.2020 HLG",
         }
     }
 
     pub fn curve(self) -> TransferFn {
         match self {
             OutputTransform::Rec709 => TransferFn::Gamma24,
-            OutputTransform::Srgb => TransferFn::Srgb,
+            OutputTransform::Srgb | OutputTransform::DisplayP3 => TransferFn::Srgb,
+            OutputTransform::Rec2020Pq => TransferFn::Pq,
+            OutputTransform::Rec2020Hlg => TransferFn::Hlg,
         }
     }
 
+    pub fn gamut(self) -> Chromaticities {
+        match self {
+            OutputTransform::Rec709 | OutputTransform::Srgb => gamut::REC709,
+            OutputTransform::DisplayP3 => gamut::DISPLAY_P3,
+            OutputTransform::Rec2020Pq | OutputTransform::Rec2020Hlg => gamut::REC2020,
+        }
+    }
+
+    /// PQ or HLG: values above 1.0 are highlights brighter than reference white.
+    pub fn is_hdr(self) -> bool {
+        matches!(self, OutputTransform::Rec2020Pq | OutputTransform::Rec2020Hlg)
+    }
+
+    /// The brightest linear value the output carries (1.0 is reference white);
+    /// brighter light is clipped. No limit for SDR, which stays unclipped
+    /// in float like the rest of the pipeline.
+    pub fn peak(self) -> f32 {
+        match self {
+            OutputTransform::Rec2020Pq => PQ_PEAK_NITS / facet_core::transfer::REFERENCE_WHITE_NITS,
+            OutputTransform::Rec2020Hlg => 1.0 / facet_core::transfer::HLG_REFERENCE,
+            _ => f32::MAX,
+        }
+    }
+
+    /// Nits of a linear value (1.0 = reference white for HDR, 100 nits for SDR).
+    pub fn nits(self, linear: f32) -> f32 {
+        if self.is_hdr() { linear * facet_core::transfer::REFERENCE_WHITE_NITS } else { linear * 100.0 }
+    }
+
     pub fn prepare(self) -> OutputStage {
-        OutputStage { curve: self.curve(), from_ap1: gamut::conversion(&gamut::AP1, &gamut::REC709).to_f32(), lut: None }
+        // An SDR viewer cannot show HDR: the display texture gets an sRGB
+        // preview with reference white at 1.0 and brighter light clipped.
+        // TODO(v0.3): EDR display on macOS, so HDR shows as HDR.
+        let preview = self.is_hdr().then(|| gamut::conversion(&self.gamut(), &gamut::REC709).to_f32());
+        OutputStage { curve: self.curve(), from_ap1: gamut::conversion(&gamut::AP1, &self.gamut()).to_f32(), lut: None, peak: self.peak(), preview }
     }
 }
 
@@ -218,16 +276,29 @@ pub struct OutputStage {
     /// A display transform LUT (ACEScct to linear display light) that
     /// replaces the matrix; the curve then encodes it: an OCIO display/view.
     pub lut: Option<Arc<facet_core::lut::Lut>>,
+    /// Linear light above this is clipped before encoding (the mastering peak).
+    pub peak: f32,
+    /// For HDR outputs: output gamut to Rec.709, for the SDR viewer preview.
+    pub preview: Option<M3>,
 }
 
 impl OutputStage {
     pub fn apply(&self, cct: Rgb) -> Rgb {
-        if let Some(l) = &self.lut {
-            let lin = l.apply(cct);
-            return [self.curve.encode(lin[0]), self.curve.encode(lin[1]), self.curve.encode(lin[2])];
-        }
-        let lin = self.from_ap1.apply([acescct_decode(cct[0]), acescct_decode(cct[1]), acescct_decode(cct[2])]);
-        [self.curve.encode(lin[0]), self.curve.encode(lin[1]), self.curve.encode(lin[2])]
+        let lin = match &self.lut {
+            Some(l) => l.apply(cct),
+            None => self.from_ap1.apply([acescct_decode(cct[0]), acescct_decode(cct[1]), acescct_decode(cct[2])]),
+        };
+        let c = |v: f32| self.curve.encode(v.min(self.peak));
+        [c(lin[0]), c(lin[1]), c(lin[2])]
+    }
+
+    /// What the viewer shows for an output value: the value itself for SDR;
+    /// for HDR, an sRGB preview (reference white at 1.0, clipped to 0..1).
+    pub fn preview(&self, out: Rgb) -> Rgb {
+        let Some(m) = &self.preview else { return out };
+        let lin = m.apply([self.curve.decode(out[0]), self.curve.decode(out[1]), self.curve.decode(out[2])]);
+        let c = |v: f32| facet_core::transfer::srgb_encode(v.clamp(0.0, 1.0));
+        [c(lin[0]), c(lin[1]), c(lin[2])]
     }
 }
 
@@ -313,11 +384,19 @@ mod tests {
             let input = match out {
                 OutputTransform::Rec709 => InputTransform::Rec709,
                 OutputTransform::Srgb => InputTransform::Srgb,
+                OutputTransform::Rec2020Pq => InputTransform::Rec2020Pq,
+                OutputTransform::Rec2020Hlg => InputTransform::Rec2020Hlg,
+                OutputTransform::DisplayP3 => continue,
             };
+            // PQ's steep curve costs about 1e-4 relative in f32 (transfer tests).
+            let (lin_tol, sig_tol) = if out == OutputTransform::Rec2020Pq { (4e-4, 1e-4) } else { (2e-6, 2e-5) };
             let p = Pipeline::new(input, &Grade::default(), out);
             for i in 0..=20 {
                 for j in 0..=20 {
                     let s = [i as f32 / 20.0, j as f32 / 20.0, (i + j) as f32 / 40.0];
+                    if s.iter().any(|v| out.curve().decode(*v) > out.peak()) {
+                        continue; // clipped at the mastering peak, by design
+                    }
                     let o = p.process(s);
                     // Compare in linear light. f32 ACEScct encode/decode carries ~1e-6
                     // relative error, which the pure power curve magnifies near black in
@@ -326,9 +405,9 @@ mod tests {
                     let peak = s.iter().map(|v| tf.decode(*v)).fold(1e-3f32, f32::max);
                     for c in 0..3 {
                         let (a, b) = (tf.decode(o[c]), tf.decode(s[c]));
-                        assert!((a - b).abs() < 2e-6 * peak, "{out:?} {s:?} -> {o:?}");
+                        assert!((a - b).abs() < lin_tol * peak, "{out:?} {s:?} -> {o:?}");
                         if s[c] >= 0.05 {
-                            assert!((o[c] - s[c]).abs() < 2e-5, "{out:?} {s:?} -> {o:?}");
+                            assert!((o[c] - s[c]).abs() < sig_tol, "{out:?} {s:?} -> {o:?}");
                         }
                     }
                 }

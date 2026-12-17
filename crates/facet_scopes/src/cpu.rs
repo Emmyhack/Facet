@@ -1,9 +1,15 @@
 //! CPU reference implementation of scope accumulation.
 
 use crate::{bin, vec_bin, ycbcr_rows, ScopeData, ScopeLayout};
+use facet_core::frame::YuvMatrix;
 
 /// Accumulate scopes from an interleaved RGBA f32 image in output space.
 pub fn accumulate(layout: ScopeLayout, width: u32, height: u32, rgba: &[f32]) -> ScopeData {
+    accumulate_with(layout, width, height, rgba, YuvMatrix::Bt709)
+}
+
+/// Like [`accumulate`], with the Y'CbCr matrix of the output.
+pub fn accumulate_with(layout: ScopeLayout, width: u32, height: u32, rgba: &[f32], matrix: YuvMatrix) -> ScopeData {
     let l = layout;
     let mut d = ScopeData {
         layout: l,
@@ -12,7 +18,7 @@ pub fn accumulate(layout: ScopeLayout, width: u32, height: u32, rgba: &[f32]) ->
         vec: vec![0; l.vec_len()],
         hist: vec![0; l.hist_len()],
     };
-    let m = ycbcr_rows();
+    let m = matrix.to_ycbcr().0;
     let ws = ScopeLayout::value_scale(l.wave_h);
     let hs = ScopeLayout::value_scale(l.hist_n);
     let vs = l.vec_scale();

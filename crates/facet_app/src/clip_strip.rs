@@ -106,7 +106,7 @@ pub fn grade_image(frame: &Frame, input: &InputStage, grade: &Grade, output: Out
     let mut px = Vec::with_capacity((frame.width * frame.height) as usize);
     for y in 0..frame.height {
         for x in 0..frame.width {
-            let v = p.output.apply(p.grade_pixel(frame, x, y, 0, pyramid.as_ref()));
+            let v = p.output.preview(p.output.apply(p.grade_pixel(frame, x, y, 0, pyramid.as_ref())));
             let b = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             px.push(egui::Color32::from_rgb(b(v[0]), b(v[1]), b(v[2])));
         }

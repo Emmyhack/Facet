@@ -43,11 +43,119 @@ impl ExportCodec {
     }
 }
 
-/// Transfer characteristic written into the file.
+/// The colour encoding of the pixels, written into the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputTag {
     Rec709,
     Srgb,
+    /// P3 D65 primaries, sRGB curve.
+    DisplayP3,
+    /// Rec.2020, ST 2084 PQ: HDR10.
+    Pq,
+    /// Rec.2020, BT.2100 HLG.
+    Hlg,
+}
+
+impl OutputTag {
+    pub fn is_hdr(self) -> bool {
+        matches!(self, OutputTag::Pq | OutputTag::Hlg)
+    }
+
+    fn matrix(self) -> YuvMatrix {
+        if self.is_hdr() { YuvMatrix::Bt2020 } else { YuvMatrix::Bt709 }
+    }
+
+    fn space(self) -> ff::color::Space {
+        if self.is_hdr() { ff::color::Space::BT2020NCL } else { ff::color::Space::BT709 }
+    }
+
+    fn primaries(self) -> ff::color::Primaries {
+        match self {
+            OutputTag::Rec709 | OutputTag::Srgb => ff::color::Primaries::BT709,
+            OutputTag::DisplayP3 => ff::color::Primaries::SMPTE432,
+            OutputTag::Pq | OutputTag::Hlg => ff::color::Primaries::BT2020,
+        }
+    }
+
+    fn transfer(self) -> ff::color::TransferCharacteristic {
+        match self {
+            OutputTag::Rec709 => ff::color::TransferCharacteristic::BT709,
+            OutputTag::Srgb | OutputTag::DisplayP3 => ff::color::TransferCharacteristic::IEC61966_2_1,
+            OutputTag::Pq => ff::color::TransferCharacteristic::SMPTE2084,
+            OutputTag::Hlg => ff::color::TransferCharacteristic::ARIB_STD_B67,
+        }
+    }
+}
+
+/// The mastering display declared in HDR10 files (SMPTE ST 2086): P3 D65
+/// primaries, 1000 nit peak, 0.0001 nit black.
+// TODO(v0.3): a project setting for the grading monitor actually used.
+pub const MASTERING_PEAK_NITS: f64 = 1000.0;
+const MASTERING_PRIMARIES: [(f64, f64); 3] = [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)];
+const MASTERING_WHITE: (f64, f64) = (0.3127, 0.3290);
+const MASTERING_MIN_NITS: f64 = 0.0001;
+
+/// libavutil's AVMasteringDisplayMetadata.
+#[repr(C)]
+struct MasteringDisplay {
+    primaries: [[ff::ffi::AVRational; 2]; 3],
+    white: [ff::ffi::AVRational; 2],
+    min_luminance: ff::ffi::AVRational,
+    max_luminance: ff::ffi::AVRational,
+    has_primaries: i32,
+    has_luminance: i32,
+}
+
+/// libavutil's AVContentLightMetadata.
+#[repr(C)]
+struct ContentLight {
+    max_cll: u32,
+    max_fall: u32,
+}
+
+fn chroma(v: f64) -> ff::ffi::AVRational {
+    ff::ffi::AVRational { num: (v * 50000.0).round() as i32, den: 50000 }
+}
+
+/// Add (or replace) one coded side data entry on stream parameters.
+unsafe fn set_side_data<T>(par: *mut ff::ffi::AVCodecParameters, kind: ff::ffi::AVPacketSideDataType, value: T) {
+    let par = &mut *par;
+    let size = std::mem::size_of::<T>();
+    for i in 0..par.nb_coded_side_data.max(0) as usize {
+        let sd = &mut *par.coded_side_data.add(i);
+        if sd.type_ == kind && sd.size == size {
+            std::ptr::write_unaligned(sd.data as *mut T, value);
+            return;
+        }
+    }
+    let sd = ff::ffi::av_packet_side_data_new(&mut par.coded_side_data, &mut par.nb_coded_side_data, kind, size, 0);
+    if !sd.is_null() {
+        std::ptr::write_unaligned((*sd).data as *mut T, value);
+    }
+}
+
+/// Brightest pixel and brightest frame average so far, in nits (CTA-861.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LightLevels {
+    pub max_cll: f32,
+    pub max_fall: f32,
+}
+
+impl LightLevels {
+    /// Fold in one frame of PQ encoded RGB(A).
+    pub fn add_pq_frame(&mut self, rgba: &[f32]) {
+        use facet_core::transfer::{pq_decode, REFERENCE_WHITE_NITS};
+        let (mut sum, mut max) = (0.0f64, 0.0f32);
+        for p in rgba.chunks_exact(4) {
+            let m = p[0].max(p[1]).max(p[2]).clamp(0.0, 1.0);
+            let nits = pq_decode(m) * REFERENCE_WHITE_NITS;
+            sum += nits as f64;
+            max = max.max(nits);
+        }
+        let n = (rgba.len() / 4).max(1) as f64;
+        self.max_cll = self.max_cll.max(max);
+        self.max_fall = self.max_fall.max((sum / n) as f32);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,19 +175,38 @@ pub struct VideoEncoder {
     encoder_tb: ff::Rational,
     settings: ExportSettings,
     frames: i64,
+    light: LightLevels,
 }
 
 impl VideoEncoder {
     pub fn create(path: &Path, settings: ExportSettings) -> Result<VideoEncoder, IoError> {
         init();
-        let (_, _, _, pix) = settings.codec.layout();
+        let (bits, _, _, pix) = settings.codec.layout();
+        if settings.tag.is_hdr() && bits < 10 {
+            return Err(IoError::Other(format!("HDR needs a 10 bit codec; {} is 8 bit. Use ProRes or H.265.", settings.codec.label())));
+        }
         let mut output = ff::format::output(path)?;
         let global_header = output.format().flags().contains(ff::format::Flags::GLOBAL_HEADER);
         let (name, opts): (&str, &[(&str, &str)]) = match settings.codec {
             ExportCodec::ProRes422Hq => ("prores_ks", &[("profile", "3"), ("vendor", "apl0")]),
             ExportCodec::H264 => ("libx264", &[("crf", "14"), ("preset", "medium")]),
-            ExportCodec::H265 => ("libx265", &[("crf", "16"), ("preset", "medium"), ("x265-params", "log-level=error")]),
+            ExportCodec::H265 => ("libx265", &[("crf", "16"), ("preset", "medium")]),
         };
+        let mut x265 = "log-level=error".to_string();
+        if settings.tag == OutputTag::Pq {
+            // HDR10 SEI: mastering display in 0.00002 units (G, B, R order) and
+            // luminance in 0.0001 nit units. Content light level is measured
+            // during the render and lands in the container at the end.
+            let c = |v: f64| (v * 50000.0).round() as i64;
+            let [r, g, b] = MASTERING_PRIMARIES;
+            x265 += &format!(
+                ":hdr10=1:repeat-headers=1:master-display=G({},{})B({},{})R({},{})WP({},{})L({},{})",
+                c(g.0), c(g.1), c(b.0), c(b.1), c(r.0), c(r.1), c(MASTERING_WHITE.0), c(MASTERING_WHITE.1),
+                (MASTERING_PEAK_NITS * 10000.0) as i64, (MASTERING_MIN_NITS * 10000.0) as i64
+            );
+        } else if settings.tag == OutputTag::Hlg {
+            x265 += ":atc-sei=18:pic-struct=0";
+        }
         let codec = ff::encoder::find_by_name(name).ok_or_else(|| IoError::Other(format!("encoder {name} not available in this FFmpeg build")))?;
         let mut stream = output.add_stream(codec)?;
         let stream_index = stream.index();
@@ -90,13 +217,10 @@ impl VideoEncoder {
         enc.set_format(pix);
         enc.set_time_base(tb);
         enc.set_frame_rate(Some(ff::Rational(settings.fps_num as i32, settings.fps_den as i32)));
-        enc.set_colorspace(ff::color::Space::BT709);
+        enc.set_colorspace(settings.tag.space());
         enc.set_color_range(ff::color::Range::MPEG);
-        enc.set_color_primaries(ff::color::Primaries::BT709);
-        enc.set_color_transfer_characteristic(match settings.tag {
-            OutputTag::Rec709 => ff::color::TransferCharacteristic::BT709,
-            OutputTag::Srgb => ff::color::TransferCharacteristic::IEC61966_2_1,
-        });
+        enc.set_color_primaries(settings.tag.primaries());
+        enc.set_color_transfer_characteristic(settings.tag.transfer());
         if global_header {
             enc.set_flags(ff::codec::Flags::GLOBAL_HEADER);
         }
@@ -108,10 +232,24 @@ impl VideoEncoder {
         for (k, v) in opts {
             dict.set(k, v);
         }
+        if settings.codec == ExportCodec::H265 {
+            dict.set("x265-params", &x265);
+        }
         let encoder = enc.open_with(dict)?;
         stream.set_parameters(&encoder);
+        if settings.tag == OutputTag::Pq {
+            let md = MasteringDisplay {
+                primaries: MASTERING_PRIMARIES.map(|(x, y)| [chroma(x), chroma(y)]),
+                white: [chroma(MASTERING_WHITE.0), chroma(MASTERING_WHITE.1)],
+                min_luminance: ff::ffi::AVRational { num: (MASTERING_MIN_NITS * 10000.0) as i32, den: 10000 },
+                max_luminance: ff::ffi::AVRational { num: MASTERING_PEAK_NITS as i32, den: 1 },
+                has_primaries: 1,
+                has_luminance: 1,
+            };
+            unsafe { set_side_data((*stream.as_mut_ptr()).codecpar, ff::ffi::AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA, md) };
+        }
         output.write_header()?;
-        Ok(VideoEncoder { output, encoder, stream_index, encoder_tb: tb, settings, frames: 0 })
+        Ok(VideoEncoder { output, encoder, stream_index, encoder_tb: tb, settings, frames: 0, light: LightLevels::default() })
     }
 
     /// Encode one frame of display RGB(A) f32, `width * height * 4` values.
@@ -122,9 +260,14 @@ impl VideoEncoder {
         if rgba.len() != w * h * 4 {
             return Err(IoError::Other("frame size does not match export settings".into()));
         }
-        let planes = rgb_to_yuv_planes(w, h, rgba, bits, sx, sy, YuvMatrix::Bt709);
+        if s.tag == OutputTag::Pq {
+            self.light.add_pq_frame(rgba);
+        }
+        let planes = rgb_to_yuv_planes(w, h, rgba, bits, sx, sy, s.tag.matrix());
         let mut frame = ff::frame::Video::new(pix, s.width, s.height);
-        frame.set_color_space(ff::color::Space::BT709);
+        frame.set_color_space(s.tag.space());
+        frame.set_color_primaries(s.tag.primaries());
+        frame.set_color_transfer_characteristic(s.tag.transfer());
         frame.set_color_range(ff::color::Range::MPEG);
         let wide = bits > 8;
         for (i, (src, pw, ph)) in [(&planes.y, w, h), (&planes.u, planes.chroma_width, planes.chroma_height), (&planes.v, planes.chroma_width, planes.chroma_height)]
@@ -166,10 +309,22 @@ impl VideoEncoder {
         Ok(())
     }
 
+    /// Content light levels measured so far (PQ exports only).
+    pub fn light_levels(&self) -> LightLevels {
+        self.light
+    }
+
     /// Flush the encoder and close the file.
     pub fn finish(mut self) -> Result<(), IoError> {
         self.encoder.send_eof()?;
         self.drain()?;
+        if self.settings.tag == OutputTag::Pq {
+            // MOV and MP4 write their header boxes (clli) with the trailer.
+            let cl = ContentLight { max_cll: self.light.max_cll.round() as u32, max_fall: self.light.max_fall.round() as u32 };
+            if let Some(mut st) = self.output.stream_mut(self.stream_index) {
+                unsafe { set_side_data((*st.as_mut_ptr()).codecpar, ff::ffi::AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL, cl) };
+            }
+        }
         self.output.write_trailer()?;
         Ok(())
     }

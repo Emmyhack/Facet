@@ -92,9 +92,14 @@ pub fn vec_bin(c: f32, scale: f32, n: u32) -> u32 {
     }
 }
 
-/// Rec.709 luma and chroma weights used by the scopes (output is Rec.709 / sRGB).
+/// Rec.709 luma and chroma weights used by the scopes for SDR output.
 pub fn ycbcr_rows() -> [[f32; 3]; 3] {
     YuvMatrix::Bt709.to_ycbcr().0
+}
+
+/// The Y'CbCr matrix for an output: BT.2020 for HDR (BT.2100), Rec.709 otherwise.
+pub fn matrix_for(hdr: bool) -> YuvMatrix {
+    if hdr { YuvMatrix::Bt2020 } else { YuvMatrix::Bt709 }
 }
 
 /// Accumulated scope counts.

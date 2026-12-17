@@ -153,6 +153,9 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
     let tag = match req.transform {
         OutputTransform::Rec709 => OutputTag::Rec709,
         OutputTransform::Srgb => OutputTag::Srgb,
+        OutputTransform::DisplayP3 => OutputTag::DisplayP3,
+        OutputTransform::Rec2020Pq => OutputTag::Pq,
+        OutputTransform::Rec2020Hlg => OutputTag::Hlg,
     };
     // A still exported as video becomes a one frame clip.
     let (mut decoder, still_frame, info) = if facet_io::is_still(&req.source) {

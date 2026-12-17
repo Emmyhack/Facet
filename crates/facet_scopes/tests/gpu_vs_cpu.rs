@@ -77,7 +77,7 @@ fn gpu_scopes_match_cpu_reference() {
         }
     };
     let layout = ScopeLayout::default();
-    let scopes = GpuScopes::new(ctx.clone(), layout);
+    let mut scopes = GpuScopes::new(ctx.clone(), layout);
     // Upload through the grade engine with an empty grade and linear in/out, so
     // the scopes read a real rgba32float output texture.
     let mut eng = GradeEngine::new(ctx.clone());
@@ -86,7 +86,11 @@ fn gpu_scopes_match_cpu_reference() {
     output.curve = facet_core::transfer::TransferFn::Linear;
     output.from_ap1 = facet_core::M3::IDENTITY;
     eng.set_program(Program::new(&input, &facet_core::PreparedGrade::new(&Default::default()), &output));
-    for name in ["ramp", "bars", "zoneplate", "noise"] {
+    let cases = ["ramp", "bars", "zoneplate", "noise"].into_iter().map(|n| (n, facet_core::frame::YuvMatrix::Bt709));
+    // HDR scopes use BT.2020 Y'CbCr.
+    let cases = cases.chain([("bars", facet_core::frame::YuvMatrix::Bt2020), ("noise", facet_core::frame::YuvMatrix::Bt2020)]);
+    for (name, matrix) in cases {
+        scopes.matrix = matrix;
         let (w, h) = (1000u32, 300u32);
         let img = pattern(name, w, h);
         let src = eng.upload(&Frame::from_rgba_f32(w, h, img), None);
@@ -98,7 +102,7 @@ fn gpu_scopes_match_cpu_reference() {
         let gpu = scopes.read_counts().unwrap();
         // The CPU reference reads the same texture the GPU read.
         let out = eng.read_output().unwrap();
-        let cpu: ScopeData = cpu::accumulate(layout, w, h, &out);
+        let cpu: ScopeData = cpu::accumulate_with(layout, w, h, &out, matrix);
         // Raw channel scopes are bit exact. Luma and chroma involve a dot product
         // the GPU compiler may fuse, so a sample on a bin edge may move one bin.
         assert_eq!(gpu.parade, cpu.parade, "{name}: parade");
@@ -108,7 +112,7 @@ fn gpu_scopes_match_cpu_reference() {
         let wk = moved(&format!("{name} waveform"), &gpu.wave, &cpu.wave, layout.wave_w as usize);
         let vk = moved(&format!("{name} vectorscope"), &gpu.vec, &cpu.vec, layout.vec_n as usize);
         println!(
-            "{name:<10} parade + RGB histogram exact; samples moved one bin: luma hist {:.3}%, waveform {:.3}%, vectorscope {:.3}%",
+            "{name:<10} {matrix:?} parade + RGB histogram exact; samples moved one bin: luma hist {:.3}%, waveform {:.3}%, vectorscope {:.3}%",
             lk * 100.0,
             wk * 100.0,
             vk * 100.0

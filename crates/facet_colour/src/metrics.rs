@@ -129,6 +129,25 @@ pub const COLORCHECKER_SRGB8: [[u8; 3]; 24] = [
     [52, 52, 52],
 ];
 
+/// ICtCp (BT.2100) of linear Rec.2020 light in nits.
+pub fn rec2020_nits_to_ictcp(rgb: [f64; 3]) -> [f64; 3] {
+    let m = |r: [f64; 3]| (r[0] * rgb[0] + r[1] * rgb[1] + r[2] * rgb[2]) / 4096.0;
+    let lms = [m([1688.0, 2146.0, 262.0]), m([683.0, 2951.0, 462.0]), m([99.0, 309.0, 3688.0])];
+    let pq = |v: f64| {
+        let (m1, m2, c1, c2, c3) = (2610.0 / 16384.0, 2523.0 / 32.0, 3424.0 / 4096.0, 2413.0 / 128.0, 2392.0 / 128.0);
+        let y = (v.max(0.0) / 10000.0).powf(m1);
+        ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+    };
+    let [l, mm, s] = lms.map(pq);
+    [0.5 * l + 0.5 * mm, (6610.0 * l - 13613.0 * mm + 7003.0 * s) / 4096.0, (17933.0 * l - 17390.0 * mm - 543.0 * s) / 4096.0]
+}
+
+/// BT.2124 colour difference: 1.0 is about one just noticeable difference.
+pub fn delta_e_itp(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (di, dt, dp) = (a[0] - b[0], 0.5 * (a[1] - b[1]), a[2] - b[2]);
+    720.0 * (di * di + dt * dt + dp * dp).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +169,16 @@ mod tests {
             let d = delta_e_2000(a, b);
             assert!((d - e).abs() < 1e-4, "{a:?} {b:?}: {d} vs {e}");
         }
+    }
+
+    /// BT.2124 reference: white at 100 nits has I = PQ(100 nits) and no chroma;
+    /// one PQ code step in I is about 0.5 to 1.5 ITP near diffuse white.
+    #[test]
+    fn ictcp_reference() {
+        let w = rec2020_nits_to_ictcp([100.0, 100.0, 100.0]);
+        assert!((w[0] - 0.508_078).abs() < 1e-4, "{w:?}");
+        assert!(w[1].abs() < 1e-3 && w[2].abs() < 1e-3, "{w:?}");
+        let d = delta_e_itp(w, rec2020_nits_to_ictcp([101.0, 101.0, 101.0]));
+        assert!(d > 0.5 && d < 3.0, "{d}");
     }
 }

@@ -72,6 +72,11 @@ impl VideoDecoder {
             codec: decoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
             pixel_format: format!("{:?}", decoder.format()),
             is_still: false,
+            hdr: match decoder.color_transfer_characteristic() {
+                ff::color::TransferCharacteristic::SMPTE2084 => Some(crate::HdrTransfer::Pq),
+                ff::color::TransferCharacteristic::ARIB_STD_B67 => Some(crate::HdrTransfer::Hlg),
+                _ => None,
+            },
         };
         Ok(VideoDecoder { input, decoder, stream_index, time_base, start_pts, info, scaler: None, position: Some(0), eof_sent: false })
     }

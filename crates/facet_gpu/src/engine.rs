@@ -607,4 +607,22 @@ impl GradeEngine {
         let bytes = read_texture(&self.ctx, &t.output, 16)?;
         Ok(bytemuck::pod_collect_to_vec(&bytes))
     }
+
+    /// Read the viewer's display texture (RGBA f16) back as f32. Blocking.
+    pub fn read_display(&self) -> Result<Vec<f32>, GpuError> {
+        let t = self.targets.as_ref().ok_or_else(|| GpuError::Readback("nothing rendered".into()))?;
+        let bytes = read_texture(&self.ctx, &t.display, 8)?;
+        Ok(bytes.chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
+    }
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let man = (h & 0x3ff) as f32;
+    match exp {
+        0 => sign * man * (2.0f32).powi(-24),
+        31 => if man == 0.0 { sign * f32::INFINITY } else { f32::NAN },
+        e => sign * (1.0 + man / 1024.0) * (2.0f32).powi(e - 15),
+    }
 }

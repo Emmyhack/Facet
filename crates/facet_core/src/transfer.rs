@@ -73,6 +73,11 @@ pub enum TransferFn {
     BmdFilmGen5 = 8,
     AppleLog = 9,
     AcesCct = 10,
+    // 11 is the GPU's sampled-table input curve.
+    /// SMPTE ST 2084 (PQ). Linear 1.0 is HDR reference white, [`REFERENCE_WHITE_NITS`].
+    Pq = 12,
+    /// ARIB STD-B67 / BT.2100 HLG. Linear 1.0 is reference white, at 75% signal.
+    Hlg = 13,
 }
 
 impl TransferFn {
@@ -101,6 +106,8 @@ impl TransferFn {
             TransferFn::BmdFilmGen5 => bmd_gen5_decode(x),
             TransferFn::AppleLog => apple_log_decode(x),
             TransferFn::AcesCct => acescct_decode(x),
+            TransferFn::Pq => pq_decode(x),
+            TransferFn::Hlg => hlg_decode(x),
         }
     }
 
@@ -118,6 +125,8 @@ impl TransferFn {
             TransferFn::BmdFilmGen5 => bmd_gen5_encode(x),
             TransferFn::AppleLog => apple_log_encode(x),
             TransferFn::AcesCct => acescct_encode(x),
+            TransferFn::Pq => pq_encode(x),
+            TransferFn::Hlg => hlg_encode(x),
         }
     }
 
@@ -350,11 +359,62 @@ pub fn apple_log_encode(x: f32) -> f32 {
     }
 }
 
+// ---- HDR: PQ and HLG (BT.2100) ------------------------------------------
+
+/// Nits of linear 1.0 in HDR outputs: BT.2408 HDR reference (graphics) white,
+/// so SDR material sits where HDR deliverables expect diffuse white.
+// TODO(v0.3): make reference white a project setting (some workflows use 100).
+pub const REFERENCE_WHITE_NITS: f32 = 203.0;
+
+const PQ_M1: f32 = 2610.0 / 16384.0;
+const PQ_M2: f32 = 2523.0 / 4096.0 * 128.0;
+const PQ_C1: f32 = 3424.0 / 4096.0;
+const PQ_C2: f32 = 2413.0 / 4096.0 * 32.0;
+const PQ_C3: f32 = 2392.0 / 4096.0 * 32.0;
+
+/// Linear (1.0 = reference white) to PQ signal. Mirrored for negatives.
+pub fn pq_encode(x: f32) -> f32 {
+    let y = x.abs() * (REFERENCE_WHITE_NITS / 10000.0);
+    let ym = fm::pow(y, PQ_M1);
+    let v = fm::pow((PQ_C1 + PQ_C2 * ym) / (1.0 + PQ_C3 * ym), PQ_M2);
+    v.copysign(x)
+}
+
+/// PQ signal to linear (1.0 = reference white). Mirrored for negatives.
+pub fn pq_decode(v: f32) -> f32 {
+    let vp = fm::pow(v.abs(), 1.0 / PQ_M2);
+    let num = (vp - PQ_C1).max(0.0);
+    let den = (PQ_C2 - PQ_C3 * vp).max(1e-6);
+    let y = fm::pow(num / den, 1.0 / PQ_M1);
+    (y * (10000.0 / REFERENCE_WHITE_NITS)).copysign(v)
+}
+
+const HLG_A: f32 = 0.178_832_77;
+const HLG_B: f32 = 0.284_668_92;
+const HLG_C: f32 = 0.559_910_73;
+/// Scene light of reference white (signal 0.75, BT.2408).
+pub const HLG_REFERENCE: f32 = 0.264_962_56;
+
+/// Linear (1.0 = reference white) to HLG signal: the BT.2100 OETF on scene
+/// light scaled so reference white lands at 75%. Mirrored for negatives.
+// TODO(v0.3): the inverse OOTF (system gamma 1.2) for display referred sources.
+pub fn hlg_encode(x: f32) -> f32 {
+    let e = x.abs() * HLG_REFERENCE;
+    let v = if e <= 1.0 / 12.0 { (3.0 * e).sqrt() } else { HLG_A * ln(12.0 * e - HLG_B) + HLG_C };
+    v.copysign(x)
+}
+
+pub fn hlg_decode(v: f32) -> f32 {
+    let a = v.abs();
+    let e = if a <= 0.5 { a * a / 3.0 } else { (exp((a - HLG_C) / HLG_A) + HLG_B) / 12.0 };
+    (e / HLG_REFERENCE).copysign(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [TransferFn; 11] = [
+    const ALL: [TransferFn; 13] = [
         TransferFn::Linear,
         TransferFn::Gamma24,
         TransferFn::Srgb,
@@ -366,6 +426,8 @@ mod tests {
         TransferFn::BmdFilmGen5,
         TransferFn::AppleLog,
         TransferFn::AcesCct,
+        TransferFn::Pq,
+        TransferFn::Hlg,
     ];
 
     #[test]
@@ -378,7 +440,9 @@ mod tests {
                 }
                 let enc = tf.encode(lin);
                 let back = tf.decode(enc);
-                let tol = 2e-5 * lin.abs().max(1.0) * 4.0;
+                // PQ's exponent 78.8 amplifies f32 rounding to about 1e-4 relative.
+                let rel = if tf == TransferFn::Pq { 3e-4 } else { 8e-5 };
+                let tol = rel * lin.abs().max(1.0);
                 assert!((back - lin).abs() < tol, "{tf:?}: {lin} -> {enc} -> {back}");
             }
         }
@@ -396,6 +460,21 @@ mod tests {
         assert!((TransferFn::BmdFilmGen5.encode(0.18) - 0.383_562).abs() < 1e-3);
         assert!((TransferFn::AppleLog.encode(0.18) - 0.488_193).abs() < 1e-3);
         assert!((TransferFn::AcesCct.encode(0.18) - 0.413_588_4).abs() < 1e-6);
+    }
+
+    /// BT.2408 / ST 2084 reference points.
+    #[test]
+    fn hdr_reference_points() {
+        // Reference white: 203 nits is PQ 0.58 (code 10 bit 0.5806), HLG 0.75.
+        assert!((pq_encode(1.0) - 0.580_8).abs() < 2e-4, "{}", pq_encode(1.0));
+        assert!((hlg_encode(1.0) - 0.75).abs() < 1e-5, "{}", hlg_encode(1.0));
+        // 10000 nits is PQ 1.0; 100 nits is PQ 0.5081.
+        assert!((pq_encode(10000.0 / REFERENCE_WHITE_NITS) - 1.0).abs() < 1e-5);
+        assert!((pq_encode(100.0 / REFERENCE_WHITE_NITS) - 0.508_1).abs() < 2e-4);
+        assert!((pq_decode(1.0) * REFERENCE_WHITE_NITS - 10000.0).abs() < 1.0);
+        // HLG: E = 1/12 at signal 0.5, E = 1 at signal 1.
+        assert!((hlg_encode(1.0 / 12.0 / HLG_REFERENCE) - 0.5).abs() < 1e-5);
+        assert!((hlg_encode(1.0 / HLG_REFERENCE) - 1.0).abs() < 1e-5);
     }
 
     #[test]
