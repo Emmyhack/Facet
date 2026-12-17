@@ -168,6 +168,16 @@ pub struct FacetApp {
     sync: SyncDialog,
     looks: LooksPanel,
     ocio: OcioState,
+    tracking: Option<Tracking>,
+    track_mode: facet_core::tracker::Mode,
+}
+
+/// A window being tracked.
+struct Tracking {
+    job: crate::tracking::TrackJob,
+    clip: ClipId,
+    layer: u64,
+    component: usize,
 }
 
 /// The loaded OCIO config and what its LUTs were last baked for.
@@ -284,6 +294,8 @@ impl FacetApp {
             sync: Default::default(),
             looks: Default::default(),
             ocio: Default::default(),
+            tracking: None,
+            track_mode: facet_core::tracker::Mode::Planar,
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -1816,9 +1828,11 @@ impl eframe::App for FacetApp {
         self.batch_window(&ctx);
         self.sync_window(&ctx);
         self.tick_queue();
+        self.tick_tracking(&ctx);
 
-        // Undo bookkeeping: one step per discrete change, one per drag gesture.
-        let dragging = ctx.input(|i| i.pointer.any_down());
+        // Undo bookkeeping: one step per discrete change, one per drag gesture
+        // (a whole track is one step too).
+        let dragging = ctx.input(|i| i.pointer.any_down()) || self.tracking.is_some();
         if self.project != before {
             if dragging {
                 self.history.begin_gesture("Adjust", &before);
@@ -2171,6 +2185,7 @@ impl FacetApp {
         // folded back into static values or keys.
         let mut layer = shown.clone();
         let mut import_lut = false;
+        let mut track_action = None;
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut layer.name).desired_width(140.0));
             ui.selectable_value(&mut self.mask_tab, false, "Operations");
@@ -2197,7 +2212,17 @@ impl FacetApp {
             }
         });
         if self.mask_tab {
-            grade_ui::mask_ui(ui, &mut layer.mask, &mut self.pick, &mut self.viewer.matte);
+            let own = self.project.grade(self.clip.unwrap_or_default()).is_some_and(|g| g.layers.iter().any(|l| l.id == layer_id));
+            let mut panel = grade_ui::TrackPanel {
+                mode: self.track_mode,
+                available: own && self.frame_count() > 1,
+                running: self.tracking.as_ref().filter(|t| t.layer == layer_id).map(|t| (t.component, t.job.forward)),
+                keyed: self.layer(layer_id).map(|l| (0..l.mask.components.len()).map(|i| facet_core::tracker::shape_is_keyed(l, i)).collect()).unwrap_or_default(),
+                action: None,
+            };
+            grade_ui::mask_ui(ui, &mut layer.mask, &mut self.pick, &mut self.viewer.matte, &mut panel);
+            self.track_mode = panel.mode;
+            track_action = panel.action;
         } else {
             let (curve_tab, hue_tab) = (&mut self.curve_tab, &mut self.hue_tab);
             let mut remove = None;
@@ -2252,6 +2277,97 @@ impl FacetApp {
         }
         if import_lut {
             self.import_lut();
+        }
+        if let Some((component, action)) = track_action {
+            self.track_action(layer_id, component, action);
+        }
+    }
+
+    // ---- window tracking -------------------------------------------------------------
+
+    fn track_action(&mut self, layer_id: u64, component: usize, action: grade_ui::TrackAction) {
+        use grade_ui::TrackAction;
+        let frame = self.current_frame();
+        match action {
+            TrackAction::Stop => self.tracking = None,
+            TrackAction::Clear => {
+                if let Some(l) = self.layer_mut(layer_id) {
+                    let shown = l.at(frame);
+                    // Keep the window where it is on this frame.
+                    let tracked = |l: &Layer| match l.mask.components.get(component).map(|c| &c.source) {
+                        Some(MaskSource::Window(w)) => Some(w.shape.clone()),
+                        _ => None,
+                    };
+                    let base = facet_core::tracker::shape_path(component);
+                    l.tracks.retain(|t| !t.path.starts_with(&format!("{base}/")));
+                    if let (Some(s), Some(MaskSource::Window(w))) = (tracked(&shown), l.mask.components.get_mut(component).map(|c| &mut c.source)) {
+                        w.shape = s;
+                    }
+                }
+            }
+            TrackAction::Forward | TrackAction::Backward => {
+                let forward = action == TrackAction::Forward;
+                let Some(clip) = self.clip.and_then(|c| self.project.clip(c)).cloned() else { return };
+                let Some(shape) = self.layer(layer_id).and_then(|l| match l.at(frame).mask.components.get(component).map(|c| c.source.clone()) {
+                    Some(MaskSource::Window(w)) => Some(w.shape),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                let proxy = clip.proxy.as_ref().filter(|p| self.use_proxies && p.exists());
+                let req = crate::tracking::TrackRequest {
+                    path: proxy.unwrap_or(&clip.path).clone(),
+                    start: frame,
+                    forward,
+                    shape: shape.clone(),
+                    mode: self.track_mode,
+                    geometry: self.clip_geometry(&clip),
+                };
+                // Rerunning from a corrected frame replaces the track beyond it.
+                if let Some(l) = self.layer_mut(layer_id) {
+                    facet_core::tracker::clear_shape_keys(l, component, frame, forward);
+                    facet_core::tracker::key_shape(l, component, frame, &shape);
+                }
+                self.transport.speed = 0;
+                self.tracking = Some(Tracking { job: crate::tracking::TrackJob::start(req), clip: clip.id, layer: layer_id, component });
+                self.status = format!("Tracking {} from frame {frame}…", if forward { "forward" } else { "backward" });
+            }
+        }
+    }
+
+    /// Key the frames the tracking job finished; follow it with the playhead.
+    fn tick_tracking(&mut self, ctx: &egui::Context) {
+        use crate::tracking::Update;
+        let Some(t) = &self.tracking else { return };
+        if self.clip != Some(t.clip) {
+            self.tracking = None;
+            return;
+        }
+        let (clip, layer, component) = (t.clip, t.layer, t.component);
+        let mut finished = None;
+        let mut last = None;
+        for u in t.job.poll() {
+            match u {
+                Update::Frame(i, shape) => {
+                    if let Some(l) = self.project.grade_mut(clip).layers.iter_mut().find(|l| l.id == layer) {
+                        facet_core::tracker::key_shape(l, component, i, &shape);
+                    }
+                    last = Some(i);
+                }
+                Update::Lost(i) => finished = Some(format!("Track lost at frame {i}: adjust the window there and track again")),
+                Update::Failed(e) => finished = Some(format!("Could not track: {e}")),
+                Update::Done => finished = Some(format!("Tracked to frame {}", last.unwrap_or(self.current_frame()))),
+            }
+        }
+        if let Some(f) = last {
+            self.transport.position = f as f64;
+        }
+        match finished {
+            Some(s) => {
+                self.status = s;
+                self.tracking = None;
+            }
+            None => ctx.request_repaint(),
         }
     }
 

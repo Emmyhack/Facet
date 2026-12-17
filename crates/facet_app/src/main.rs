@@ -8,6 +8,7 @@ mod grade_ui;
 mod naming;
 mod presets;
 mod render_queue;
+mod tracking;
 mod widgets;
 
 fn main() -> eframe::Result {

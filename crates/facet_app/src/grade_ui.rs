@@ -62,8 +62,60 @@ fn shape_label(s: &Shape) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackAction {
+    Backward,
+    Forward,
+    Stop,
+    Clear,
+}
+
+/// Window tracking state shown in the mask editor, and what was clicked.
+pub struct TrackPanel {
+    pub mode: facet_core::tracker::Mode,
+    /// Tracking can run here (a video clip's own layer).
+    pub available: bool,
+    /// The component being tracked, and whether forward.
+    pub running: Option<(usize, bool)>,
+    /// Components whose shape is keyed (tracked).
+    pub keyed: Vec<bool>,
+    pub action: Option<(usize, TrackAction)>,
+}
+
+fn track_ui(ui: &mut egui::Ui, i: usize, t: &mut TrackPanel) {
+    ui.horizontal(|ui| {
+        if !t.available {
+            ui.label(egui::RichText::new("Tracking needs a video clip's own layer").small().weak());
+            return;
+        }
+        match t.running {
+            Some((c, forward)) if c == i => {
+                ui.spinner();
+                ui.label(if forward { "Tracking forward" } else { "Tracking backward" });
+                if ui.small_button("Stop").clicked() {
+                    t.action = Some((i, TrackAction::Stop));
+                }
+            }
+            running => {
+                ui.add_enabled_ui(running.is_none(), |ui| {
+                    ui.label("Track");
+                    if ui.small_button("◀").on_hover_text("Track backward from this frame").clicked() {
+                        t.action = Some((i, TrackAction::Backward));
+                    }
+                    if ui.small_button("▶").on_hover_text("Track forward from this frame").clicked() {
+                        t.action = Some((i, TrackAction::Forward));
+                    }
+                    if t.keyed.get(i).copied().unwrap_or(false) && ui.small_button("Clear").on_hover_text("Remove the window's track and keys").clicked() {
+                        t.action = Some((i, TrackAction::Clear));
+                    }
+                });
+            }
+        }
+    });
+}
+
 /// The mask editor for one layer. Returns the component the eyedropper should fill, if armed.
-pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut bool) {
+pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut bool, track: &mut TrackPanel) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut mask.enabled, "Mask");
         ui.checkbox(&mut mask.invert, "Invert");
@@ -89,6 +141,22 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
                 }
             }
         });
+        if mask.components.iter().any(|c| matches!(c.source, MaskSource::Window(_))) {
+            use facet_core::tracker::Mode;
+            ui.separator();
+            egui::ComboBox::from_id_salt("track mode")
+                .width(70.0)
+                .selected_text(match track.mode {
+                    Mode::Point => "Point",
+                    Mode::Planar => "Planar",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut track.mode, Mode::Point, "Point").on_hover_text("Follow position only");
+                    ui.selectable_value(&mut track.mode, Mode::Planar, "Planar").on_hover_text("Follow position, scale and rotation");
+                })
+                .response
+                .on_hover_text("How tracking follows windows");
+        }
     });
     let mut remove = None;
     egui::ScrollArea::horizontal().id_salt("mask components").show(ui, |ui| {
@@ -124,7 +192,10 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
                             });
                             match &mut c.source {
                                 MaskSource::Qualifier(q) => qualifier_ui(ui, q, pick, i),
-                                MaskSource::Window(w) => window_ui(ui, w),
+                                MaskSource::Window(w) => {
+                                    window_ui(ui, w);
+                                    track_ui(ui, i, track);
+                                }
                             }
                         });
                     });

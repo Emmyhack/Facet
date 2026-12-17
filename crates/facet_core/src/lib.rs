@@ -13,6 +13,7 @@ pub mod lut;
 pub mod mask;
 pub mod photo;
 pub mod pyramid;
+pub mod tracker;
 pub mod math;
 pub mod transfer;
 
