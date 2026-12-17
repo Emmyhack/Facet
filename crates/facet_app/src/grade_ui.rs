@@ -476,4 +476,151 @@ mod tests {
         let p = PreparedQualifier::new(&q);
         assert!(p.key(skin[0]) > 0.99 && p.key([0.6, 0.38, 0.3]) > 0.99);
     }
+
+    /// v0.2 acceptance: the qualifier keys skin with no chatter over 100
+    /// frames. A still subject (shaded skin, a red object near skin in hue, a
+    /// cool grey wall) under fresh sensor noise every frame,
+    /// through H.264. The key comes from eyedropper clicks on frame 0, plus
+    /// denoise and a little clean black/white, as a colourist would set them.
+    #[test]
+    fn qualifier_keys_skin_without_chatter() {
+        use facet_colour::{InputTransform, OutputTransform, Pipeline};
+        use facet_core::mask::PreparedMask;
+        use facet_core::pyramid::PixelEnv;
+        use facet_io::decode::VideoDecoder;
+        use facet_io::encode::{ExportCodec, ExportSettings, OutputTag, VideoEncoder};
+        let (w, h, n) = (640u32, 360u32, 100u32);
+        let face = |x: f32, y: f32| ((x - 300.0) / 110.0).powi(2) + ((y - 180.0) / 140.0).powi(2);
+        // Clean picture (Rec.709 signal).
+        let clean: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let wall = [0.36 + 0.08 * y / h as f32, 0.40 + 0.08 * y / h as f32, 0.45];
+                let red = ((x - 520.0) / 50.0).powi(2) + ((y - 120.0) / 50.0).powi(2) < 1.0;
+                if face(x, y) < 1.0 {
+                    // Lit from the left: light to darker skin across the face.
+                    let t = ((x - 190.0) / 220.0).clamp(0.0, 1.0);
+                    let lit = [0.82, 0.62, 0.52];
+                    let shade = [0.50, 0.34, 0.27];
+                    std::array::from_fn(|c| lit[c] + (shade[c] - lit[c]) * t + 0.01 * ((x * 0.3).sin() * (y * 0.27).cos()))
+                } else if red {
+                    [0.72, 0.16, 0.13]
+                } else {
+                    wall
+                }
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("facet_skin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skin.mp4");
+        let mut enc = VideoEncoder::create(&path, ExportSettings { codec: ExportCodec::H264, width: w, height: h, fps_num: 24, fps_den: 1, tag: OutputTag::Rec709 }).unwrap();
+        let mut seed = 12345u64;
+        let mut gauss = move || {
+            let mut u = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 11) as f64 / (1u64 << 53) as f64).max(1e-12)
+            };
+            let (a, b) = (u(), u());
+            ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+        };
+        for _ in 0..n {
+            // Sensor noise, sigma 1.5% of full scale per channel.
+            let d: Vec<f32> = clean.iter().flat_map(|p| [p[0] + 0.015 * gauss(), p[1] + 0.015 * gauss(), p[2] + 0.015 * gauss(), 1.0]).collect();
+            enc.write(&d).unwrap();
+        }
+        enc.finish().unwrap();
+        let mut dec = VideoDecoder::open(&path).unwrap();
+        let frames: Vec<_> = std::iter::from_fn(|| dec.next_frame().unwrap().map(|f| f.1)).collect();
+        assert_eq!(frames.len(), n as usize);
+        let input = InputTransform::Rec709.prepare();
+        // Eyedropper: a click on the lit cheek, shift-clicks on the shaded side and the middle.
+        let mut q = Qualifier::default();
+        for (i, (cx, cy)) in [(230u32, 170u32), (380, 200), (300, 120), (300, 260)].into_iter().enumerate() {
+            let samples: Vec<Rgb> = (0..9).map(|k| input.apply(frames[0].signal_at(cx + k % 3 - 1, cy + k / 3 - 1))).collect();
+            key_from_samples(&mut q, &samples, i > 0);
+        }
+        q.denoise = 12.0;
+        q.clean_black = 0.05;
+        q.clean_white = 0.05;
+        let mask = Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }], ..Default::default() };
+        // A typical skin correction: a little brighter and warmer.
+        let layer_ops = || vec![Operation::Primaries(Primaries { exposure: 0.5, saturation: 1.1, ..Default::default() })];
+        let layer = Layer { mask: mask.clone(), operations: layer_ops(), ..Default::default() };
+        let pipe = Pipeline::with_input(input.clone(), &Grade { layers: vec![layer] }, OutputTransform::Rec709);
+        let prepared = PreparedMask::new(&mask).unwrap();
+        let mattes: Vec<Vec<f32>> = frames
+            .iter()
+            .map(|f| {
+                let pyr = pipe.pyramid(f);
+                (0..w * h)
+                    .map(|i| {
+                        let (x, y) = (i % w, i / w);
+                        let src = pipe.input.apply(f.signal_at(x, y));
+                        let env = PixelEnv { x, y, width: w, height: h, frame: 0, src, pyramid: pyr.as_ref() };
+                        prepared.value(src, [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32], w as f32 / h as f32, &env)
+                    })
+                    .collect()
+            })
+            .collect();
+        // The grade fully on and fully off, per pixel and frame (ACEScct).
+        let on = Pipeline::with_input(input.clone(), &Grade { layers: vec![Layer { operations: layer_ops(), ..Default::default() }] }, OutputTransform::Rec709);
+        let out = |f: &facet_core::frame::Frame, i: u32, m: f32| {
+            let src = pipe.input.apply(f.signal_at(i % w, i / w));
+            let g = on.grade.apply(src);
+            pipe.output.apply(std::array::from_fn(|c| src[c] + (g[c] - src[c]) * m))
+        };
+        let fringe = |x: f32, y: f32| (40.0..60.0).contains(&(x - 520.0).hypot(y - 120.0));
+        let (mut interior_min, mut outside_max) = (1.0f32, 0.0f32);
+        let (mut edge_sd, mut flicker) = (Vec::new(), Vec::new());
+        for i in 0..w * h {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let v: Vec<f32> = mattes.iter().map(|m| m[i as usize]).collect();
+            let (lo, hi) = v.iter().fold((1.0f32, 0.0f32), |a, &m| (a.0.min(m), a.1.max(m)));
+            let f = face(x, y);
+            if f < 0.8 {
+                interior_min = interior_min.min(lo);
+            } else if f > 1.3 && !fringe(x, y) {
+                // (Where the red object blends into the wall the mix is skin
+                // coloured: any HSL key takes it, in every frame.)
+                outside_max = outside_max.max(hi);
+            }
+            if hi - lo < 1e-6 {
+                continue;
+            }
+            let mean = v.iter().sum::<f32>() / n as f32;
+            edge_sd.push((v.iter().map(|m| (m - mean).powi(2)).sum::<f32>() / n as f32).sqrt());
+            // What the matte's movement does to the picture: the output with
+            // each frame's matte against the output with this pixel's mean matte.
+            let d: Vec<f32> = frames.iter().zip(&v).map(|(fr, &m)| {
+                let (a, b) = (out(fr, i, m), out(fr, i, mean));
+                (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max)
+            }).collect();
+            flicker.push((d.iter().map(|e| e * e).sum::<f32>() / n as f32).sqrt());
+        }
+        edge_sd.sort_by(f32::total_cmp);
+        flicker.sort_by(f32::total_cmp);
+        let pct = |v: &[f32], p: usize| v[(v.len() * p / 1000).min(v.len() - 1)];
+        println!(
+            "skin key over {n} frames: interior min {interior_min:.3}, outside max {outside_max:.3}; {} pixels move: matte sd 99% {:.3} max {:.3}; output flicker from the matte 99.9% {:.4} max {:.4} (source noise 0.015)",
+            edge_sd.len(),
+            pct(&edge_sd, 990),
+            edge_sd.last().unwrap(),
+            pct(&flicker, 999),
+            flicker.last().unwrap()
+        );
+        // No holes in the skin, no speckle outside: everything away from the
+        // edges is still.
+        assert!(interior_min > 0.95, "holes in the skin: {interior_min}");
+        assert!(outside_max < 0.05, "keyed outside the skin: {outside_max}");
+        // Only edge pixels move, and too little to see: noise adds in
+        // quadrature, and the matte's flicker raises no pixel's temporal noise
+        // by more than 15% over the source's own.
+        assert!(edge_sd.len() < (w * h / 10) as usize);
+        assert!(pct(&edge_sd, 990) < 0.1, "edge matte sd {}", pct(&edge_sd, 990));
+        let worst = *flicker.last().unwrap();
+        let raise = (1.0 + (worst / 0.015).powi(2)).sqrt() - 1.0;
+        println!("worst pixel's temporal noise raised by {:.1}%", raise * 100.0);
+        assert!(raise < 0.15, "output flicker {worst}: noise raised by {raise}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
