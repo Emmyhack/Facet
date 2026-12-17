@@ -158,6 +158,8 @@ impl VideoEncoder {
         let ost_tb = self.output.stream(self.stream_index).map(|s| s.time_base()).unwrap_or(self.encoder_tb);
         while self.encoder.receive_packet(&mut packet).is_ok() {
             packet.set_stream(self.stream_index);
+            // One frame each: without a duration MP4's edit list drops the last frame.
+            packet.set_duration(1);
             packet.rescale_ts(self.encoder_tb, ost_tb);
             packet.write_interleaved(&mut self.output)?;
         }
