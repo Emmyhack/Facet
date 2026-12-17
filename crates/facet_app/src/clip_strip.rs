@@ -9,31 +9,69 @@ pub type ClipGeometry = (Geometry, Option<LensCorrection>);
 use facet_core::frame::Frame;
 use facet_core::Grade;
 use facet_project::ClipId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Thumbnails decoded at once (a folder of RAW files must not decode all together).
+const WORKERS: usize = 3;
+
+/// How a thumbnail is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decode {
+    /// The media itself (RAW developed at half size): graded thumbnails.
+    Media,
+    /// A RAW file's embedded camera preview where it has one (sRGB): browsing.
+    Preview,
+}
+
+type Job = (ClipId, PathBuf, u64, Decode);
+
+#[derive(Default)]
+struct Pool {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
 
 pub const THUMB_WIDTH: u32 = 160;
 
 struct Entry {
     frame: Option<Arc<Frame>>,
     failed: bool,
+    preview: bool,
     graded: Option<(Grade, InputStage, OutputTransform, Option<ClipGeometry>)>,
     tex: Option<egui::TextureHandle>,
 }
 
 pub struct Thumbnails {
     entries: HashMap<ClipId, Entry>,
-    tx: Sender<(ClipId, Option<Frame>)>,
-    rx: Receiver<(ClipId, Option<Frame>)>,
+    tx: Sender<(ClipId, Option<(Frame, bool)>)>,
+    rx: Receiver<(ClipId, Option<(Frame, bool)>)>,
+    pool: Arc<Pool>,
+    workers: usize,
 }
 
 impl Default for Thumbnails {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Thumbnails { entries: HashMap::new(), tx, rx }
+        Thumbnails { entries: HashMap::new(), tx, rx, pool: Arc::default(), workers: 0 }
     }
+}
+
+/// A thumbnail frame, and whether it is a camera rendered sRGB preview.
+pub fn decode_with(path: &std::path::Path, frame_count: u64, how: Decode) -> Option<(Frame, bool)> {
+    if how == Decode::Preview && facet_image::raw::is_raw(path) {
+        if let Some(img) = facet_image::raw::embedded_preview(path) {
+            let k = img.width().div_ceil(THUMB_WIDTH * 2).max(1);
+            let small = image::imageops::thumbnail(&img, img.width() / k, img.height() / k);
+            let data = small.pixels().flat_map(|p| [p[0] as u16, p[1] as u16, p[2] as u16, 255]).collect();
+            let f = Frame { width: small.width(), height: small.height(), data: facet_core::frame::PixelData::U16(data), decode: facet_core::frame::SignalDecode::full_rgb(8) };
+            let k = f.width.div_ceil(THUMB_WIDTH).max(1);
+            return Some((if k > 1 { f.downscale(k) } else { f }, true));
+        }
+    }
+    decode_thumbnail(path, frame_count).map(|f| (f, false))
 }
 
 /// Decode a representative frame (the middle of a clip, a still's image) at thumbnail size.
@@ -79,22 +117,51 @@ pub fn grade_image(frame: &Frame, input: &InputStage, grade: &Grade, output: Out
 impl Thumbnails {
     /// Start decoding a clip's thumbnail if it has not been.
     pub fn request(&mut self, id: ClipId, path: PathBuf, frame_count: u64) {
+        self.request_with(id, path, frame_count, Decode::Media);
+    }
+
+    pub fn request_with(&mut self, id: ClipId, path: PathBuf, frame_count: u64, how: Decode) {
         if self.entries.contains_key(&id) {
             return;
         }
-        self.entries.insert(id, Entry { frame: None, failed: false, graded: None, tex: None });
-        let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("thumbnail".into())
-            .spawn(move || {
-                let _ = tx.send((id, decode_thumbnail(&path, frame_count)));
-            })
-            .ok();
+        self.entries.insert(id, Entry { frame: None, failed: false, preview: false, graded: None, tex: None });
+        self.pool.jobs.lock().unwrap().push_back((id, path, frame_count, how));
+        self.pool.ready.notify_one();
+        while self.workers < WORKERS {
+            self.workers += 1;
+            let (pool, tx) = (self.pool.clone(), self.tx.clone());
+            std::thread::Builder::new()
+                .name("thumbnail".into())
+                .spawn(move || loop {
+                    let job = {
+                        let mut q = pool.jobs.lock().unwrap();
+                        loop {
+                            if let Some(j) = q.pop_front() {
+                                break j;
+                            }
+                            q = pool.ready.wait(q).unwrap();
+                        }
+                    };
+                    let (id, path, frames, how) = job;
+                    if tx.send((id, decode_with(&path, frames, how))).is_err() {
+                        return; // the Thumbnails is gone
+                    }
+                })
+                .ok();
+        }
     }
 
     pub fn forget(&mut self, id: ClipId) {
         self.entries.remove(&id);
+        self.pool.jobs.lock().unwrap().retain(|j| j.0 != id);
     }
+
+    /// Drop every thumbnail and queued decode.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.pool.jobs.lock().unwrap().clear();
+    }
+
 
     /// The thumbnail texture, regraded when `grade` changed (unless `defer`,
     /// used while a control is being dragged).
@@ -102,12 +169,21 @@ impl Thumbnails {
         while let Ok((cid, f)) = self.rx.try_recv() {
             if let Some(e) = self.entries.get_mut(&cid) {
                 e.failed = f.is_none();
-                e.frame = f.map(Arc::new);
+                e.preview = f.as_ref().map(|f| f.1).unwrap_or(false);
+                e.frame = f.map(|f| Arc::new(f.0));
                 e.graded = None;
             }
         }
         let e = self.entries.get_mut(&id)?;
         let frame = e.frame.clone()?;
+        // A camera's embedded preview is already rendered to sRGB.
+        let srgb;
+        let input = if e.preview {
+            srgb = InputTransform::Srgb.prepare();
+            &srgb
+        } else {
+            input
+        };
         let stale = e.graded.as_ref().map(|(g, i, o, geo)| g != grade || i != input || *o != output || *geo != geometry).unwrap_or(true);
         if stale && (!defer || e.tex.is_none()) {
             let img = grade_image(&frame, input, grade, output, geometry.as_ref());

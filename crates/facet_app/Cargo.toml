@@ -24,7 +24,10 @@ wgpu = "30"
 rfd = "0.15"
 rayon = "1"
 bytemuck = "1"
+serde.workspace = true
+serde_json.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
+libc = "0.2"
 kamadak-exif = "0.6"

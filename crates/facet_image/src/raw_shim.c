@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     libraw_data_t *lr;
     libraw_processed_image_t *img;
+    libraw_processed_image_t *thumb;
 } facet_raw;
 
 static void copy_str(char *dst, const char *src, size_t n) {
@@ -95,8 +96,23 @@ const unsigned short *facet_raw_pixels(facet_raw *h, int *w, int *hh) {
     return (const unsigned short *)h->img->data;
 }
 
+/* The camera's embedded preview. kind: 1 JPEG (data, len), 2 RGB bitmap
+ * (w x h x colors, 8 bits). Returns 0 on success. */
+int facet_raw_thumb(facet_raw *h, const unsigned char **data, int *len, int *kind, int *w, int *hh, int *colors, int *bits) {
+    int r = libraw_unpack_thumb(h->lr);
+    if (r != LIBRAW_SUCCESS) return r;
+    int e = 0;
+    h->thumb = libraw_dcraw_make_mem_thumb(h->lr, &e);
+    if (!h->thumb) return e ? e : -1;
+    *data = h->thumb->data; *len = (int)h->thumb->data_size;
+    *kind = h->thumb->type == LIBRAW_IMAGE_JPEG ? 1 : 2;
+    *w = h->thumb->width; *hh = h->thumb->height; *colors = h->thumb->colors; *bits = h->thumb->bits;
+    return 0;
+}
+
 void facet_raw_close(facet_raw *h) {
     if (!h) return;
+    if (h->thumb) libraw_dcraw_clear_mem(h->thumb);
     if (h->img) libraw_dcraw_clear_mem(h->img);
     libraw_close(h->lr);
     free(h);

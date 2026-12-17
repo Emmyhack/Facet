@@ -1,9 +1,12 @@
 //! Facet: colour grading. Offline, no accounts, no telemetry.
 
 mod app;
+mod browser;
 mod clip_strip;
 mod export;
 mod grade_ui;
+mod naming;
+mod presets;
 mod render_queue;
 mod widgets;
 

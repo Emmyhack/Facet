@@ -179,7 +179,44 @@ impl CameraInfo {
     }
 }
 
+/// A calendar date and time (no zone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+impl DateTime {
+    /// From seconds since 1970 (UTC).
+    pub fn from_unix(secs: i64) -> DateTime {
+        let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+        let s = secs.rem_euclid(86_400);
+        DateTime { year, month, day, hour: (s / 3600) as u32, minute: (s / 60 % 60) as u32, second: (s % 60) as u32 }
+    }
+
+    /// EXIF form "YYYY:MM:DD HH:MM:SS".
+    pub fn parse_exif(s: &str) -> Option<DateTime> {
+        let s = s.trim();
+        let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<u32>().ok();
+        let d = DateTime { year: n(0..4)? as i64, month: n(5..7)?, day: n(8..10)?, hour: n(11..13).unwrap_or(0), minute: n(14..16).unwrap_or(0), second: n(17..19).unwrap_or(0) };
+        ((1..=12).contains(&d.month) && (1..=31).contains(&d.day)).then_some(d)
+    }
+}
+
 impl Metadata {
+    /// When the picture was taken (EXIF DateTimeOriginal, else DateTime).
+    pub fn capture_time(&self) -> Option<DateTime> {
+        let x = exif::Reader::new().read_raw(self.exif.as_ref()?.clone()).ok()?;
+        [Tag::DateTimeOriginal, Tag::DateTime].into_iter().find_map(|t| match &x.get_field(t, In::PRIMARY)?.value {
+            Value::Ascii(v) => DateTime::parse_exif(&String::from_utf8_lossy(v.first()?)),
+            _ => None,
+        })
+    }
+
     pub fn camera(&self) -> Option<CameraInfo> {
         let x = exif::Reader::new().read_raw(self.exif.as_ref()?.clone()).ok()?;
         let text = |t: Tag| {
@@ -490,6 +527,14 @@ mod tests {
             fields.push(Field { tag: Tag::GPSLatitude, ifd_num: In::PRIMARY, value: Value::Rational(vec![Rational { num: 6, denom: 1 }, Rational { num: 27, denom: 1 }, Rational { num: 1234, denom: 100 }]) });
         }
         exif_block(&fields).unwrap()
+    }
+
+    #[test]
+    fn capture_time_from_exif() {
+        let exif = exif_block(&[Field { tag: Tag::DateTimeOriginal, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"2026:01:02 03:04:05".to_vec()]) }]).unwrap();
+        let m = Metadata { exif: Some(exif), iptc: None, xmp: None };
+        assert_eq!(m.capture_time(), Some(DateTime { year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5 }));
+        assert_eq!(DateTime::from_unix(86_400 * 365 + 3661), DateTime { year: 1971, month: 1, day: 1, hour: 1, minute: 1, second: 1 });
     }
 
     #[test]

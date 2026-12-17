@@ -88,6 +88,31 @@ extern "C" {
     fn facet_raw_process(h: *mut Handle, half: c_int, highlight: c_int, quality: c_int, err: *mut c_char, errlen: c_int) -> c_int;
     fn facet_raw_pixels(h: *mut Handle, w: *mut c_int, hh: *mut c_int) -> *const u16;
     fn facet_raw_close(h: *mut Handle);
+    #[allow(clippy::too_many_arguments)]
+    fn facet_raw_thumb(h: *mut Handle, data: *mut *const u8, len: *mut c_int, kind: *mut c_int, w: *mut c_int, hh: *mut c_int, colors: *mut c_int, bits: *mut c_int) -> c_int;
+}
+
+/// The camera's embedded preview (rendered by the camera, sRGB), upright.
+/// Much faster than developing the RAW: for browsing.
+pub fn embedded_preview(path: &Path) -> Option<image::RgbImage> {
+    let r = Raw::open(path).ok()?;
+    let (mut data, mut len, mut kind, mut w, mut h, mut colors, mut bits) = (std::ptr::null(), 0, 0, 0, 0, 0, 0);
+    if unsafe { facet_raw_thumb(r.0, &mut data, &mut len, &mut kind, &mut w, &mut h, &mut colors, &mut bits) } != 0 || data.is_null() || len <= 0 {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let img = match kind {
+        1 => image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgb8(),
+        _ if colors == 3 && bits == 8 && bytes.len() >= (w * h * 3) as usize => image::RgbImage::from_raw(w as u32, h as u32, bytes[..(w * h * 3) as usize].to_vec())?,
+        _ => return None,
+    };
+    // LibRaw's flip: 3 is 180 degrees, 5 is 90 counter clockwise, 6 is 90 clockwise.
+    Some(match r.info().flip {
+        3 => image::imageops::rotate180(&img),
+        5 => image::imageops::rotate270(&img),
+        6 => image::imageops::rotate90(&img),
+        _ => img,
+    })
 }
 
 struct Raw(*mut Handle);

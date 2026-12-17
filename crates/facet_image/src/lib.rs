@@ -9,12 +9,17 @@
 pub mod icc;
 pub mod metadata;
 pub mod raw;
+pub mod resize;
+pub mod sidecar;
+#[doc(hidden)]
+pub mod testutil;
 
 mod decode;
 mod encode;
 
 pub use decode::{load, load_with, probe};
 pub use raw::{Highlights, RawOptions};
+pub use resize::{resize_rgba, Resize};
 pub use encode::{save, ExportOptions, StillFormat};
 pub use metadata::{CameraInfo, Metadata};
 

@@ -53,6 +53,7 @@ pub struct ExportRequest {
     pub geometry: Option<(facet_core::geometry::Geometry, Option<facet_core::geometry::LensCorrection>)>,
     /// How a camera RAW source is developed.
     pub raw: facet_image::RawOptions,
+    pub resize: facet_image::Resize,
 }
 
 pub enum ExportTarget {
@@ -83,24 +84,68 @@ pub fn spawn(total: u64, work: impl FnOnce(&AtomicU64, &AtomicBool) -> Result<Ve
     ExportJob { total: total.max(1), done, cancel, result, handle }
 }
 
+/// Export several clips in one job, with one GPU engine. A failed item does
+/// not stop the batch; its error is reported with the warnings.
+pub fn start_batch(ctx: Arc<GpuContext>, reqs: Vec<ExportRequest>) -> ExportJob {
+    let total = reqs.iter().map(|r| r.frame_count.max(1)).sum();
+    spawn(total, move |done, cancel| {
+        let mut engine = GradeEngine::new(ctx);
+        let mut notes = Vec::new();
+        let (mut base, mut failed) = (0u64, 0usize);
+        let n = reqs.len();
+        for req in reqs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let frames = req.frame_count.max(1);
+            let name = req.output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match run_on(&mut engine, req, done, base, cancel) {
+                Ok(w) => notes.extend(w.into_iter().map(|w| format!("{name}: {w}"))),
+                Err(e) if e == "cancelled" => return Err(e),
+                Err(e) => {
+                    failed += 1;
+                    notes.push(format!("{name} failed: {e}"));
+                }
+            }
+            base += frames;
+            done.store(base, Ordering::Relaxed);
+        }
+        if failed == n {
+            return Err(notes.join("; "));
+        }
+        Ok(notes)
+    })
+}
+
 fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
+    run_on(&mut GradeEngine::new(ctx), req, done, 0, cancel)
+}
+
+/// Export one clip with `engine`; `done` counts frames from `base`.
+fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: u64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
     let e = |x: facet_io::IoError| x.to_string();
     // Keyframes resolve per frame; a static grade is uploaded once.
     let animated = req.grade.is_animated();
     let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(0), req.transform);
-    let mut engine = GradeEngine::new(ctx);
     engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
     engine.set_geometry(req.geometry);
     let codec = match &req.target {
         ExportTarget::Still(opts) => {
             // Full resolution, rgba32float, the same GPU program as the viewer.
             let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
-            let src = engine.upload(&still.frame, None);
-            engine.render(&src, &ViewOptions::default());
-            let rgba = engine.read_output().map_err(|x| x.to_string())?;
             let (w, h) = engine.output_size(still.frame.width, still.frame.height);
-            let warnings = facet_image::save(&req.output, &rgba, w, h, req.transform, &still.info.metadata, opts).map_err(|x| x.to_string())?;
-            done.store(1, Ordering::Relaxed);
+            let src = engine.upload(&still.frame, None);
+            let info = still.info;
+            drop(still.frame); // batches of large photos: hold one copy at a time
+            engine.render(&src, &ViewOptions::default());
+            drop(src);
+            let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
+            let (nw, nh) = req.resize.size(w, h);
+            if (nw, nh) != (w, h) {
+                rgba = facet_image::resize_rgba(&rgba, w, h, nw, nh);
+            }
+            let warnings = facet_image::save(&req.output, &rgba, nw, nh, req.transform, &info.metadata, opts).map_err(|x| x.to_string())?;
+            done.store(base + 1, Ordering::Relaxed);
             return Ok(warnings);
         }
         ExportTarget::Video(c) => *c,
@@ -120,7 +165,8 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
         (Some(d), None, info)
     };
     // Even dimensions for 4:2:x codecs.
-    let (out_w, out_h) = engine.output_size(info.width, info.height);
+    let (full_w, full_h) = engine.output_size(info.width, info.height);
+    let (out_w, out_h) = req.resize.size(full_w, full_h);
     let settings = ExportSettings { codec, width: out_w & !1, height: out_h & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
     let mut encoder = VideoEncoder::create(&req.output, settings.clone()).map_err(e)?;
     let mut source = None;
@@ -145,12 +191,15 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
         engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
         source = Some(src);
+        if (out_w, out_h) != (full_w, full_h) {
+            rgba = facet_image::resize_rgba(&rgba, full_w, full_h, out_w, out_h);
+        }
         if settings.width != out_w || settings.height != out_h {
             rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
         }
         encoder.write(&rgba).map_err(e)?;
         index += 1;
-        done.store(index, Ordering::Relaxed);
+        done.store(base + index, Ordering::Relaxed);
     }
     encoder.finish().map_err(e)?;
     Ok(Vec::new())
@@ -277,6 +326,7 @@ mod tests {
             frame_count: 1,
             geometry: None,
             raw: Default::default(),
+            resize: Default::default(),
         };
         let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
@@ -293,6 +343,7 @@ mod tests {
             frame_count: 1,
             geometry: Some((geo, None)),
             raw: Default::default(),
+            resize: Default::default(),
         };
         run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let t = image::open(&turned).unwrap().into_rgb8();
@@ -319,5 +370,147 @@ mod tests {
 
     fn exif_field() -> exif::Field {
         exif::Field { tag: exif::Tag::Make, ifd_num: exif::In::PRIMARY, value: exif::Value::Ascii(vec![b"FacetCam".to_vec()]) }
+    }
+
+    #[test]
+    fn batch_resizes_and_survives_a_bad_file() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("facet_batch_small_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("in.png");
+        image::RgbImage::from_fn(400, 300, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])).save(&src).unwrap();
+        let req = |source: PathBuf, name: &str, resize| ExportRequest {
+            source,
+            output: dir.join(name),
+            input: facet_colour::InputTransform::Srgb.prepare(),
+            grade: Grade::default(),
+            transform: OutputTransform::Srgb,
+            target: ExportTarget::Still(facet_image::ExportOptions::default()),
+            frame_count: 1,
+            geometry: None,
+            raw: Default::default(),
+            resize,
+        };
+        let reqs = vec![
+            req(src.clone(), "a.jpg", facet_image::Resize::LongEdge(100)),
+            req(dir.join("missing.png"), "b.jpg", facet_image::Resize::None),
+            req(src.clone(), "c.jpg", facet_image::Resize::Height(60)),
+        ];
+        let job = start_batch(ctx, reqs);
+        let r = loop {
+            if let Some(r) = job.finished() {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let notes = r.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("b.jpg failed"), "{notes:?}");
+        assert_eq!(image::image_dimensions(dir.join("a.jpg")).unwrap(), (100, 75));
+        assert_eq!(image::image_dimensions(dir.join("c.jpg")).unwrap(), (80, 60));
+        assert_eq!(job.progress(), 1.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Peak physical memory of this process (on macOS including GPU memory).
+    fn peak_memory() -> u64 {
+        memory().1
+    }
+
+    /// (current, peak) physical memory; current is 0 where unknown.
+    fn memory() -> (u64, u64) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            let p = &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t;
+            if libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V4, p) == 0 {
+                return (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint);
+            }
+        }
+        (0, linux_peak())
+    }
+
+    fn linux_peak() -> u64 {
+        // Linux: VmHWM (resident high water mark).
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+            .map(|kb| kb * 1024)
+            .unwrap_or(0)
+    }
+
+    /// v0.2 acceptance: batch export of 500 x 24 MP RAW to JPEG stays under
+    /// 4 GB. FACET_BATCH_N sets the count (default 20).
+    #[test]
+    #[ignore]
+    fn batch_export_memory() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let n: usize = std::env::var("FACET_BATCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let dir = std::env::temp_dir().join(format!("facet_batch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dng = dir.join("src.dng");
+        facet_image::testutil::gradient_dng(&dng, 6000, 4000);
+        let info = facet_image::probe(&dng).unwrap();
+        let input = info.raw.as_ref().unwrap().colour.input_stage(&facet_colour::raw::WhiteBalance::AsShot);
+        // A realistic photo grade: tone, colour and spatial controls (pyramid).
+        let grade = Grade {
+            layers: vec![facet_core::Layer {
+                operations: vec![
+                    facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.3, saturation: 1.1, ..Default::default() }),
+                    facet_core::Operation::Photo(facet_core::grade::PhotoControls { clarity: 0.3, shadows: 0.2, vignette: -0.2, ..Default::default() }),
+                ],
+                ..Default::default()
+            }],
+        };
+        let reqs: Vec<ExportRequest> = (0..n)
+            .map(|i| ExportRequest {
+                source: dng.clone(),
+                output: dir.join(format!("out_{i:04}.jpg")),
+                input: input.clone(),
+                grade: grade.clone(),
+                transform: OutputTransform::Srgb,
+                target: ExportTarget::Still(facet_image::ExportOptions::default()),
+                frame_count: 1,
+                geometry: None,
+                raw: Default::default(),
+                resize: Default::default(),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let job = start_batch(ctx, reqs);
+        let mut removed = 0usize;
+        let mut samples: Vec<(usize, u64)> = Vec::new();
+        let result = loop {
+            if let Some(r) = job.finished() {
+                break r;
+            }
+            // Keep the disk small: finished outputs can go.
+            let done = job.done.load(Ordering::Relaxed) as usize;
+            if done > 0 && done % 25 == 0 && samples.last().map(|s| s.0) != Some(done) {
+                samples.push((done, memory().0));
+            }
+            while removed + 1 < done {
+                let _ = std::fs::remove_file(dir.join(format!("out_{removed:04}.jpg")));
+                removed += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        let secs = start.elapsed().as_secs_f64();
+        let warnings = result.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let last = image::open(dir.join(format!("out_{:04}.jpg", n - 1))).unwrap();
+        assert_eq!((last.width(), last.height()), (6000, 4000));
+        let peak = peak_memory();
+        println!("batch of {n} x 24 MP RAW to JPEG: {:.2} s each, peak memory {:.2} GB", secs / n as f64, peak as f64 / (1u64 << 30) as f64);
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        println!("current memory by images done: {}", samples.iter().map(|(n, b)| format!("{n}: {:.2}", gb(*b))).collect::<Vec<_>>().join(", "));
+        assert!(peak < 4 << 30, "peak {peak}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

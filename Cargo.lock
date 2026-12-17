@@ -1064,8 +1064,11 @@ dependencies = [
  "facet_scopes",
  "image",
  "kamadak-exif",
+ "libc",
  "rayon",
  "rfd",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 
@@ -1128,6 +1131,7 @@ dependencies = [
  "pkg-config",
  "png",
  "rayon",
+ "roxmltree",
  "thiserror 2.0.21",
  "webp",
 ]

@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 pub enum Work {
     Export(Box<ExportRequest>),
+    /// Several exports in one job with one GPU engine.
+    Batch(Vec<ExportRequest>),
     Proxy { clip: ClipId, source: PathBuf, output: PathBuf, divisor: u32, frames: u64 },
 }
 
@@ -44,6 +46,7 @@ impl RenderQueue {
         self.next_id += 1;
         let output = match &work {
             Work::Export(r) => r.output.clone(),
+            Work::Batch(r) => r.first().and_then(|r| r.output.parent()).map(|p| p.to_path_buf()).unwrap_or_default(),
             Work::Proxy { output, .. } => output.clone(),
         };
         self.items.push(Item { id: self.next_id, label, output, state: State::Waiting(work) });
@@ -99,6 +102,7 @@ impl RenderQueue {
                 let State::Waiting(work) = std::mem::replace(&mut item.state, State::Moving) else { unreachable!() };
                 item.state = match work {
                     Work::Export(req) => State::Running(export::start(gpu.clone(), *req), None),
+                    Work::Batch(reqs) => State::Running(export::start_batch(gpu.clone(), reqs), None),
                     Work::Proxy { clip, source, output, divisor, frames } => {
                         if let Some(dir) = output.parent() {
                             let _ = std::fs::create_dir_all(dir);

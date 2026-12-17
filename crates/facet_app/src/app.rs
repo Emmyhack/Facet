@@ -163,6 +163,47 @@ pub struct FacetApp {
     crop_aspect: Option<f32>,
     lens_query: String,
     still_infos: HashMap<PathBuf, Option<StillInfo>>,
+    browser: crate::browser::Browser,
+    batch: BatchDialog,
+    sync: SyncDialog,
+    looks: LooksPanel,
+}
+
+struct BatchDialog {
+    open: bool,
+    folder: Option<PathBuf>,
+    template: String,
+    start: usize,
+    still: ExportOptions,
+    codec: ExportCodec,
+    resize: facet_image::Resize,
+}
+
+impl Default for BatchDialog {
+    fn default() -> Self {
+        BatchDialog { open: false, folder: None, template: "{name}".into(), start: 1, still: ExportOptions::default(), codec: ExportCodec::ProRes422Hq, resize: facet_image::Resize::None }
+    }
+}
+
+struct SyncDialog {
+    open: bool,
+    grade: bool,
+    geometry: bool,
+    lens: bool,
+    white_balance: bool,
+    highlights: bool,
+}
+
+impl Default for SyncDialog {
+    fn default() -> Self {
+        SyncDialog { open: false, grade: true, geometry: false, lens: false, white_balance: true, highlights: true }
+    }
+}
+
+#[derive(Default)]
+struct LooksPanel {
+    list: Option<Vec<(String, PathBuf)>>,
+    name: String,
 }
 
 impl FacetApp {
@@ -228,6 +269,10 @@ impl FacetApp {
             crop_aspect: None,
             lens_query: String::new(),
             still_infos: HashMap::new(),
+            browser: Default::default(),
+            batch: Default::default(),
+            sync: Default::default(),
+            looks: Default::default(),
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -246,11 +291,18 @@ impl FacetApp {
     }
 
     fn import_clip(&mut self, path: &Path) {
+        if let Some(id) = self.add_clip(path) {
+            self.select_clip(id);
+        }
+    }
+
+    /// Add a clip or still to the project (or find it there) without opening it.
+    fn add_clip(&mut self, path: &Path) -> Option<ClipId> {
         let info = match facet_io::decode::probe(path) {
             Ok(i) => i,
             Err(e) => {
                 self.status = format!("Could not open {}: {e}", path.display());
-                return;
+                return None;
             }
         };
         let still = info.is_still.then(|| facet_image::probe(path).ok()).flatten();
@@ -272,8 +324,7 @@ impl FacetApp {
         };
         let before = self.project.clone();
         if let Some(existing) = self.project.clips.iter().find(|c| c.path == path).map(|c| c.id) {
-            self.select_clip(existing);
-            return;
+            return Some(existing);
         }
         // The first clip decides the output: photos are viewed and shared in
         // sRGB, video in Rec.709.
@@ -302,7 +353,262 @@ impl FacetApp {
             }
         }
         self.history.record("Open clip", &before, &self.project);
-        self.select_clip(id);
+        Some(id)
+    }
+
+    // ---- batch export, sync and looks ------------------------------------------------
+
+    fn batch_window(&mut self, ctx: &egui::Context) {
+        if !self.batch.open {
+            return;
+        }
+        let mut open = true;
+        let mut go = false;
+        let clips: Vec<facet_project::Clip> = self.project.clips.iter().filter(|c| self.selected_clips.contains(&c.id)).cloned().collect();
+        let stills = clips.iter().filter(|c| facet_io::is_still(&c.path)).count();
+        let videos = clips.len() - stills;
+        let preview = clips.first().map(|c| self.batch_name(c, 0));
+        egui::Window::new("Batch export").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            let b = &mut self.batch;
+            ui.label(format!("{} photo(s), {} video clip(s), each with its own grade. Output: {}", stills, videos, self.project.output_transform.label()));
+            ui.horizontal(|ui| {
+                if ui.button("Folder…").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        b.folder = Some(d);
+                    }
+                }
+                ui.label(b.folder.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "no folder chosen".into()));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut b.template).desired_width(220.0));
+                ui.add(egui::DragValue::new(&mut b.start).range(0..=999_999).prefix("from "));
+            });
+            ui.label(egui::RichText::new(crate::naming::TOKENS).small().weak());
+            if let Some(p) = &preview {
+                ui.label(egui::RichText::new(format!("First: {p}")).small());
+            }
+            ui.separator();
+            if stills > 0 {
+                let o = &mut b.still;
+                egui::ComboBox::from_label("Photo format").selected_text(o.format.label()).show_ui(ui, |ui| {
+                    for f in StillFormat::ALL {
+                        if ui.selectable_label(o.format.same_kind(&f), f.label()).clicked() && !o.format.same_kind(&f) {
+                            o.format = f;
+                        }
+                    }
+                });
+                if let StillFormat::Jpeg { quality } | StillFormat::Heic { quality } | StillFormat::Webp { quality } = &mut o.format {
+                    ui.add(egui::Slider::new(quality, 1..=100).text("quality"));
+                }
+                ui.checkbox(&mut o.keep_metadata, "Keep metadata");
+                ui.add_enabled_ui(o.keep_metadata, |ui| ui.checkbox(&mut o.strip_location, "Remove location"));
+            }
+            if videos > 0 {
+                egui::ComboBox::from_label("Video codec").selected_text(b.codec.label()).show_ui(ui, |ui| {
+                    for c in ExportCodec::ALL {
+                        ui.selectable_value(&mut b.codec, c, c.label());
+                    }
+                });
+            }
+            use facet_image::Resize;
+            let (mut kind, mut value) = match b.resize {
+                Resize::None => (0, 2048),
+                Resize::LongEdge(v) => (1, v),
+                Resize::ShortEdge(v) => (2, v),
+                Resize::Width(v) => (3, v),
+                Resize::Height(v) => (4, v),
+            };
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_label("Resize").selected_text(["Full size", "Long edge", "Short edge", "Width", "Height"][kind]).show_ui(ui, |ui| {
+                    for (k, name) in ["Full size", "Long edge", "Short edge", "Width", "Height"].iter().enumerate() {
+                        ui.selectable_value(&mut kind, k, *name);
+                    }
+                });
+                if kind > 0 {
+                    ui.add(egui::DragValue::new(&mut value).range(16..=16384).suffix(" px"));
+                }
+            });
+            b.resize = match kind {
+                1 => Resize::LongEdge(value),
+                2 => Resize::ShortEdge(value),
+                3 => Resize::Width(value),
+                4 => Resize::Height(value),
+                _ => Resize::None,
+            };
+            ui.label(egui::RichText::new("Never upscales.").small().weak());
+            ui.separator();
+            go = ui.add_enabled(b.folder.is_some() && !clips.is_empty(), egui::Button::new("Add to render queue")).clicked();
+        });
+        self.batch.open = open;
+        if go {
+            self.start_batch_export(clips);
+        }
+    }
+
+    /// Output name (without extension) of the `index`th clip of a batch.
+    fn batch_name(&mut self, clip: &facet_project::Clip, index: usize) -> String {
+        let info = self.still_info(clip);
+        let meta = info.as_ref().map(|i| &i.metadata);
+        let time = meta.and_then(|m| m.capture_time()).or_else(|| {
+            let t = std::fs::metadata(&clip.path).and_then(|m| m.modified()).ok()?;
+            let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+            Some(facet_image::metadata::DateTime::from_unix(secs))
+        });
+        let camera = meta.and_then(|m| m.camera()).map(|c| c.model).unwrap_or_default();
+        let rating = facet_image::sidecar::read_rating(&clip.path).map(|r| r.stars).unwrap_or(0);
+        let (w, h) = clip.geometry.output_size(clip.metadata.width, clip.metadata.height);
+        let (w, h) = self.batch.resize.size(w, h);
+        let stem = clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        crate::naming::render(&self.batch.template, &crate::naming::NameInfo { name: &stem, seq: self.batch.start + index, time, camera: &camera, rating, width: w, height: h })
+    }
+
+    fn start_batch_export(&mut self, clips: Vec<facet_project::Clip>) {
+        let Some(dir) = self.batch.folder.clone() else { return };
+        let mut taken = std::collections::HashSet::new();
+        let mut reqs = Vec::new();
+        for (i, clip) in clips.iter().enumerate() {
+            let still = facet_io::is_still(&clip.path);
+            let target = if still { ExportTarget::Still(self.batch.still.clone()) } else { ExportTarget::Video(self.batch.codec) };
+            let ext = match &target {
+                ExportTarget::Still(o) => o.format.extension(),
+                ExportTarget::Video(c) => c.extension(),
+            };
+            let base = self.batch_name(clip, i);
+            let output = crate::naming::unique_path(&dir, &base, ext, &mut taken);
+            if output == clip.path || self.queue.writes(&output) {
+                continue;
+            }
+            let info = self.still_info(clip);
+            reqs.push(ExportRequest {
+                source: clip.path.clone(),
+                output,
+                input: input_stage_for(clip, info.as_ref()),
+                grade: self.project.combined_grade(clip.id),
+                transform: self.project.output_transform,
+                target,
+                frame_count: clip.metadata.frame_count.max(1),
+                geometry: self.clip_geometry(clip),
+                raw: raw_options(&clip.raw, false),
+                resize: self.batch.resize,
+            });
+        }
+        let n = reqs.len();
+        self.queue.push(format!("Batch export of {n}"), crate::render_queue::Work::Batch(reqs));
+        self.batch.open = false;
+        self.show_queue = true;
+        self.status = format!("Queued {n} exports to {}", dir.display());
+    }
+
+    fn sync_window(&mut self, ctx: &egui::Context) {
+        if !self.sync.open {
+            return;
+        }
+        let Some(src) = self.clip else { return };
+        let targets: Vec<ClipId> = self.selected_clips.iter().copied().filter(|t| *t != src).collect();
+        let mut open = true;
+        let mut go = false;
+        let name = self.current_clip().map(|c| c.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+        egui::Window::new("Sync settings").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.label(format!("From {name} to {} other selected clip(s):", targets.len()));
+            let s = &mut self.sync;
+            ui.checkbox(&mut s.grade, "Grade (layers, masks, looks)");
+            ui.checkbox(&mut s.geometry, "Crop, straighten, rotate and flip");
+            ui.checkbox(&mut s.lens, "Lens correction");
+            ui.checkbox(&mut s.white_balance, "RAW white balance");
+            ui.checkbox(&mut s.highlights, "RAW highlight recovery");
+            go = ui.add_enabled(!targets.is_empty(), egui::Button::new("Sync")).clicked();
+        });
+        self.sync.open = open && !go;
+        if go {
+            self.sync_settings(src, &targets);
+        }
+    }
+
+    fn sync_settings(&mut self, src: ClipId, targets: &[ClipId]) {
+        let Some(from) = self.project.clip(src).cloned() else { return };
+        let grade = self.project.grade(src).cloned().unwrap_or_default();
+        let s = &self.sync;
+        let (do_grade, geo, lens, wb, hl) = (s.grade, s.geometry, s.lens, s.white_balance, s.highlights);
+        for t in targets {
+            if do_grade {
+                let copy = self.fresh_copy(&grade);
+                *self.project.grade_mut(*t) = copy;
+            }
+            let Some(c) = self.project.clip_mut(*t) else { continue };
+            if geo {
+                c.geometry = from.geometry;
+            }
+            if lens {
+                c.lens = from.lens.clone();
+            }
+            if wb {
+                c.raw.white_balance = from.raw.white_balance;
+            }
+            if hl {
+                c.raw.highlights = from.raw.highlights;
+            }
+        }
+        self.status = format!("Synced {} clip(s)", targets.len());
+    }
+
+    fn looks_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Looks").id_salt("looks").show(ui, |ui| {
+            let dir = crate::presets::dir();
+            let list = self.looks.list.get_or_insert_with(|| crate::presets::list(&dir)).clone();
+            if list.is_empty() {
+                ui.label(egui::RichText::new("Save a grade as a look to use it on any clip or photo.").small().weak());
+            }
+            let mut apply = None;
+            for (name, path) in &list {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    if ui.small_button("Apply").on_hover_text("Add its layers to the selected clips").clicked() {
+                        apply = Some(path.clone());
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.looks.name).hint_text("Look name").desired_width(140.0));
+                if ui.add_enabled(!self.looks.name.trim().is_empty(), egui::Button::new("Save grade")).clicked() {
+                    self.save_look();
+                }
+            });
+            if let Some(p) = apply {
+                self.apply_look(&p);
+            }
+        });
+    }
+
+    fn save_look(&mut self) {
+        let Some(id) = self.clip else { return };
+        let frame = self.current_frame();
+        let layers = self.project.grade(id).map(|g| g.layers.clone()).unwrap_or_default();
+        let preset = crate::presets::Preset::from_layers(self.looks.name.trim(), &layers, frame);
+        match preset.save(&crate::presets::dir()) {
+            Ok(_) => {
+                self.status = format!("Saved look {}", preset.name);
+                self.looks.name.clear();
+                self.looks.list = None;
+            }
+            Err(e) => self.status = format!("Could not save the look: {e}"),
+        }
+    }
+
+    fn apply_look(&mut self, path: &Path) {
+        let preset = match crate::presets::Preset::load(path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = format!("Could not read the look: {e}");
+                return;
+            }
+        };
+        let targets: Vec<ClipId> = if self.selected_clips.is_empty() { self.clip.into_iter().collect() } else { self.selected_clips.iter().copied().collect() };
+        for t in &targets {
+            let copy = self.fresh_copy(&Grade { layers: preset.layers.clone() });
+            self.project.grade_mut(*t).layers.extend(copy.layers);
+        }
+        self.status = format!("Applied {} to {} clip(s)", preset.name, targets.len());
     }
 
     /// Open the current clip again (proxies toggled, RAW developed again),
@@ -626,6 +932,7 @@ impl FacetApp {
             frame_count: clip.metadata.frame_count.max(1),
             geometry: self.clip_geometry(&clip),
             raw: raw_options(&clip.raw, false),
+            resize: Default::default(),
         };
         if self.queue.writes(&req.output) {
             self.status = format!("{} is already in the render queue", req.output.display());
@@ -1203,6 +1510,18 @@ impl FacetApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::L)) {
+            self.browser.open = !self.browser.open;
+            if self.browser.open && self.browser.folder.is_none() {
+                if let Some(d) = self.current_clip().and_then(|c| c.path.parent().map(Path::to_path_buf)) {
+                    self.browser.set_folder(d);
+                }
+            }
+        }
+        // The browser uses arrows and digits for selection and ratings.
+        if self.browser.open {
+            return;
+        }
         let (undo, redo, space, j, k, l, left, right, home, end, b, w, f, one, s) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             (
@@ -1359,9 +1678,25 @@ impl eframe::App for FacetApp {
         }
         egui::Panel::right("scopes").default_size(440.0).resizable(true).show(ui, |ui| self.scopes_panel(ui));
         egui::Panel::left("layers").default_size(270.0).resizable(true).show(ui, |ui| self.layers_panel(ui));
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(14))).show(ui, |ui| self.viewer_panel(ui));
+        if self.browser.open {
+            let action = egui::CentralPanel::default().show(ui, |ui| self.browser.ui(ui)).inner;
+            if let Some(crate::browser::Action::Import(paths)) = action {
+                let ids: Vec<ClipId> = paths.iter().filter_map(|p| self.add_clip(p)).collect();
+                if let Some(first) = ids.first() {
+                    self.selected_clips = ids.iter().copied().collect();
+                    self.browser.open = false;
+                    self.select_clip(*first);
+                    self.selected_clips = ids.iter().copied().collect();
+                    self.status = format!("Added {} to the project", ids.len());
+                }
+            }
+        } else {
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(14))).show(ui, |ui| self.viewer_panel(ui));
+        }
         self.export_window(&ctx);
         self.queue_window(&ctx);
+        self.batch_window(&ctx);
+        self.sync_window(&ctx);
         self.tick_queue();
 
         // Undo bookkeeping: one step per discrete change, one per drag gesture.
@@ -1426,6 +1761,9 @@ impl FacetApp {
                 if ui.add_enabled(has_clip, egui::Button::new(what)).clicked() {
                     self.export_dialog.open = true;
                 }
+                if ui.add_enabled(!self.selected_clips.is_empty(), egui::Button::new(format!("Batch export {} selected…", self.selected_clips.len()))).clicked() {
+                    self.batch.open = true;
+                }
                 if ui.button("Render queue…").clicked() {
                     self.show_queue = true;
                 }
@@ -1447,6 +1785,10 @@ impl FacetApp {
                 });
             });
             ui.menu_button("Edit", |ui| {
+                if ui.add_enabled(self.clip.is_some() && self.selected_clips.len() > 1, egui::Button::new("Sync settings to selected clips…")).clicked() {
+                    self.sync.open = true;
+                }
+                ui.separator();
                 let undo = self.history.undo_label().map(|l| format!("Undo {l}   ⌘Z")).unwrap_or("Undo".into());
                 if ui.add_enabled(self.history.undo_label().is_some(), egui::Button::new(undo)).clicked() {
                     if let Some(p) = self.history.undo(&self.project) {
@@ -1461,6 +1803,12 @@ impl FacetApp {
                 }
             });
             ui.menu_button("View", |ui| {
+                if ui.checkbox(&mut self.browser.open, "Folder browser (⌘L)").changed() && self.browser.open && self.browser.folder.is_none() {
+                    if let Some(d) = self.current_clip().and_then(|c| c.path.parent().map(Path::to_path_buf)) {
+                        self.browser.set_folder(d);
+                    }
+                }
+                ui.separator();
                 ui.checkbox(&mut self.viewer.before, "Before (B)");
                 let mut wipe = self.viewer.wipe.is_some();
                 if ui.checkbox(&mut wipe, "Split wipe (W)").changed() {
@@ -1604,6 +1952,7 @@ impl FacetApp {
                 }
             });
             self.geometry_ui(ui, clip_id);
+            self.looks_ui(ui);
             ui.separator();
             ui.horizontal(|ui| {
                 widgets::section(ui, "Layers");
@@ -1979,11 +2328,9 @@ impl FacetApp {
             return true;
         }
         let mul = raw.colour.multipliers_from_sample(mean);
-        let before = self.project.clone();
         if let Some(c) = self.project.clip_mut(clip_id) {
             c.raw.white_balance = facet_colour::raw::WhiteBalance::Custom { mul };
         }
-        self.history.record("White balance", &before, &self.project);
         true
     }
 
