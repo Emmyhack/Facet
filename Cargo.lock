@@ -1060,6 +1060,7 @@ dependencies = [
  "facet_image",
  "facet_io",
  "facet_lens",
+ "facet_ocio",
  "facet_project",
  "facet_scopes",
  "image",
@@ -1154,6 +1155,17 @@ version = "0.1.0"
 dependencies = [
  "facet_core",
  "roxmltree",
+]
+
+[[package]]
+name = "facet_ocio"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "facet_colour",
+ "facet_core",
+ "pkg-config",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

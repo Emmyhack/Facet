@@ -12,6 +12,7 @@ use facet_core::curve::Spline;
 use facet_core::frame::SignalDecode;
 use facet_core::grade::LutSpace;
 use facet_core::lut::LutKind;
+use facet_core::math::M3;
 use facet_core::PreparedGrade;
 
 pub const OP_LAYER_BEGIN: u32 = 1;
@@ -57,6 +58,9 @@ pub struct Header {
     pub pyr_levels: u32,
     /// Frame number within the clip (seeds grain).
     pub frame: u32,
+    /// Params offset of the output LUT (a display transform), 0 for none.
+    pub out_lut: u32,
+    pub _pad: [u32; 3],
 }
 
 pub const NO_MATTE: u32 = u32::MAX;
@@ -69,6 +73,7 @@ pub struct Program {
     pub ops: Vec<[u32; 2]>,
     pub params: Vec<f32>,
     in_table: u32,
+    out_lut: u32,
     /// The grade reads the blur pyramid (the engine builds it each frame).
     pub needs_pyramid: bool,
 }
@@ -107,15 +112,10 @@ impl Program {
                             LutKind::ThreeD => 3.0,
                         };
                         let space = match l.space {
-                            LutSpace::Working => 0.0,
+                            LutSpace::Working | LutSpace::Display => 0.0,
                             LutSpace::Rec709 => 1.0,
                         };
-                        params.extend_from_slice(&[kind, l.lut.size as f32, space]);
-                        params.extend_from_slice(&l.lut.domain_min);
-                        params.extend_from_slice(&l.lut.domain_max);
-                        params.extend(l.to_display.0.iter().flatten());
-                        params.extend(l.from_display.0.iter().flatten());
-                        params.extend_from_slice(&l.lut.data);
+                        push_lut(&mut params, &l.lut, kind, space, &l.to_display, &l.from_display);
                         ops.push([OP_LUT, off]);
                     }
                     PreparedOp::Photo(ph) => {
@@ -145,7 +145,18 @@ impl Program {
             }
             None => 0,
         };
-        Program { input: input.clone(), output: *output, ops, params, in_table, needs_pyramid: grade.needs_pyramid() }
+        // Never at offset 0: the params start with the first layer.
+        let out_lut = match &output.lut {
+            Some(l) => {
+                let off = params.len().max(1) as u32;
+                params.resize(off as usize, 0.0);
+                let kind = if l.kind == LutKind::OneD { 1.0 } else { 3.0 };
+                push_lut(&mut params, l, kind, 0.0, &M3::IDENTITY, &M3::IDENTITY);
+                off
+            }
+            None => 0,
+        };
+        Program { input: input.clone(), output: output.clone(), ops, params, in_table, out_lut, needs_pyramid: grade.needs_pyramid() }
     }
 
     pub fn header(&self, width: u32, height: u32, decode: &SignalDecode, wipe_x: i32, flags: u32) -> Header {
@@ -168,8 +179,21 @@ impl Program {
             matte_layer: NO_MATTE,
             pyr_levels: if self.needs_pyramid { facet_core::pyramid::level_count(width, height) } else { 0 },
             frame: 0,
+            out_lut: self.out_lut,
+            _pad: [0; 3],
         }
     }
+}
+
+/// LUT layout: [kind, size, space, domain min (3), domain max (3), to display
+/// (9), from display (9), data].
+fn push_lut(p: &mut Vec<f32>, lut: &facet_core::lut::Lut, kind: f32, space: f32, to_display: &M3, from_display: &M3) {
+    p.extend_from_slice(&[kind, lut.size as f32, space]);
+    p.extend_from_slice(&lut.domain_min);
+    p.extend_from_slice(&lut.domain_max);
+    p.extend(to_display.0.iter().flatten());
+    p.extend(from_display.0.iter().flatten());
+    p.extend_from_slice(&lut.data);
 }
 
 /// Mask layout: [count, invert] then per component

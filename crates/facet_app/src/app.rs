@@ -167,6 +167,16 @@ pub struct FacetApp {
     batch: BatchDialog,
     sync: SyncDialog,
     looks: LooksPanel,
+    ocio: OcioState,
+}
+
+/// The loaded OCIO config and what its LUTs were last baked for.
+#[derive(Default)]
+struct OcioState {
+    config: Option<(PathBuf, facet_ocio::Config)>,
+    spaces: Vec<(String, String)>,
+    displays: Vec<(String, Vec<String>)>,
+    baked: Option<(Option<facet_project::OcioSettings>, OutputTransform, Vec<String>)>,
 }
 
 struct BatchDialog {
@@ -273,6 +283,7 @@ impl FacetApp {
             batch: Default::default(),
             sync: Default::default(),
             looks: Default::default(),
+            ocio: Default::default(),
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -354,6 +365,110 @@ impl FacetApp {
         }
         self.history.record("Open clip", &before, &self.project);
         Some(id)
+    }
+
+    // ---- OpenColorIO ---------------------------------------------------------------
+
+    /// Load the project's OCIO config and bake its transforms when the
+    /// settings changed since the last bake.
+    fn sync_ocio(&mut self) {
+        let spaces: Vec<String> = self.project.clips.iter().filter_map(|c| c.ocio_space.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let key = (self.project.ocio.clone(), self.project.output_transform, spaces.clone());
+        if self.ocio.baked.as_ref() == Some(&key) {
+            return;
+        }
+        self.ocio.baked = Some(key);
+        let Some(settings) = self.project.ocio.clone() else {
+            self.ocio = OcioState { baked: self.ocio.baked.take(), ..Default::default() };
+            self.project.ocio_luts = Default::default();
+            return;
+        };
+        if self.ocio.config.as_ref().map(|c| &c.0) != Some(&settings.config) {
+            match facet_ocio::Config::load(&settings.config) {
+                Ok(c) => {
+                    self.ocio.spaces = c.spaces();
+                    self.ocio.displays = c.displays().into_iter().map(|d| (d.clone(), c.views(&d))).collect();
+                    self.ocio.config = Some((settings.config.clone(), c));
+                }
+                Err(e) => {
+                    self.status = format!("Could not load the OCIO config {}: {e}", settings.config.display());
+                    self.ocio.config = None;
+                    self.ocio.spaces.clear();
+                    self.ocio.displays.clear();
+                    self.project.ocio_luts = Default::default();
+                    return;
+                }
+            }
+        }
+        let Some((_, config)) = &self.ocio.config else { return };
+        let mut luts = facet_project::OcioLuts::default();
+        let mut errors = Vec::new();
+        if !settings.display.is_empty() {
+            match config.bake_display(&settings.display, &settings.view, self.project.output_transform) {
+                Ok(l) => luts.display = Some(Arc::new(l)),
+                Err(e) => errors.push(format!("{} / {}: {e}", settings.display, settings.view)),
+            }
+        }
+        for s in spaces {
+            match config.bake_input(&s) {
+                Ok(l) => {
+                    luts.inputs.insert(s, Arc::new(l));
+                }
+                Err(e) => errors.push(format!("{s}: {e}")),
+            }
+        }
+        self.project.ocio_luts = luts;
+        if !errors.is_empty() {
+            self.status = format!("OCIO: {}", errors.join("; "));
+        }
+    }
+
+    fn ocio_ui(&mut self, ui: &mut egui::Ui) {
+        let title = if self.project.ocio.is_some() { "Colour management ●" } else { "Colour management" };
+        egui::CollapsingHeader::new(title).id_salt("ocio").show(ui, |ui| {
+            let mut load = false;
+            match &mut self.project.ocio {
+                None => {
+                    ui.label(egui::RichText::new("Facet's own transforms. Load an OpenColorIO config to use its colourspaces and views.").small().weak());
+                    load = ui.button("Load OCIO config…").clicked();
+                }
+                Some(o) => {
+                    ui.label(egui::RichText::new(o.config.display().to_string()).small());
+                    let displays = &self.ocio.displays;
+                    let current = if o.display.is_empty() { "Facet output transform".to_string() } else { format!("{} / {}", o.display, o.view) };
+                    egui::ComboBox::from_label("View").width(190.0).selected_text(current).show_ui(ui, |ui| {
+                        if ui.selectable_label(o.display.is_empty(), "Facet output transform").clicked() {
+                            o.display.clear();
+                            o.view.clear();
+                        }
+                        for (d, views) in displays {
+                            for v in views {
+                                if ui.selectable_label(o.display == *d && o.view == *v, format!("{d} / {v}")).clicked() {
+                                    o.display = d.clone();
+                                    o.view = v.clone();
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        load = ui.small_button("Change config…").clicked();
+                        if ui.small_button("Remove").clicked() {
+                            self.project.ocio = None;
+                            for c in &mut self.project.clips {
+                                c.ocio_space = None;
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new("Clips pick OCIO colourspaces in their Input menu.").small().weak());
+                }
+            }
+            if load {
+                if let Some(p) = rfd::FileDialog::new().add_filter("OCIO config", &["ocio"]).pick_file() {
+                    let keep = self.project.ocio.clone().unwrap_or_default();
+                    self.project.ocio = Some(facet_project::OcioSettings { config: p, display: keep.display, view: keep.view });
+                }
+            }
+        });
     }
 
     // ---- batch export, sync and looks ------------------------------------------------
@@ -483,7 +598,7 @@ impl FacetApp {
             reqs.push(ExportRequest {
                 source: clip.path.clone(),
                 output,
-                input: input_stage_for(clip, info.as_ref()),
+                input: input_stage_for(&self.project, clip, info.as_ref()),
                 grade: self.project.combined_grade(clip.id),
                 transform: self.project.output_transform,
                 target,
@@ -834,7 +949,7 @@ impl FacetApp {
     }
 
     fn input_stage(&self, clip: &facet_project::Clip) -> InputStage {
-        input_stage_for(clip, self.still.as_ref())
+        input_stage_for(&self.project, clip, self.still.as_ref())
     }
 
     /// The group the current clip belongs to, when the layer list edits it.
@@ -1065,7 +1180,8 @@ impl FacetApp {
             ui.horizontal(|ui| {
                 for clip in &clips {
                     self.thumbs.request(clip.id, clip.path.clone(), clip.metadata.frame_count);
-                    let input = input_stage_for(clip, self.still_info(clip).as_ref());
+                    let info = self.still_info(clip);
+                    let input = input_stage_for(&self.project, clip, info.as_ref());
                     let grade = self.project.effective_grade(clip.id, 0);
                     let geometry = self.clip_geometry(clip);
                     let tex = self.thumbs.texture(&ctx, clip.id, &input, &grade, self.project.output_transform, geometry, defer);
@@ -1646,6 +1762,8 @@ impl FacetApp {
 impl eframe::App for FacetApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Before the undo snapshot: baking is not an edit.
+        self.sync_ocio();
         let before = self.project.clone();
         self.handle_keys(&ctx);
         self.advance_playback(&ctx);
@@ -1913,12 +2031,31 @@ impl FacetApp {
             if let Some(raw) = self.still.as_ref().and_then(|s| s.raw.as_ref()) {
                 reload = raw_ui(ui, raw, &mut clip.raw, &mut self.pick);
             } else {
-                egui::ComboBox::from_label("Input").width(190.0).selected_text(label(clip.input_transform)).show_ui(ui, |ui| {
-                    if profile.is_some() {
-                        ui.selectable_value(&mut clip.input_transform, InputTransform::IccProfile, label(InputTransform::IccProfile));
+                let spaces = &self.ocio.spaces;
+                let shown = match (&clip.ocio_space, spaces.is_empty()) {
+                    (Some(s), false) => format!("OCIO: {s}"),
+                    _ => label(clip.input_transform),
+                };
+                egui::ComboBox::from_label("Input").width(190.0).selected_text(shown).show_ui(ui, |ui| {
+                    if profile.is_some() && ui.selectable_label(clip.ocio_space.is_none() && clip.input_transform == InputTransform::IccProfile, label(InputTransform::IccProfile)).clicked() {
+                        clip.input_transform = InputTransform::IccProfile;
+                        clip.ocio_space = None;
                     }
                     for t in InputTransform::ALL {
-                        ui.selectable_value(&mut clip.input_transform, t, t.label());
+                        if ui.selectable_label(clip.ocio_space.is_none() && clip.input_transform == t, t.label()).clicked() {
+                            clip.input_transform = t;
+                            clip.ocio_space = None;
+                        }
+                    }
+                    if !spaces.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("OCIO config").small().weak());
+                        for (name, family) in spaces {
+                            let text = if family.is_empty() { name.clone() } else { format!("{name}  ({family})") };
+                            if ui.selectable_label(clip.ocio_space.as_ref() == Some(name), text).clicked() {
+                                clip.ocio_space = Some(name.clone());
+                            }
+                        }
                     }
                 });
             }
@@ -1946,11 +2083,15 @@ impl FacetApp {
                 }
             }
             let out = &mut self.project.output_transform;
-            egui::ComboBox::from_label("Output").width(190.0).selected_text(out.label()).show_ui(ui, |ui| {
+            let ocio_view = self.project.ocio.as_ref().is_some_and(|o| !o.display.is_empty());
+            egui::ComboBox::from_label(if ocio_view { "Encoding" } else { "Output" }).width(190.0).selected_text(out.label()).show_ui(ui, |ui| {
                 for t in OutputTransform::ALL {
                     ui.selectable_value(out, t, t.label());
                 }
-            });
+            })
+            .response
+            .on_hover_text(if ocio_view { "The OCIO view sets the look; this is the display's encoding (and the profile written to exports)" } else { "Facet's display transform" });
+            self.ocio_ui(ui);
             self.geometry_ui(ui, clip_id);
             self.looks_ui(ui);
             ui.separator();
@@ -2085,6 +2226,7 @@ impl FacetApp {
                                             egui::ComboBox::from_label("LUT space").selected_text(match l.space {
                                                 LutSpace::Working => "ACEScct",
                                                 LutSpace::Rec709 => "Rec.709 gamma 2.4",
+                                                LutSpace::Display => "Display transform (ACEScct in, display out)",
                                             })
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
@@ -2545,7 +2687,10 @@ fn hue_curves_ui(ui: &mut egui::Ui, h: &mut HueCurves, tab: &mut HueTab) {
 
 /// The input stage of a clip: a RAW photo's camera matrix and white balance,
 /// otherwise its input transform (with the still's embedded profile).
-pub fn input_stage_for(clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {
+pub fn input_stage_for(project: &Project, clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {
+    if project.ocio_input(clip).is_some() {
+        return InputStage::passthrough();
+    }
     match still.and_then(|s| s.raw.as_ref()) {
         Some(raw) => raw.colour.input_stage(&clip.raw.white_balance),
         None => clip.input_transform.prepare_with(still.and_then(|s| s.icc_input.as_ref())),

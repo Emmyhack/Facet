@@ -567,3 +567,36 @@ fn geometry_and_lens() {
         assert!(worst < 1e-4, "{name}: {worst}");
     }
 }
+
+/// A display transform (an OCIO view baked to a LUT) as the grade's last
+/// layer becomes the output stage, also for the ungraded side of a wipe.
+#[test]
+fn display_lut_output_stage() {
+    let frame = test_frame(41);
+    let mut r = Rng(7);
+    let look = Layer { operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() };
+    let mut lut = random_lut(&mut r, LutKind::ThreeD, 33);
+    lut.domain_min = [0.0; 3];
+    lut.domain_max = [1.0; 3];
+    let display = Layer { operations: vec![Operation::Lut(LutOp { source: String::new(), space: LutSpace::Display, lut: Arc::new(lut) })], ..Default::default() };
+    let g = Grade { layers: vec![look, display] };
+    for out in [OutputTransform::Srgb, OutputTransform::Rec709] {
+        assert!(Pipeline::new(InputTransform::Rec709, &g, out).output.lut.is_some());
+        assert_parity(&format!("display LUT output {out:?}"), run(&g, InputTransform::Rec709, out, &frame, false));
+    }
+    let Some(ctx) = ctx() else { return };
+    let cpu = Pipeline::new(InputTransform::Rec709, &g, OutputTransform::Srgb);
+    let mut eng = GradeEngine::new(ctx.clone());
+    eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+    let src = eng.upload(&frame, None);
+    eng.render(&src, &ViewOptions { wipe_x: Some(50), ..Default::default() });
+    let bytes = facet_gpu::context::read_texture(&ctx, &eng.targets().unwrap().display, 8).unwrap();
+    let halves: Vec<u16> = bytemuck::pod_collect_to_vec(&bytes);
+    for x in [10u32, 30] {
+        let want = cpu.process_ungraded(frame.signal_at(x, 10));
+        for c in 0..3 {
+            let got = f16_to_f32(halves[((10 * frame.width + x) * 4) as usize + c]);
+            assert!((got - want[c].clamp(0.0, 1.0)).abs() < 2e-3, "before view x {x} c {c}: {got} vs {}", want[c]);
+        }
+    }
+}

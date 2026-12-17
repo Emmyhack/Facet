@@ -17,6 +17,7 @@ facet_image = { path = "crates/facet_image" }
 facet_scopes = { path = "crates/facet_scopes" }
 facet_project = { path = "crates/facet_project" }
 facet_lens = { path = "crates/facet_lens" }
+facet_ocio = { path = "crates/facet_ocio" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"

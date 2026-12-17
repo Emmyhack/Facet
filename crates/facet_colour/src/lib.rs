@@ -172,7 +172,7 @@ impl OutputTransform {
     }
 
     pub fn prepare(self) -> OutputStage {
-        OutputStage { curve: self.curve(), from_ap1: gamut::conversion(&gamut::AP1, &gamut::REC709).to_f32() }
+        OutputStage { curve: self.curve(), from_ap1: gamut::conversion(&gamut::AP1, &gamut::REC709).to_f32(), lut: None }
     }
 }
 
@@ -186,6 +186,11 @@ pub struct InputStage {
 }
 
 impl InputStage {
+    /// The signal is ACEScct already (an OCIO input LUT converts it next).
+    pub fn passthrough() -> InputStage {
+        InputStage { curve: TransferFn::AcesCct, to_ap1: M3::IDENTITY, table: None }
+    }
+
     pub fn apply(&self, s: Rgb) -> Rgb {
         let ap1 = self.linear(s);
         [acescct_encode(ap1[0]), acescct_encode(ap1[1]), acescct_encode(ap1[2])]
@@ -206,16 +211,37 @@ impl InputStage {
 /// This is a display referred transform (no tone mapping), so a Rec.709 clip
 /// with a neutral grade comes out unchanged.
 // TODO(v0.3): optional ACES RRT/ODT tone mapping for scene referred workflows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OutputStage {
     pub curve: TransferFn,
     pub from_ap1: M3,
+    /// A display transform LUT (ACEScct to linear display light) that
+    /// replaces the matrix; the curve then encodes it: an OCIO display/view.
+    pub lut: Option<Arc<facet_core::lut::Lut>>,
 }
 
 impl OutputStage {
     pub fn apply(&self, cct: Rgb) -> Rgb {
+        if let Some(l) = &self.lut {
+            let lin = l.apply(cct);
+            return [self.curve.encode(lin[0]), self.curve.encode(lin[1]), self.curve.encode(lin[2])];
+        }
         let lin = self.from_ap1.apply([acescct_decode(cct[0]), acescct_decode(cct[1]), acescct_decode(cct[2])]);
         [self.curve.encode(lin[0]), self.curve.encode(lin[1]), self.curve.encode(lin[2])]
+    }
+}
+
+/// The trailing display transform of a grade, and the grade without it.
+pub fn split_display_lut(grade: &Grade) -> Option<(Arc<facet_core::lut::Lut>, Grade)> {
+    use facet_core::grade::{LutSpace, Operation};
+    let last = grade.layers.last()?;
+    let plain = last.enabled && last.opacity == 1.0 && !last.mask.is_active() && last.operations.len() == 1;
+    if !plain {
+        return None;
+    }
+    match &last.operations[0] {
+        Operation::Lut(l) if l.space == LutSpace::Display => Some((l.lut.clone(), Grade { layers: grade.layers[..grade.layers.len() - 1].to_vec() })),
+        _ => None,
     }
 }
 
@@ -232,8 +258,16 @@ impl Pipeline {
         Pipeline::with_input(input.prepare(), grade, output)
     }
 
+    /// A grade whose last layer is a plain Display LUT (an OCIO view) hands
+    /// that LUT to the output stage: it is the display transform, so it also
+    /// applies when the grade is bypassed.
     pub fn with_input(input: InputStage, grade: &Grade, output: OutputTransform) -> Pipeline {
-        Pipeline { input, grade: PreparedGrade::new(grade), output: output.prepare() }
+        let mut out = output.prepare();
+        if let Some((lut, rest)) = split_display_lut(grade) {
+            out.lut = Some(lut);
+            return Pipeline { input, grade: PreparedGrade::new(&rest), output: out };
+        }
+        Pipeline { input, grade: PreparedGrade::new(grade), output: out }
     }
 
     pub fn process(&self, signal: Rgb) -> Rgb {

@@ -427,6 +427,12 @@ pub enum LutSpace {
     Working,
     /// The LUT expects and returns Rec.709 gamma 2.4 display values.
     Rec709,
+    /// The LUT expects ACEScct and returns linear display light: a display
+    /// transform (an OCIO view). As the last layer it replaces the output
+    /// transform's matrix; the output curve then encodes it (see
+    /// facet_colour::Pipeline). Interpolating linear light keeps the LUT
+    /// accurate next to the display gamut's edges.
+    Display,
 }
 
 /// A LUT applied as an operation. The LUT is embedded so a grade is self contained.

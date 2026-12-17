@@ -13,6 +13,7 @@ struct Header {
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
     in_table: u32, matte_layer: u32, pyr_levels: u32, frame: u32,
+    out_lut: u32, pad0: u32, pad1: u32, pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> H: Header;
@@ -333,7 +334,12 @@ fn input_stage(s: vec3<f32>) -> vec3<f32> {
 }
 
 fn output_stage(cct: vec3<f32>) -> vec3<f32> {
-    let lin = mat_apply(H.out_m0, H.out_m1, H.out_m2, cct3_decode(cct));
+    var lin: vec3<f32>;
+    if (H.out_lut != 0u) {
+        lin = lut_apply(H.out_lut, cct);
+        return vec3<f32>(tf_encode(H.out_curve, lin.x), tf_encode(H.out_curve, lin.y), tf_encode(H.out_curve, lin.z));
+    }
+    lin = mat_apply(H.out_m0, H.out_m1, H.out_m2, cct3_decode(cct));
     return vec3<f32>(tf_encode(H.out_curve, lin.x), tf_encode(H.out_curve, lin.y), tf_encode(H.out_curve, lin.z));
 }
 

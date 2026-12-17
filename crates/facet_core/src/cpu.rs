@@ -355,7 +355,7 @@ impl PreparedHueCurves {
 impl PreparedLut {
     pub fn apply(&self, x: Rgb) -> Rgb {
         match self.space {
-            LutSpace::Working => self.lut.apply(x),
+            LutSpace::Working | LutSpace::Display => self.lut.apply(x),
             LutSpace::Rec709 => {
                 let lin = self.to_display.apply([acescct_decode(x[0]), acescct_decode(x[1]), acescct_decode(x[2])]);
                 let d = [spow(lin[0], 1.0 / 2.4), spow(lin[1], 1.0 / 2.4), spow(lin[2], 1.0 / 2.4)];

@@ -68,6 +68,10 @@ pub struct Clip {
     /// Camera RAW development (RAW photos only).
     #[serde(default)]
     pub raw: RawSettings,
+    /// Input colourspace from the project's OCIO config (replaces
+    /// `input_transform` while the config is loaded).
+    #[serde(default)]
+    pub ocio_space: Option<String>,
 }
 
 /// How a camera RAW file is developed before grading.
@@ -147,7 +151,48 @@ pub struct Project {
     pub stills: Vec<GalleryStill>,
     #[serde(default)]
     pub next_id: u64,
+    /// Colour management from an OpenColorIO config.
+    #[serde(default)]
+    pub ocio: Option<OcioSettings>,
+    /// The OCIO transforms baked to LUTs (by the app, from `ocio`; never saved).
+    #[serde(skip)]
+    pub ocio_luts: OcioLuts,
 }
+
+/// An OCIO config and the display/view the viewer and exports use.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcioSettings {
+    pub config: PathBuf,
+    /// Empty: Facet's own output transform.
+    pub display: String,
+    pub view: String,
+}
+
+/// Baked OCIO transforms: the display/view, and input colourspaces by name.
+#[derive(Clone, Debug, Default)]
+pub struct OcioLuts {
+    pub display: Option<std::sync::Arc<facet_core::lut::Lut>>,
+    pub inputs: BTreeMap<String, std::sync::Arc<facet_core::lut::Lut>>,
+}
+
+/// By identity: LUTs are rebaked, never edited, and comparing their data
+/// every frame (undo tracking) would be slow.
+impl PartialEq for OcioLuts {
+    fn eq(&self, o: &OcioLuts) -> bool {
+        let same = |a: &std::sync::Arc<facet_core::lut::Lut>, b: &std::sync::Arc<facet_core::lut::Lut>| std::sync::Arc::ptr_eq(a, b);
+        let display = match (&self.display, &o.display) {
+            (Some(a), Some(b)) => same(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        display && self.inputs.len() == o.inputs.len() && self.inputs.iter().zip(&o.inputs).all(|((ka, a), (kb, b))| ka == kb && same(a, b))
+    }
+}
+
+/// Ids of the layers OCIO adds to a rendered grade (never in a stored grade).
+pub const OCIO_INPUT_LAYER: u64 = u64::MAX - 1;
+pub const OCIO_DISPLAY_LAYER: u64 = u64::MAX - 2;
 
 impl Default for Project {
     fn default() -> Self {
@@ -160,6 +205,8 @@ impl Default for Project {
             groups: Vec::new(),
             stills: Vec::new(),
             next_id: 1,
+            ocio: None,
+            ocio_luts: OcioLuts::default(),
         }
     }
 }
@@ -174,7 +221,7 @@ impl Project {
 
     pub fn add_clip(&mut self, path: PathBuf, input_transform: InputTransform, metadata: ClipMetadata) -> ClipId {
         let id = self.alloc_id();
-        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default() });
+        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None });
         self.grades.insert(id, Grade::default());
         id
     }
@@ -204,12 +251,36 @@ impl Project {
     }
 
     /// A clip's layers then its group's, keyframes unresolved.
+    /// What a clip renders: its OCIO input colourspace (if any), its own
+    /// layers, its group's, then the OCIO display/view (if any).
     pub fn combined_grade(&self, clip: ClipId) -> Grade {
-        let mut layers = self.grade(clip).map(|g| g.layers.clone()).unwrap_or_default();
+        use facet_core::grade::{Layer, LutOp, LutSpace, Operation};
+        let lut_layer = |id, space, lut: &std::sync::Arc<facet_core::lut::Lut>| Layer {
+            id,
+            name: lut.title.clone(),
+            operations: vec![Operation::Lut(LutOp { source: lut.title.clone(), space, lut: lut.clone() })],
+            ..Default::default()
+        };
+        let mut layers = Vec::new();
+        if let Some(lut) = self.clip(clip).and_then(|c| self.ocio_input(c)) {
+            layers.push(lut_layer(OCIO_INPUT_LAYER, LutSpace::Working, lut));
+        }
+        layers.extend(self.grade(clip).map(|g| g.layers.clone()).unwrap_or_default());
         if let Some(g) = self.clip(clip).and_then(|c| c.group).and_then(|g| self.group(g)) {
             layers.extend(g.grade.layers.iter().cloned());
         }
+        if let Some(lut) = &self.ocio_luts.display {
+            layers.push(lut_layer(OCIO_DISPLAY_LAYER, LutSpace::Display, lut));
+        }
         Grade { layers }
+    }
+
+    /// The baked OCIO input transform of a clip, when it uses one. Its input
+    /// stage must then pass the signal through (see facet_colour's
+    /// InputStage::passthrough).
+    pub fn ocio_input(&self, clip: &Clip) -> Option<&std::sync::Arc<facet_core::lut::Lut>> {
+        self.ocio.as_ref()?;
+        self.ocio_luts.inputs.get(clip.ocio_space.as_ref()?)
     }
 
     /// What renders for a clip at a frame: its own layers then its group's,
@@ -406,5 +477,33 @@ mod tests {
         assert!((pr.exposure - 0.5).abs() < 1e-6);
         // Round trip through JSON keeps everything.
         assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
+    }
+
+    #[test]
+    fn ocio_layers_wrap_the_grade_and_are_not_saved() {
+        use facet_core::grade::{LutSpace, Operation};
+        use std::sync::Arc;
+        let mut p = Project::default();
+        let id = p.add_clip("a.mov".into(), InputTransform::Rec709, ClipMetadata::default());
+        p.grade_mut(id).layers.push(facet_core::Layer { id: 5, ..Default::default() });
+        let lut = Arc::new(facet_core::lut::Lut::bake_3d(2, "t", |c| c));
+        // Settings without baked LUTs (config not loaded): nothing changes.
+        p.ocio = Some(OcioSettings { config: "cfg.ocio".into(), display: "sRGB".into(), view: "Film".into() });
+        p.clip_mut(id).unwrap().ocio_space = Some("ARRI LogC4".into());
+        assert_eq!(p.combined_grade(id).layers.len(), 1);
+        assert!(p.ocio_input(p.clip(id).unwrap()).is_none());
+        p.ocio_luts.display = Some(lut.clone());
+        p.ocio_luts.inputs.insert("ARRI LogC4".into(), lut.clone());
+        let g = p.combined_grade(id);
+        let ids: Vec<u64> = g.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids, [OCIO_INPUT_LAYER, 5, OCIO_DISPLAY_LAYER]);
+        assert!(matches!(&g.layers[2].operations[0], Operation::Lut(l) if l.space == LutSpace::Display));
+        assert!(p.ocio_input(p.clip(id).unwrap()).is_some());
+        // The stored grade has only the clip's own layer; LUTs are not saved.
+        assert_eq!(p.grade(id).unwrap().layers.len(), 1);
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.ocio, p.ocio);
+        assert!(back.ocio_luts.display.is_none() && back.ocio_luts.inputs.is_empty());
+        assert_eq!(back.clip(id).unwrap().ocio_space.as_deref(), Some("ARRI LogC4"));
     }
 }
