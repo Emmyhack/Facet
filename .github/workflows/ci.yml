@@ -26,16 +26,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config clang \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev libavdevice-dev \
-            libheif-dev libheif-plugin-libde265 libheif-plugin-x265 liblcms2-dev \
+            libheif-dev libheif-plugin-libde265 libheif-plugin-x265 liblcms2-dev libraw-dev \
             mesa-vulkan-drivers
       - name: Install native libraries (macOS)
         if: runner.os == 'macOS'
-        run: brew install pkg-config ffmpeg libheif little-cms2
+        run: brew install pkg-config ffmpeg libheif little-cms2 libraw
       - name: Install native libraries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install ffmpeg[avcodec,avformat,swscale,x264,x265]:x64-windows libheif:x64-windows lcms:x64-windows
+          vcpkg install ffmpeg[avcodec,avformat,swscale,x264,x265]:x64-windows libheif:x64-windows lcms:x64-windows libraw:x64-windows
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           "FFMPEG_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
           "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" >> $env:GITHUB_PATH
