@@ -1,0 +1,11 @@
+[package]
+name = "facet_lens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lens correction profiles from the bundled lensfun database"
+
+[dependencies]
+facet_core.workspace = true
+roxmltree = "0.20"

@@ -154,6 +154,62 @@ fn is_structural(tag: Tag) -> bool {
 
 /// Descriptive fields of an EXIF block, without structure or orientation:
 /// what is copied into a TIFF export or rebuilt from a TIFF source.
+/// Camera and lens as EXIF records them (for lens correction).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CameraInfo {
+    pub make: String,
+    pub model: String,
+    pub lens_make: String,
+    pub lens_model: String,
+    /// Millimetres.
+    pub focal_length: Option<f32>,
+    pub focal_length_35mm: Option<f32>,
+    pub f_number: Option<f32>,
+    /// Metres.
+    pub subject_distance: Option<f32>,
+}
+
+impl CameraInfo {
+    /// Crop factor from the 35 mm equivalent focal length, when recorded.
+    pub fn crop_factor(&self) -> Option<f32> {
+        match (self.focal_length, self.focal_length_35mm) {
+            (Some(f), Some(e)) if f > 0.0 && e > 0.0 => Some(e / f),
+            _ => None,
+        }
+    }
+}
+
+impl Metadata {
+    pub fn camera(&self) -> Option<CameraInfo> {
+        let x = exif::Reader::new().read_raw(self.exif.as_ref()?.clone()).ok()?;
+        let text = |t: Tag| {
+            x.get_field(t, In::PRIMARY).map(|f| match &f.value {
+                Value::Ascii(v) => v.iter().map(|s| String::from_utf8_lossy(s).trim_matches(char::from(0)).trim().to_string()).collect::<Vec<_>>().join(" "),
+                _ => f.display_value().to_string(),
+            })
+        };
+        let num = |t: Tag| {
+            x.get_field(t, In::PRIMARY).and_then(|f| match &f.value {
+                Value::Rational(v) => v.first().map(|r| r.to_f64() as f32),
+                Value::Short(v) => v.first().map(|n| *n as f32),
+                Value::Long(v) => v.first().map(|n| *n as f32),
+                _ => None,
+            })
+        };
+        let info = CameraInfo {
+            make: text(Tag::Make).unwrap_or_default(),
+            model: text(Tag::Model).unwrap_or_default(),
+            lens_make: text(Tag::LensMake).unwrap_or_default(),
+            lens_model: text(Tag::LensModel).unwrap_or_default(),
+            focal_length: num(Tag::FocalLength).filter(|f| *f > 0.0),
+            focal_length_35mm: num(Tag::FocalLengthIn35mmFilm).filter(|f| *f > 0.0),
+            f_number: num(Tag::FNumber).filter(|f| *f > 0.0),
+            subject_distance: num(Tag::SubjectDistance).filter(|d| d.is_finite() && *d > 0.0),
+        };
+        (!info.make.is_empty() || !info.lens_model.is_empty()).then_some(info)
+    }
+}
+
 pub fn descriptive_fields(exif: &[u8]) -> Vec<Field> {
     match exif::Reader::new().read_raw(exif.to_vec()) {
         Ok(x) => x.fields().filter(|f| f.ifd_num == In::PRIMARY && !is_structural(f.tag)).cloned().collect(),
@@ -379,6 +435,25 @@ mod tests {
             fields.push(Field { tag: Tag::GPSLatitude, ifd_num: In::PRIMARY, value: Value::Rational(vec![Rational { num: 6, denom: 1 }, Rational { num: 27, denom: 1 }, Rational { num: 1234, denom: 100 }]) });
         }
         exif_block(&fields).unwrap()
+    }
+
+    #[test]
+    fn camera_info_from_exif() {
+        let f = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+        let fields = vec![
+            f(Tag::Make, Value::Ascii(vec![b"Canon".to_vec()])),
+            f(Tag::Model, Value::Ascii(vec![b"Canon EOS 5D Mark II".to_vec()])),
+            f(Tag::LensModel, Value::Ascii(vec![b"EF24-70mm f/2.8L USM".to_vec()])),
+            f(Tag::FocalLength, Value::Rational(vec![Rational { num: 35, denom: 1 }])),
+            f(Tag::FocalLengthIn35mmFilm, Value::Short(vec![56])),
+            f(Tag::FNumber, Value::Rational(vec![Rational { num: 4, denom: 1 }])),
+        ];
+        let m = Metadata { exif: Some(exif_block(&fields).unwrap()), ..Default::default() };
+        let c = m.camera().unwrap();
+        assert_eq!((c.make.as_str(), c.model.as_str(), c.lens_model.as_str()), ("Canon", "Canon EOS 5D Mark II", "EF24-70mm f/2.8L USM"));
+        assert_eq!((c.focal_length, c.f_number, c.subject_distance), (Some(35.0), Some(4.0), None));
+        assert!((c.crop_factor().unwrap() - 1.6).abs() < 1e-6);
+        assert!(Metadata::default().camera().is_none());
     }
 
     #[test]

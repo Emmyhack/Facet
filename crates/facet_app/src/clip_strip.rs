@@ -2,7 +2,10 @@
 //! the CPU at thumbnail size so they follow each clip's grade.
 
 use eframe::egui;
-use facet_colour::{InputStage, OutputTransform, Pipeline};
+use facet_colour::{InputStage, InputTransform, OutputTransform, Pipeline};
+use facet_core::geometry::{resample, Geometry, GeometryMap, LensCorrection};
+
+pub type ClipGeometry = (Geometry, Option<LensCorrection>);
 use facet_core::frame::Frame;
 use facet_core::Grade;
 use facet_project::ClipId;
@@ -16,7 +19,7 @@ pub const THUMB_WIDTH: u32 = 160;
 struct Entry {
     frame: Option<Arc<Frame>>,
     failed: bool,
-    graded: Option<(Grade, InputStage, OutputTransform)>,
+    graded: Option<(Grade, InputStage, OutputTransform, Option<ClipGeometry>)>,
     tex: Option<egui::TextureHandle>,
 }
 
@@ -46,8 +49,19 @@ pub fn decode_thumbnail(path: &std::path::Path, frame_count: u64) -> Option<Fram
 }
 
 /// Grade a small frame on the CPU into an egui image.
-pub fn grade_image(frame: &Frame, input: &InputStage, grade: &Grade, output: OutputTransform) -> egui::ColorImage {
-    let p = Pipeline::with_input(input.clone(), grade, output);
+pub fn grade_image(frame: &Frame, input: &InputStage, grade: &Grade, output: OutputTransform, geometry: Option<&ClipGeometry>) -> egui::ColorImage {
+    // Geometry first (on the CPU, like the GPU resample pass), as linear AP1.
+    let resampled;
+    let (frame, input) = match geometry {
+        Some((g, l)) => {
+            let map = GeometryMap::new(g, l.as_ref(), frame.width, frame.height);
+            let lin = resample(&map, frame.width, frame.height, |x, y| frame.signal_at(x, y), |s| input.linear(s));
+            resampled = Frame::from_rgba_f32(map.out_w, map.out_h, lin.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).collect());
+            (&resampled, InputTransform::AcesCg.prepare())
+        }
+        None => (frame, input.clone()),
+    };
+    let p = Pipeline::with_input(input, grade, output);
     let pyramid = p.pyramid(frame);
     let mut px = Vec::with_capacity((frame.width * frame.height) as usize);
     for y in 0..frame.height {
@@ -82,7 +96,7 @@ impl Thumbnails {
 
     /// The thumbnail texture, regraded when `grade` changed (unless `defer`,
     /// used while a control is being dragged).
-    pub fn texture(&mut self, ctx: &egui::Context, id: ClipId, input: &InputStage, grade: &Grade, output: OutputTransform, defer: bool) -> Option<egui::TextureId> {
+    pub fn texture(&mut self, ctx: &egui::Context, id: ClipId, input: &InputStage, grade: &Grade, output: OutputTransform, geometry: Option<ClipGeometry>, defer: bool) -> Option<egui::TextureId> {
         while let Ok((cid, f)) = self.rx.try_recv() {
             if let Some(e) = self.entries.get_mut(&cid) {
                 e.failed = f.is_none();
@@ -92,14 +106,14 @@ impl Thumbnails {
         }
         let e = self.entries.get_mut(&id)?;
         let frame = e.frame.clone()?;
-        let stale = e.graded.as_ref().map(|(g, i, o)| g != grade || i != input || *o != output).unwrap_or(true);
+        let stale = e.graded.as_ref().map(|(g, i, o, geo)| g != grade || i != input || *o != output || *geo != geometry).unwrap_or(true);
         if stale && (!defer || e.tex.is_none()) {
-            let img = grade_image(&frame, input, grade, output);
+            let img = grade_image(&frame, input, grade, output, geometry.as_ref());
             match &mut e.tex {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => e.tex = Some(ctx.load_texture(format!("thumb {id}"), img, egui::TextureOptions::LINEAR)),
             }
-            e.graded = Some((grade.clone(), input.clone(), output));
+            e.graded = Some((grade.clone(), input.clone(), output, geometry));
         }
         e.tex.as_ref().map(|t| t.id())
     }
@@ -129,12 +143,15 @@ mod tests {
         let f = decode_thumbnail(&path, 1).unwrap();
         assert!(f.width <= THUMB_WIDTH && f.width >= THUMB_WIDTH / 2 && f.height == f.width / 2);
         let input = InputTransform::Srgb.prepare();
-        let plain = grade_image(&f, &input, &Grade::default(), OutputTransform::Srgb);
-        assert_eq!(plain.size(), [f.width as usize, f.height as usize]);
+        let plain = grade_image(&f, &input, &Grade::default(), OutputTransform::Srgb, None);
+        assert_eq!(plain.resolution(), [f.width as usize, f.height as usize]);
         let bright = Grade { layers: vec![Layer { operations: vec![Operation::Primaries(Primaries { exposure: 1.0, ..Default::default() })], ..Default::default() }] };
-        let graded = grade_image(&f, &input, &bright, OutputTransform::Srgb);
+        let graded = grade_image(&f, &input, &bright, OutputTransform::Srgb, None);
         let sum = |i: &egui::ColorImage| i.pixels().iter().map(|p| p.r() as u64 + p.g() as u64).sum::<u64>();
         assert!(sum(&graded) > sum(&plain));
+        // A quarter turn swaps the thumbnail's sides.
+        let turned = grade_image(&f, &input, &Grade::default(), OutputTransform::Srgb, Some(&(Geometry { rotate: 1, ..Default::default() }, None)));
+        assert_eq!(turned.resolution(), [f.height as usize, f.width as usize]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

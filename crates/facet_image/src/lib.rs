@@ -14,7 +14,7 @@ mod encode;
 
 pub use decode::{load, probe};
 pub use encode::{save, ExportOptions, StillFormat};
-pub use metadata::Metadata;
+pub use metadata::{CameraInfo, Metadata};
 
 use facet_colour::IccInput;
 use facet_core::frame::Frame;

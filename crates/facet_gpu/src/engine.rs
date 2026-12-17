@@ -4,6 +4,7 @@
 use crate::context::{read_texture, GpuContext, GpuError};
 use crate::program::{Header, Program, FLAG_BEFORE};
 use facet_core::frame::{Frame, PixelData, SignalDecode};
+use facet_core::geometry::{Geometry, GeometryMap, LensCorrection};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -83,6 +84,13 @@ pub struct GradeEngine {
     pyramid: Option<PyramidTextures>,
     /// Bound as the pyramid when the grade does not need one.
     dummy_pyramid: wgpu::TextureView,
+    /// Clip geometry and lens correction (None: the source as is).
+    geometry: Option<(Geometry, Option<LensCorrection>)>,
+    resample_pipelines: [wgpu::ComputePipeline; 2],
+    resample_header: wgpu::Buffer,
+    resample_params: wgpu::Buffer,
+    /// The resampled source: texture and view.
+    resampled: Option<(wgpu::Texture, wgpu::TextureView)>,
     header: wgpu::Buffer,
     ops: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -208,6 +216,14 @@ impl GradeEngine {
                 cache: None,
             })
         };
+        let resample_header = d.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resample header"),
+            size: std::mem::size_of::<Header>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let resample_params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("resample params"), contents: &[0u8; 16], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
+        let resample_pipelines = [pyr_pipeline(&module, &l0f, "resample"), pyr_pipeline(&module_u, &l0u, "resample")];
         let pyr = PyramidPipelines {
             first: [pyr_pipeline(&module, &l0f, "pyr_first"), pyr_pipeline(&module_u, &l0u, "pyr_first")],
             down: pyr_pipeline(&module, &empty_layout, "pyr_down"),
@@ -244,9 +260,14 @@ impl GradeEngine {
             ctx,
             layout: [lf, lu],
             pipelines: [pf, pu],
+            resample_pipelines,
             pyr,
             pyramid: None,
             dummy_pyramid,
+            geometry: None,
+            resample_header,
+            resample_params,
+            resampled: None,
             header,
             program: None,
             targets: None,
@@ -352,25 +373,45 @@ impl GradeEngine {
 
     /// Encode the grade dispatch into `enc`. Call `set_program` first.
     pub fn encode(&mut self, enc: &mut wgpu::CommandEncoder, src: &GpuSource, view: &ViewOptions) {
-        let program = self.program.as_ref().expect("set_program before render");
-        let (w, h) = (src.width(), src.height());
         let mut flags = view.flags;
         if view.before {
             flags |= FLAG_BEFORE;
         }
         let wipe = view.wipe_x.map(|x| x as i32).unwrap_or(-1);
-        let mut header = program.header(w, h, &src.decode, wipe, flags);
+        // Geometry: resample into linear AP1 first; the grade then reads that
+        // through an identity input stage.
+        let map = self.geometry_map(src.width(), src.height());
+        if let Some(map) = &map {
+            self.encode_resample(enc, src, map);
+        }
+        let program = self.program.as_ref().expect("set_program before render");
+        let (w, h, decode) = match &map {
+            Some(m) => (m.out_w, m.out_h, SignalDecode::FLOAT_RGB),
+            None => (src.width(), src.height(), src.decode),
+        };
+        let mut header = program.header(w, h, &decode, wipe, flags);
+        if map.is_some() {
+            header.in_curve = facet_core::transfer::TransferFn::Linear.id();
+            header.in_m = facet_core::math::M3::IDENTITY.to_padded_rows();
+            header.in_uses_cv = 0;
+        }
         header.matte_layer = view.matte.unwrap_or(crate::program::NO_MATTE);
         header.frame = view.frame;
         let levels = header.pyr_levels;
         self.ctx.queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         self.ensure_targets(w, h);
-        let idx = match src.format {
-            SourceFormat::F32 => 0,
-            SourceFormat::U16 => 1,
+        let (idx, src_view) = match (&map, &self.resampled) {
+            (Some(_), Some(r)) => (0, r.1.clone()),
+            _ => (
+                match src.format {
+                    SourceFormat::F32 => 0,
+                    SourceFormat::U16 => 1,
+                },
+                src.view.clone(),
+            ),
         };
         if levels > 0 {
-            self.encode_pyramid(enc, src, idx, levels);
+            self.encode_pyramid(enc, &src_view, (w, h), idx, levels);
         }
         let t = self.targets.as_ref().unwrap();
         let pyr_view = match (&self.pyramid, levels) {
@@ -384,7 +425,7 @@ impl GradeEngine {
                 wgpu::BindGroupEntry { binding: 0, resource: self.header.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.ops.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src.view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.output_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t.display_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(pyr_view) },
@@ -396,9 +437,97 @@ impl GradeEngine {
         pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
     }
 
+    /// Crop, straighten, orient and lens correct the source (None or an
+    /// identity geometry and no lens: render the source as is).
+    pub fn set_geometry(&mut self, geometry: Option<(Geometry, Option<LensCorrection>)>) {
+        self.geometry = geometry.filter(|(g, l)| !g.is_identity() || l.map(|l| !l.is_none()).unwrap_or(false));
+    }
+
+    fn geometry_map(&self, w: u32, h: u32) -> Option<GeometryMap> {
+        self.geometry.as_ref().map(|(g, l)| GeometryMap::new(g, l.as_ref(), w, h))
+    }
+
+    /// The size the grade renders at for a source of `w` x `h`.
+    pub fn output_size(&self, w: u32, h: u32) -> (u32, u32) {
+        self.geometry_map(w, h).map(|m| (m.out_w, m.out_h)).unwrap_or((w, h))
+    }
+
+    fn encode_resample(&mut self, enc: &mut wgpu::CommandEncoder, src: &GpuSource, map: &GeometryMap) {
+        let program = self.program.as_ref().expect("set_program before render");
+        let d = &self.ctx.device;
+        // Params: the geometry block, then the input table if any.
+        let mut params: Vec<f32> = Vec::with_capacity(24);
+        params.extend_from_slice(&map.affine);
+        params.extend_from_slice(&map.centre);
+        params.push(map.norm);
+        params.extend_from_slice(&map.dist);
+        params.extend_from_slice(&map.tca_red);
+        params.extend_from_slice(&map.tca_blue);
+        params.extend_from_slice(&map.vig);
+        params.push(map.vig_scale);
+        let mut header = program.header(src.width(), src.height(), &src.decode, -1, 0);
+        if let Some(t) = &program.input.table {
+            header.in_table = params.len() as u32;
+            params.push(t.n as f32);
+            params.extend_from_slice(&t.data);
+        }
+        self.ctx.queue.write_buffer(&self.resample_header, 0, bytemuck::bytes_of(&header));
+        let bytes: &[u8] = bytemuck::cast_slice(&params);
+        if self.resample_params.size() < bytes.len() as u64 {
+            self.resample_params = d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("resample params"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        self.ctx.queue.write_buffer(&self.resample_params, 0, bytes);
+        let stale = self.resampled.as_ref().map(|r| r.0.width() != map.out_w || r.0.height() != map.out_h).unwrap_or(true);
+        if stale {
+            let t = d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("resampled source"),
+                size: wgpu::Extent3d { width: map.out_w, height: map.out_h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            self.resampled = Some((t, v));
+        }
+        let idx = match src.format {
+            SourceFormat::F32 => 0,
+            SourceFormat::U16 => 1,
+        };
+        let g0 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resample source"),
+            layout: &self.pyr.layout0[idx],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.resample_header.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.ops.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.resample_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src.view) },
+            ],
+        });
+        let g1 = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("resample target"),
+            layout: &self.pyr.layout1,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.dummy_pyramid) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.resampled.as_ref().unwrap().1) },
+            ],
+        });
+        let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("resample"), timestamp_writes: None });
+        cp.set_pipeline(&self.resample_pipelines[idx]);
+        cp.set_bind_group(0, &g0, &[]);
+        cp.set_bind_group(1, &g1, &[]);
+        cp.dispatch_workgroups(map.out_w.div_ceil(16), map.out_h.div_ceil(16), 1);
+    }
+
     /// Build the blur pyramid of the layer-stack input (see facet_core::pyramid).
-    fn encode_pyramid(&mut self, enc: &mut wgpu::CommandEncoder, src: &GpuSource, idx: usize, levels: u32) {
-        let (w, h) = (src.width(), src.height());
+    fn encode_pyramid(&mut self, enc: &mut wgpu::CommandEncoder, src_view: &wgpu::TextureView, (w, h): (u32, u32), idx: usize, levels: u32) {
         let d = &self.ctx.device;
         let stale = self.pyramid.as_ref().map(|p| p.source_size != (w, h) || p.levels.mip_level_count() != levels).unwrap_or(true);
         if stale {
@@ -429,7 +558,7 @@ impl GradeEngine {
                 wgpu::BindGroupEntry { binding: 0, resource: self.header.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.ops.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&src.view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(src_view) },
             ],
         });
         let pass = |enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, g0: &wgpu::BindGroup, input: &wgpu::TextureView, output: &wgpu::TextureView, size: (u32, u32)| {

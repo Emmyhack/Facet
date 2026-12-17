@@ -153,6 +153,11 @@ pub struct FacetApp {
     gallery_tex: std::collections::HashMap<u64, egui::TextureHandle>,
     /// The viewer wipes against this gallery still instead of the source.
     wipe_still: Option<u64>,
+    /// Geometry the engines were last given.
+    last_geometry: Option<Option<crate::clip_strip::ClipGeometry>>,
+    /// Aspect preset for the crop (None: free).
+    crop_aspect: Option<f32>,
+    lens_query: String,
 }
 
 impl FacetApp {
@@ -212,6 +217,9 @@ impl FacetApp {
             thumbs: Default::default(),
             gallery_tex: Default::default(),
             wipe_still: None,
+            last_geometry: None,
+            crop_aspect: None,
+            lens_query: String::new(),
         };
         if let Some(p) = open {
             if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
@@ -265,6 +273,26 @@ impl FacetApp {
             self.project.output_transform = if still.is_some() { OutputTransform::Srgb } else { OutputTransform::Rec709 };
         }
         let id = self.project.add_clip(path.to_path_buf(), guess, meta);
+        // A photo whose lens the database knows gets a (disabled) profile ready.
+        if let Some(cam) = still.as_ref().and_then(|s| s.metadata.camera()) {
+            let db = facet_lens::LensDb::bundled();
+            let camera = db.find_camera(&cam.make, &cam.model);
+            let name = if cam.lens_model.is_empty() { String::new() } else { format!("{} {}", cam.lens_make, cam.lens_model) };
+            if let Some(lens) = db.find_lens(&name, camera, cam.focal_length) {
+                let settings = facet_project::LensSettings {
+                    enabled: false,
+                    lens_id: lens.id(),
+                    focal_length: cam.focal_length.unwrap_or(50.0),
+                    aperture: cam.f_number,
+                    distance: cam.subject_distance,
+                    crop_factor: camera.map(|c| c.crop).or(cam.crop_factor()),
+                    ..Default::default()
+                };
+                if let Some(c) = self.project.clip_mut(id) {
+                    c.lens = Some(settings);
+                }
+            }
+        }
         self.history.record("Open clip", &before, &self.project);
         self.select_clip(id);
     }
@@ -339,6 +367,26 @@ impl FacetApp {
     }
 
     /// The prepared input transform for a clip, resolving an embedded profile.
+    /// A clip's geometry and resolved lens correction (None: the source as is).
+    fn clip_geometry(&self, clip: &facet_project::Clip) -> Option<crate::clip_strip::ClipGeometry> {
+        let lens = clip.lens.as_ref().filter(|l| l.enabled).and_then(|l| {
+            let profile = facet_lens::LensDb::bundled().lens_by_id(&l.lens_id)?;
+            let mut c = profile.correction(l.focal_length, l.aperture, l.distance, l.crop_factor);
+            if !l.distortion {
+                c.distortion = facet_core::geometry::Distortion::None;
+            }
+            if !l.tca {
+                c.tca = None;
+            }
+            if !l.vignetting {
+                c.vignetting = None;
+            }
+            c.amount = l.amount;
+            (!c.is_none()).then_some(c)
+        });
+        (!clip.geometry.is_identity() || lens.is_some()).then_some((clip.geometry, lens))
+    }
+
     fn input_stage(&self, clip: &facet_project::Clip) -> InputStage {
         clip.input_transform.prepare_with(self.still.as_ref().and_then(|s| s.icc_input.as_ref()))
     }
@@ -436,9 +484,120 @@ impl FacetApp {
             transform: self.project.output_transform,
             target,
             frame_count: clip.metadata.frame_count.max(1),
+            geometry: self.clip_geometry(&clip),
         };
         self.export_job = Some(export::start(self.gpu.clone(), req));
         self.export_dialog.open = false;
+    }
+
+    // ---- geometry and lens ------------------------------------------------------------
+
+    fn geometry_ui(&mut self, ui: &mut egui::Ui, clip_id: ClipId) {
+        let (sw, sh) = self.source.as_ref().map(|s| (s.width(), s.height())).or_else(|| self.project.clip(clip_id).map(|c| (c.metadata.width, c.metadata.height))).unwrap_or((1920, 1080));
+        let crop_aspect = &mut self.crop_aspect;
+        let lens_query = &mut self.lens_query;
+        let Some(clip) = self.project.clip_mut(clip_id) else { return };
+        egui::CollapsingHeader::new(if clip.geometry.is_identity() { "Crop and rotate" } else { "Crop and rotate ●" }).id_salt("geometry").show(ui, |ui| {
+            let g = &mut clip.geometry;
+            let before = *g;
+            ui.horizontal(|ui| {
+                if ui.button("↺").on_hover_text("Rotate left").clicked() {
+                    g.rotate = (g.rotate + 3) % 4;
+                    g.crop = [0.0, 0.0, 1.0, 1.0];
+                }
+                if ui.button("↻").on_hover_text("Rotate right").clicked() {
+                    g.rotate = (g.rotate + 1) % 4;
+                    g.crop = [0.0, 0.0, 1.0, 1.0];
+                }
+                ui.toggle_value(&mut g.flip_h, "Flip ↔");
+                ui.toggle_value(&mut g.flip_v, "Flip ↕");
+                if ui.small_button("Reset").clicked() {
+                    *g = Default::default();
+                    *crop_aspect = None;
+                }
+            });
+            let presets: [(&str, Option<f32>); 8] = [("Free", None), ("Original", Some(0.0)), ("1:1", Some(1.0)), ("4:5", Some(0.8)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("1.85", Some(1.85)), ("2.39", Some(2.39))];
+            let label = presets.iter().find(|p| p.1 == *crop_aspect).map(|p| p.0).unwrap_or("Free");
+            let mut changed_aspect = false;
+            egui::ComboBox::from_label("Aspect").selected_text(label).show_ui(ui, |ui| {
+                for (name, a) in presets {
+                    changed_aspect |= ui.selectable_value(crop_aspect, a, name).changed();
+                }
+            });
+            let straighten = ui.add(egui::Slider::new(&mut g.straighten, -45.0..=45.0).text("straighten °"));
+            if straighten.double_clicked() {
+                g.straighten = 0.0;
+            }
+            // A fixed aspect, or straightening, keeps the crop inside the picture.
+            let (ow, oh) = g.oriented_size(sw, sh);
+            // "Original" is the picture's own shape after any quarter turns.
+            let aspect = crop_aspect.map(|a| if a == 0.0 { ow as f32 / oh as f32 } else { a });
+            if changed_aspect || straighten.changed() || g.rotate != before.rotate {
+                if aspect.is_some() || g.straighten != 0.0 {
+                    g.crop = g.constrained_crop(sw, sh, aspect);
+                }
+            }
+            ui.label(egui::RichText::new("Crop (fraction of the picture)").small().weak());
+            let c = &mut g.crop;
+            ui.add(egui::Slider::new(&mut c[2], 0.05..=1.0).text("width"));
+            if let Some(a) = aspect {
+                c[3] = (c[2] * ow as f32 / a / oh as f32).min(1.0);
+                c[2] = c[3] * oh as f32 * a / ow as f32;
+            } else {
+                ui.add(egui::Slider::new(&mut c[3], 0.05..=1.0).text("height"));
+            }
+            let (max_x, max_y) = ((1.0 - c[2]).max(0.0), (1.0 - c[3]).max(0.0));
+            ui.add(egui::Slider::new(&mut c[0], 0.0..=max_x).text("left"));
+            ui.add(egui::Slider::new(&mut c[1], 0.0..=max_y).text("top"));
+            c[0] = c[0].clamp(0.0, max_x);
+            c[1] = c[1].clamp(0.0, max_y);
+            let (w, h) = g.output_size(sw, sh);
+            ui.label(egui::RichText::new(format!("Output {w} x {h}")).small().weak());
+        });
+        egui::CollapsingHeader::new(match &clip.lens {
+            Some(l) if l.enabled => "Lens correction ●",
+            _ => "Lens correction",
+        })
+        .id_salt("lens")
+        .show(ui, |ui| {
+            let db = facet_lens::LensDb::bundled();
+            match &mut clip.lens {
+                None => {
+                    ui.label(egui::RichText::new("No profile. Search the lens database:").small());
+                }
+                Some(l) => {
+                    ui.checkbox(&mut l.enabled, egui::RichText::new(&l.lens_id).strong());
+                    ui.add_enabled_ui(l.enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut l.distortion, "Distortion");
+                            ui.checkbox(&mut l.tca, "Chromatic aberration");
+                            ui.checkbox(&mut l.vignetting, "Vignetting");
+                        });
+                        let range = db.lens_by_id(&l.lens_id).and_then(|p| p.focal_range()).unwrap_or((1.0, 1000.0));
+                        ui.add(egui::Slider::new(&mut l.focal_length, range.0..=range.1.max(range.0 + 0.1)).text("focal length mm"));
+                        let mut ap = l.aperture.unwrap_or(8.0);
+                        if ui.add(egui::Slider::new(&mut ap, 0.95..=32.0).logarithmic(true).text("aperture f/")).changed() {
+                            l.aperture = Some(ap);
+                        }
+                        ui.add(egui::Slider::new(&mut l.amount, 0.0..=1.0).text("amount"));
+                    });
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Lens");
+                ui.add(egui::TextEdit::singleline(lens_query).hint_text("e.g. 24-70 2.8").desired_width(150.0));
+            });
+            if lens_query.trim().len() >= 2 {
+                for lens in db.search(lens_query, 8) {
+                    if ui.small_button(lens.id()).clicked() {
+                        let focal = lens.focal_range().map(|r| r.0).unwrap_or(50.0);
+                        let keep = clip.lens.clone().unwrap_or_default();
+                        clip.lens = Some(facet_project::LensSettings { enabled: true, lens_id: lens.id(), focal_length: if keep.lens_id.is_empty() { focal } else { keep.focal_length }, ..keep });
+                        lens_query.clear();
+                    }
+                }
+            }
+        });
     }
 
     // ---- clip strip and grade management ------------------------------------------
@@ -455,7 +614,8 @@ impl FacetApp {
                     self.thumbs.request(clip.id, clip.path.clone(), clip.metadata.frame_count);
                     let input = self.input_stage(clip);
                     let grade = self.project.effective_grade(clip.id, 0);
-                    let tex = self.thumbs.texture(&ctx, clip.id, &input, &grade, self.project.output_transform, defer);
+                    let geometry = self.clip_geometry(clip);
+                    let tex = self.thumbs.texture(&ctx, clip.id, &input, &grade, self.project.output_transform, geometry, defer);
                     let selected = self.selected_clips.contains(&clip.id);
                     let current = self.clip == Some(clip.id);
                     let size = Vec2::new(crate::clip_strip::THUMB_WIDTH as f32, 90.0);
@@ -654,7 +814,7 @@ impl FacetApp {
     fn grab_still(&mut self) {
         let (Some(clip_id), Some(src)) = (self.clip, &self.source) else { return };
         let Some(t) = self.engine.targets() else { return };
-        let (w, h) = (src.width(), src.height());
+        let (w, h) = self.engine.output_size(src.width(), src.height());
         let bytes = match facet_gpu::context::read_texture(&self.gpu, &t.display, 8) {
             Ok(b) => b,
             Err(e) => {
@@ -799,6 +959,7 @@ impl FacetApp {
                 // Rebuild the program so a new preview engine gets it too.
                 if self.preview.is_some() {
                     self.last_program = None;
+                    self.last_geometry = None;
                 }
                 self.uploaded = Some((clip_id, index));
                 self.needs_render = true;
@@ -819,6 +980,15 @@ impl FacetApp {
             self.last_program = Some(key);
             self.needs_render = true;
         }
+        let geometry = self.clip_geometry(clip);
+        if self.last_geometry.as_ref() != Some(&geometry) {
+            self.engine.set_geometry(geometry);
+            if let Some(p) = &mut self.preview {
+                p.engine.set_geometry(geometry);
+            }
+            self.last_geometry = Some(geometry);
+            self.needs_render = true;
+        }
         // Matte view: the selected layer's mask, as an index among enabled layers.
         let matte = if self.viewer.matte {
             let layers = &self.last_program.as_ref().map(|k| k.1.layers.clone()).unwrap_or_default();
@@ -832,7 +1002,8 @@ impl FacetApp {
         let wipe = if self.wipe_still.is_some() { None } else { self.viewer.wipe };
         let view_for = |width: u32| ViewOptions { before: self.viewer.before, wipe_x: wipe.map(|f| (f * width as f32) as u32), flags: 0, matte, frame: frame_no };
         let Some(src) = &self.source else { return };
-        let view = view_for(src.width());
+        let (ow, oh) = self.engine.output_size(src.width(), src.height());
+        let view = view_for(ow);
         if self.last_view != Some(view) {
             self.last_view = Some(view);
             self.needs_render = true;
@@ -843,9 +1014,10 @@ impl FacetApp {
             match &mut self.preview {
                 Some(p) => {
                     let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-                    p.engine.encode(&mut enc, &p.source, &view_for(p.source.width()));
+                    let (pw, ph) = p.engine.output_size(p.source.width(), p.source.height());
+                    p.engine.encode(&mut enc, &p.source, &view_for(pw));
                     let t = p.engine.targets().unwrap();
-                    self.scopes.encode(&mut enc, &t.output_view, p.source.width(), p.source.height());
+                    self.scopes.encode(&mut enc, &t.output_view, pw, ph);
                     self.gpu.queue.submit([enc.finish()]);
                     bind_texture(&self.rs, &mut p.tex, &t.display, &t.display_view);
                     self.show_preview = true;
@@ -863,7 +1035,7 @@ impl FacetApp {
             let mut enc = self.gpu.device.create_command_encoder(&Default::default());
             self.engine.encode(&mut enc, src, &view);
             let t = self.engine.targets().unwrap();
-            self.scopes.encode(&mut enc, &t.output_view, src.width(), src.height());
+            self.scopes.encode(&mut enc, &t.output_view, ow, oh);
             self.gpu.queue.submit([enc.finish()]);
             bind_texture(&self.rs, &mut self.display_tex, &t.display, &t.display_view);
             self.show_preview = false;
@@ -1261,6 +1433,7 @@ impl FacetApp {
                     ui.selectable_value(out, t, t.label());
                 }
             });
+            self.geometry_ui(ui, clip_id);
             ui.separator();
             ui.horizontal(|ui| {
                 widgets::section(ui, "Layers");
@@ -1508,7 +1681,7 @@ impl FacetApp {
 
     fn viewer_panel(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
-        let (dw, dh) = self.source.as_ref().map(|s| (s.width(), s.height())).unwrap_or((1920, 1080));
+        let (dw, dh) = self.source.as_ref().map(|s| self.engine.output_size(s.width(), s.height())).unwrap_or((1920, 1080));
         let pointer_down = ui.input(|i| i.pointer.any_down());
         self.update_render(pointer_down);
         if self.full_dirty {
@@ -1606,6 +1779,15 @@ impl FacetApp {
                 let widen = ui.input(|i| i.modifiers.shift);
                 let ix = ((pos.x - rect.left()) / rect.width() * dw as f32).floor() as i64;
                 let iy = ((pos.y - rect.top()) / rect.height() * dh as f32).floor() as i64;
+                // Viewer pixels are output pixels: map them back to the source.
+                let (ix, iy) = match (self.current_clip().and_then(|c| self.clip_geometry(c)), &self.source) {
+                    (Some((g, l)), Some(src)) if ix >= 0 && iy >= 0 => {
+                        let map = facet_core::geometry::GeometryMap::new(&g, l.as_ref(), src.width(), src.height());
+                        let (pts, _) = map.sample_points(ix as u32, iy as u32);
+                        (pts[1][0].floor() as i64, pts[1][1].floor() as i64)
+                    }
+                    _ => (ix, iy),
+                };
                 let samples = self.layer_input_samples(clip_id, index, frame, ix, iy);
                 if let Some(MaskSource::Qualifier(q)) = edited.mask.components.get_mut(ci).map(|c| &mut c.source) {
                     grade_ui::key_from_samples(q, &samples, widen);

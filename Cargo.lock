@@ -1059,6 +1059,7 @@ dependencies = [
  "facet_gpu",
  "facet_image",
  "facet_io",
+ "facet_lens",
  "facet_project",
  "facet_scopes",
  "image",
@@ -1139,6 +1140,14 @@ dependencies = [
  "ffmpeg-next",
  "rayon",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "facet_lens"
+version = "0.1.0"
+dependencies = [
+ "facet_core",
+ "roxmltree",
 ]
 
 [[package]]
@@ -2986,6 +2995,12 @@ dependencies = [
  "web-sys",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "roxmltree"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
 name = "rustc-hash"

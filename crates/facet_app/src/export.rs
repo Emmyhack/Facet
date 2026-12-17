@@ -50,6 +50,8 @@ pub struct ExportRequest {
     pub transform: OutputTransform,
     pub target: ExportTarget,
     pub frame_count: u64,
+    /// Crop, orientation and lens correction.
+    pub geometry: Option<(facet_core::geometry::Geometry, Option<facet_core::geometry::LensCorrection>)>,
 }
 
 pub enum ExportTarget {
@@ -82,6 +84,7 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
     let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(0), req.transform);
     let mut engine = GradeEngine::new(ctx);
     engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+    engine.set_geometry(req.geometry);
     let codec = match &req.target {
         ExportTarget::Still(opts) => {
             // Full resolution, rgba32float, the same GPU program as the viewer.
@@ -89,7 +92,8 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
             let src = engine.upload(&still.frame, None);
             engine.render(&src, &ViewOptions::default());
             let rgba = engine.read_output().map_err(|x| x.to_string())?;
-            let warnings = facet_image::save(&req.output, &rgba, still.frame.width, still.frame.height, req.transform, &still.info.metadata, opts).map_err(|x| x.to_string())?;
+            let (w, h) = engine.output_size(still.frame.width, still.frame.height);
+            let warnings = facet_image::save(&req.output, &rgba, w, h, req.transform, &still.info.metadata, opts).map_err(|x| x.to_string())?;
             done.store(1, Ordering::Relaxed);
             return Ok(warnings);
         }
@@ -110,7 +114,8 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
         (Some(d), None, info)
     };
     // Even dimensions for 4:2:x codecs.
-    let settings = ExportSettings { codec, width: info.width & !1, height: info.height & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
+    let (out_w, out_h) = engine.output_size(info.width, info.height);
+    let settings = ExportSettings { codec, width: out_w & !1, height: out_h & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
     let mut encoder = VideoEncoder::create(&req.output, settings.clone()).map_err(e)?;
     let mut source = None;
     let mut index = 0u64;
@@ -134,8 +139,8 @@ fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &Atom
         engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
         source = Some(src);
-        if settings.width != info.width || settings.height != info.height {
-            rgba = crop(&rgba, info.width as usize, settings.width as usize, settings.height as usize);
+        if settings.width != out_w || settings.height != out_h {
+            rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
         }
         encoder.write(&rgba).map_err(e)?;
         index += 1;
@@ -264,9 +269,33 @@ mod tests {
             transform: OutputTransform::Srgb,
             target: ExportTarget::Still(facet_image::ExportOptions::default()),
             frame_count: 1,
+            geometry: None,
         };
-        let warnings = run(ctx, req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
+        // With geometry: a clockwise quarter turn and a crop of the left half.
+        let turned = dir.join("turned.png");
+        let geo = facet_core::geometry::Geometry { rotate: 1, crop: [0.0, 0.0, 0.5, 1.0], ..Default::default() };
+        let req = ExportRequest {
+            source: src.clone(),
+            output: turned.clone(),
+            input: facet_colour::InputTransform::Srgb.prepare(),
+            grade: Grade::default(),
+            transform: OutputTransform::Srgb,
+            target: ExportTarget::Still(png.clone()),
+            frame_count: 1,
+            geometry: Some((geo, None)),
+        };
+        run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        let t = image::open(&turned).unwrap().into_rgb8();
+        let s = image::open(&src).unwrap().into_rgb8();
+        assert_eq!(t.dimensions(), (h / 2, w));
+        // Output (x, y) comes from source (y, h - 1 - x) after a clockwise turn.
+        for (x, y) in [(0u32, 0u32), (37, 120), (99, 299)] {
+            let a = t.get_pixel(x, y).0;
+            let b = s.get_pixel(y, h - 1 - x).0;
+            assert!(a.iter().zip(b.iter()).all(|(p, q)| (*p as i32 - *q as i32).abs() <= 1), "({x},{y}) {a:?} vs {b:?}");
+        }
         let a = image::open(&jpg).unwrap().into_rgb8();
         let b = image::open(&out).unwrap().into_rgb8();
         let lab = |p: &image::Rgb<u8>| facet_colour::metrics::srgb_display_to_lab(p.0.map(|v| v as f32 / 255.0));

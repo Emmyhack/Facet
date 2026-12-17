@@ -186,12 +186,17 @@ pub struct InputStage {
 
 impl InputStage {
     pub fn apply(&self, s: Rgb) -> Rgb {
+        let ap1 = self.linear(s);
+        [acescct_encode(ap1[0]), acescct_encode(ap1[1]), acescct_encode(ap1[2])]
+    }
+
+    /// Signal to linear AP1 (the input transform without the ACEScct encode).
+    pub fn linear(&self, s: Rgb) -> Rgb {
         let lin = match &self.table {
             Some(t) => [t.eval(0, s[0]), t.eval(1, s[1]), t.eval(2, s[2])],
             None => [self.curve.signal_to_linear(s[0]), self.curve.signal_to_linear(s[1]), self.curve.signal_to_linear(s[2])],
         };
-        let ap1 = self.to_ap1.apply(lin);
-        [acescct_encode(ap1[0]), acescct_encode(ap1[1]), acescct_encode(ap1[2])]
+        self.to_ap1.apply(lin)
     }
 }
 

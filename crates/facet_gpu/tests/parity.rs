@@ -502,3 +502,68 @@ fn photo_controls_and_pyramid() {
     };
     assert_parity("qualifier with denoise", run(&g, InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
 }
+
+/// Geometry and lens correction: the resample pass against the CPU reference,
+/// then the grade on the resampled image.
+#[test]
+fn geometry_and_lens() {
+    use facet_core::geometry::*;
+    use facet_core::transfer::acescct_encode;
+    let Some(ctx) = ctx() else { return };
+    let mut r = Rng(31);
+    // A smooth source: bilinear sampling of noise would make every sub-pixel
+    // position difference look like an error.
+    let (w, h) = (157u32, 101u32);
+    let mut d = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            d.extend_from_slice(&[0.1 + 0.8 * fx, 0.2 + 0.6 * fy, 0.5 + 0.4 * (fx * 6.0).sin() * (fy * 4.0).cos(), 1.0]);
+        }
+    }
+    let smooth = Frame::from_rgba_f32(w, h, d);
+    let mut yuv = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            yuv.extend_from_slice(&[(100 + (x * 800) / w) as u16, (300 + (y * 400) / h) as u16, 512, 1023]);
+        }
+    }
+    let yuv = Frame { width: w, height: h, data: PixelData::U16(yuv), decode: SignalDecode::yuv(10, YuvMatrix::Bt709, true) };
+    let lens_a = LensCorrection { distortion: Distortion::Ptlens { a: 0.01, b: -0.03, c: 0.005 }, tca: Some(Tca { red: [1.0004, 0.0, 0.0], blue: [0.9995, 0.0002, 0.0001] }), vignetting: Some([-0.4, 0.1, -0.02]), calib_crop: 1.5, calib_aspect: 1.5, image_crop: 1.5, amount: 1.0 };
+    let lens_b = LensCorrection { distortion: Distortion::Poly5 { k1: -0.04, k2: 0.01 }, calib_crop: 1.0, calib_aspect: 1.5, image_crop: 1.6, amount: 0.7, ..Default::default() };
+    let cases: Vec<(&str, Geometry, Option<LensCorrection>, &Frame, InputTransform)> = vec![
+        ("crop + straighten", Geometry { crop: [0.1, 0.15, 0.7, 0.6], straighten: 7.5, ..Default::default() }, None, &smooth, InputTransform::Srgb),
+        ("turn + flip", Geometry { rotate: 1, flip_h: true, ..Default::default() }, None, &smooth, InputTransform::LinearRec709),
+        ("turn 3 + flip v + crop", Geometry { rotate: 3, flip_v: true, crop: [0.2, 0.0, 0.5, 0.9], ..Default::default() }, None, &yuv, InputTransform::SLog3SGamut3Cine),
+        ("lens ptlens + tca + vignetting", Geometry::default(), Some(lens_a), &smooth, InputTransform::Srgb),
+        ("lens poly5 + straighten", Geometry { straighten: -3.0, ..Default::default() }, Some(lens_b), &yuv, InputTransform::Rec709),
+    ];
+    for (name, geo, lens, frame, input) in cases {
+        let grade = single(Operation::Primaries(random_primaries(&mut r)));
+        let cpu = Pipeline::new(input, &grade, OutputTransform::Rec709);
+        let mut eng = GradeEngine::new(ctx.clone());
+        eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+        eng.set_geometry(Some((geo, lens)));
+        let src = eng.upload(frame, None);
+        eng.render(&src, &ViewOptions { flags: FLAG_WORKING_OUTPUT, ..Default::default() });
+        let gpu = eng.read_output().unwrap();
+        let map = GeometryMap::new(&geo, lens.as_ref(), frame.width, frame.height);
+        assert_eq!(eng.output_size(frame.width, frame.height), (map.out_w, map.out_h));
+        let lin = resample(&map, frame.width, frame.height, |x, y| frame.signal_at(x, y), |s| cpu.input.linear(s));
+        let mut worst = 0.0f32;
+        for y in 0..map.out_h {
+            for x in 0..map.out_w {
+                let l = lin[(y * map.out_w + x) as usize];
+                let cct = [acescct_encode(l[0]), acescct_encode(l[1]), acescct_encode(l[2])];
+                let env = facet_core::pyramid::PixelEnv { x, y, width: map.out_w, height: map.out_h, frame: 0, src: cct, pyramid: None };
+                let want = cpu.grade.apply_env(cct, &env);
+                let i = ((y * map.out_w + x) * 4) as usize;
+                for c in 0..3 {
+                    worst = worst.max((gpu[i + c] - want[c]).abs() / want[c].abs().max(1.0));
+                }
+            }
+        }
+        println!("{name:<34} {}x{} -> {}x{}  max error {worst:.2e}", frame.width, frame.height, map.out_w, map.out_h);
+        assert!(worst < 1e-4, "{name}: {worst}");
+    }
+}

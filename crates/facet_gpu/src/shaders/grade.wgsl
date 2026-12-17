@@ -315,17 +315,21 @@ fn table_eval(c: u32, x: f32) -> f32 {
     return a + (b - a) * f;
 }
 
-fn input_stage(s: vec3<f32>) -> vec3<f32> {
+fn input_linear(s: vec3<f32>) -> vec3<f32> {
     if (H.in_curve == 11u) {
         let lin = vec3<f32>(table_eval(0u, s.x), table_eval(1u, s.y), table_eval(2u, s.z));
-        return cct3_encode(mat_apply(H.in_m0, H.in_m1, H.in_m2, lin));
+        return mat_apply(H.in_m0, H.in_m1, H.in_m2, lin);
     }
     var t = s;
     if (H.in_uses_cv != 0u) {
         t = vec3<f32>(signal_to_cv(s.x), signal_to_cv(s.y), signal_to_cv(s.z));
     }
     let lin = vec3<f32>(tf_decode(H.in_curve, t.x), tf_decode(H.in_curve, t.y), tf_decode(H.in_curve, t.z));
-    return cct3_encode(mat_apply(H.in_m0, H.in_m1, H.in_m2, lin));
+    return mat_apply(H.in_m0, H.in_m1, H.in_m2, lin);
+}
+
+fn input_stage(s: vec3<f32>) -> vec3<f32> {
+    return cct3_encode(input_linear(s));
 }
 
 fn output_stage(cct: vec3<f32>) -> vec3<f32> {
@@ -870,4 +874,74 @@ fn pyr_blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = i32(gid.y);
     let v = tap5(pin_at(x, y - 2), pin_at(x, y - 1), pin_at(x, y), pin_at(x, y + 1), pin_at(x, y + 2));
     textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(v, 1.0));
+}
+
+// ---- geometry resample (mirror facet_core::geometry) -------------------------
+// P[0..24]: affine (6), centre (2), norm, distortion (5), tca red (3),
+// tca blue (3), vignetting (3), vignetting scale. Writes linear AP1.
+
+fn signal_px(x: u32, y: u32) -> vec3<f32> {
+    let code = vec3<f32>(textureLoad(SRC, vec2<i32>(i32(x), i32(y)), 0).xyz);
+    return mat_apply(H.dec_m0, H.dec_m1, H.dec_m2, code * H.dec_scale.xyz + H.dec_offset.xyz);
+}
+
+fn clamp_index(i: f32, n: u32) -> u32 {
+    return min(u32(max(i, 0.0)), n - 1u);
+}
+
+fn bilinear_ch(p: vec2<f32>, c: u32) -> f32 {
+    let u = p.x - 0.5;
+    let v = p.y - 0.5;
+    let iu = floor(u);
+    let iv = floor(v);
+    let fu = u - iu;
+    let fv = v - iv;
+    let x0 = clamp_index(iu, H.width);
+    let x1 = clamp_index(iu + 1.0, H.width);
+    let y0 = clamp_index(iv, H.height);
+    let y1 = clamp_index(iv + 1.0, H.height);
+    let p00 = signal_px(x0, y0)[c];
+    let p10 = signal_px(x1, y0)[c];
+    let p01 = signal_px(x0, y1)[c];
+    let p11 = signal_px(x1, y1)[c];
+    let top = p00 + (p10 - p00) * fu;
+    let bot = p01 + (p11 - p01) * fu;
+    return top + (bot - top) * fv;
+}
+
+fn poly5(o: u32, r: f32) -> f32 {
+    return (((P[o + 4u] * r + P[o + 3u]) * r + P[o + 2u]) * r + P[o + 1u]) * r + P[o];
+}
+
+fn poly3(o: u32, r: f32) -> f32 {
+    return (P[o + 2u] * r + P[o + 1u]) * r + P[o];
+}
+
+@compute @workgroup_size(16, 16)
+fn resample(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = textureDimensions(POUT);
+    if (gid.x >= d.x || gid.y >= d.y) { return; }
+    let px = f32(gid.x) + 0.5;
+    let py = f32(gid.y) + 0.5;
+    let sx = P[0] * px + P[1] * py + P[2];
+    let sy = P[3] * px + P[4] * py + P[5];
+    let norm = P[8];
+    let nx = (sx - P[6]) * norm;
+    let ny = (sy - P[7]) * norm;
+    let r = sqrt(nx * nx + ny * ny);
+    let fd = poly5(9u, r);
+    let gx = nx * fd;
+    let gy = ny * fd;
+    let rd = r * fd;
+    let fr = poly3(14u, rd);
+    let fb = poly3(17u, rd);
+    let pr = vec2<f32>(gx * fr / norm + P[6], gy * fr / norm + P[7]);
+    let pg = vec2<f32>(gx / norm + P[6], gy / norm + P[7]);
+    let pb = vec2<f32>(gx * fb / norm + P[6], gy * fb / norm + P[7]);
+    let s = vec3<f32>(bilinear_ch(pr, 0u), bilinear_ch(pg, 1u), bilinear_ch(pb, 2u));
+    let rv = rd * P[23];
+    let r2 = rv * rv;
+    let v = 1.0 + r2 * (P[20] + r2 * (P[21] + r2 * P[22]));
+    let gain = 1.0 / max(v, 0.05);
+    textureStore(POUT, vec2<i32>(gid.xy), vec4<f32>(input_linear(s) * gain, 1.0));
 }
