@@ -554,6 +554,10 @@ impl eframe::App for FacetApp {
         if self.transport.speed != 0 || self.uploaded.map(|u| u.1) != Some(self.current_frame()) {
             ctx.request_repaint();
         }
+        // Used by facet_bench to measure cold launch to first painted frame.
+        if std::env::var_os("FACET_EXIT_AFTER_FIRST_FRAME").is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 

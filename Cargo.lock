@@ -1039,6 +1039,14 @@ dependencies = [
 [[package]]
 name = "facet_bench"
 version = "0.1.0"
+dependencies = [
+ "facet_colour",
+ "facet_core",
+ "facet_gpu",
+ "facet_io",
+ "facet_scopes",
+ "wgpu",
+]
 
 [[package]]
 name = "facet_colour"

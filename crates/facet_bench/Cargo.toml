@@ -1,6 +1,18 @@
 [package]
 name = "facet_bench"
-version = "0.1.0"
-edition = "2024"
+description = "Facet performance and accuracy benchmarks (run on every release)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "facet_bench"
+path = "src/main.rs"
 
 [dependencies]
+facet_core.workspace = true
+facet_colour.workspace = true
+facet_gpu.workspace = true
+facet_io.workspace = true
+facet_scopes.workspace = true
+wgpu = "30"
