@@ -43,6 +43,10 @@ bundle loads, and the reason is shown under the Effects panel.
 - Effects are stored per clip (`facet_project::EffectSpec`) and applied in
   the viewer and in exports.
 
+In Prism: `facet_render` runs a clip's effects when built with the `ofx`
+feature (`Renderer` does it before upload; call `apply_effects` before
+`render_cpu`). Built without it, `Renderer` refuses a clip with enabled
+effects (`RenderError::NeedsOfx`) rather than render a different picture.
+
 TODOs: animated parameters, effects after the grade (needs a GPU
-readback), GPU render suites, and effects in Prism's renderer
-(`facet_render`).
+readback), GPU render suites.

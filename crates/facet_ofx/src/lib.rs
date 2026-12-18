@@ -16,6 +16,7 @@
 //! The suite tables are C (src/shim.c, laid out by the official OpenFX
 //! headers in openfx/include); their functions are Rust (host.rs).
 
+pub mod effects;
 pub mod host;
 
 use host::{Buffer, Clip, Effect, Param, PropSet, Value};

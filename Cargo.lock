@@ -1267,6 +1267,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "facet_core",
+ "facet_project",
  "libloading 0.8.9",
 ]
 
@@ -1301,6 +1302,7 @@ dependencies = [
  "facet_lens",
  "facet_ml",
  "facet_ocio",
+ "facet_ofx",
  "facet_project",
  "serde_json",
  "thiserror 2.0.21",

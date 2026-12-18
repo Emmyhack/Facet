@@ -13,7 +13,7 @@ use facet_core::frame::Frame;
 use facet_core::geometry::{resample, Distortion, Geometry, GeometryMap, LensCorrection};
 use facet_core::Grade;
 use facet_gpu::{GpuContext, GradeEngine, Program, ViewOptions};
-use facet_project::{Clip, ClipId, Project};
+use facet_project::{Clip, ClipId, EffectSpec, Project};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -21,6 +21,8 @@ use std::time::SystemTime;
 pub use facet_core::matte::Mattes;
 #[cfg(feature = "smart")]
 pub use facet_ml;
+#[cfg(feature = "ofx")]
+pub use facet_ofx;
 pub use facet_project::link;
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +35,10 @@ pub enum RenderError {
     NeedsOcio(PathBuf),
     #[error("OpenColorIO: {0}")]
     Ocio(String),
+    #[error("the clip uses OpenFX effects; build facet_render with the `ofx` feature")]
+    NeedsOfx,
+    #[error("OpenFX: {0}")]
+    Effect(String),
 }
 
 /// Geometry and resolved lens correction of a clip (None: the source as is).
@@ -79,6 +85,9 @@ pub struct ClipRender {
     pub grade: Grade,
     pub output: OutputTransform,
     pub geometry: Option<ClipGeometry>,
+    /// The clip's OpenFX effects, run on the decoded source before
+    /// everything else (feature `ofx`).
+    pub effects: Vec<EffectSpec>,
 }
 
 impl ClipRender {
@@ -89,6 +98,7 @@ impl ClipRender {
             grade: project.effective_grade(clip.id, frame),
             output: project.output_transform,
             geometry: clip_geometry(clip),
+            effects: clip.effects.clone(),
         }
     }
 
@@ -97,6 +107,13 @@ impl ClipRender {
     /// them, smart masks select nothing.
     pub fn uses_smart(&self) -> bool {
         self.grade.uses_smart()
+    }
+
+    /// Whether the clip has enabled OpenFX effects. [`Renderer`] runs them
+    /// with the `ofx` feature (and refuses the clip without it); before
+    /// [`render_cpu`], run them with [`apply_effects`].
+    pub fn uses_effects(&self) -> bool {
+        self.effects.iter().any(|e| e.enabled)
     }
 
     pub fn pipeline(&self) -> Pipeline {
@@ -190,10 +207,20 @@ impl GradeLibrary {
     }
 }
 
+/// Run `frame` through the clip's OpenFX effects at source frame
+/// `frame_no`, as the Facet app does: None when it has none enabled.
+/// `fx` keeps loaded plugins and instances between frames.
+#[cfg(feature = "ofx")]
+pub fn apply_effects(fx: &mut facet_ofx::effects::Effects, settings: &ClipRender, frame: &Frame, frame_no: u32) -> Result<Option<Frame>, RenderError> {
+    fx.apply(settings.clip, &settings.effects, frame, frame_no as f64).transpose().map_err(RenderError::Effect)
+}
+
 /// Renders frames on the GPU with Facet's engine.
 pub struct Renderer {
     engine: GradeEngine,
     source: Option<facet_gpu::GpuSource>,
+    #[cfg(feature = "ofx")]
+    effects: facet_ofx::effects::Effects,
 }
 
 impl Renderer {
@@ -204,7 +231,12 @@ impl Renderer {
 
     /// A renderer sharing the host's GPU device.
     pub fn with_context(ctx: Arc<GpuContext>) -> Renderer {
-        Renderer { engine: GradeEngine::new(ctx), source: None }
+        Renderer {
+            engine: GradeEngine::new(ctx),
+            source: None,
+            #[cfg(feature = "ofx")]
+            effects: Default::default(),
+        }
     }
 
     /// Render `frame` (decoded source) through `settings`: output size and
@@ -215,6 +247,14 @@ impl Renderer {
 
     /// [`Renderer::render`] with the frame's smart mask mattes.
     pub fn render_with(&mut self, frame: &Frame, settings: &ClipRender, frame_no: u32, mattes: Option<&Mattes>) -> Result<(u32, u32, Vec<f32>), RenderError> {
+        #[cfg(feature = "ofx")]
+        let effected = apply_effects(&mut self.effects, settings, frame, frame_no)?;
+        #[cfg(feature = "ofx")]
+        let frame = effected.as_ref().unwrap_or(frame);
+        #[cfg(not(feature = "ofx"))]
+        if settings.uses_effects() {
+            return Err(RenderError::NeedsOfx);
+        }
         let p = settings.pipeline();
         self.engine.set_program(Program::new(&p.input, &p.grade, &p.output));
         self.engine.set_mattes(mattes);
@@ -228,7 +268,8 @@ impl Renderer {
     }
 }
 
-/// The CPU reference of [`Renderer::render`].
+/// The CPU reference of [`Renderer::render`], for the grade: run the clip's
+/// effects first with [`apply_effects`] (feature `ofx`).
 pub fn render_cpu(frame: &Frame, settings: &ClipRender, frame_no: u32) -> (u32, u32, Vec<f32>) {
     render_cpu_with(frame, settings, frame_no, None)
 }

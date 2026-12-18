@@ -19,6 +19,7 @@ facet_project = { path = "crates/facet_project" }
 facet_lens = { path = "crates/facet_lens" }
 facet_ocio = { path = "crates/facet_ocio" }
 facet_render = { path = "crates/facet_render" }
+facet_ofx = { path = "crates/facet_ofx" }
 facet_ml = { path = "crates/facet_ml" }
 facet_panels = { path = "crates/facet_panels" }
 serde = { version = "1", features = ["derive", "rc"] }

@@ -76,8 +76,8 @@ pub struct Clip {
     /// Host timeline clips (Prism) that use this source.
     #[serde(default)]
     pub host_clips: Vec<link::HostClip>,
-    /// OpenFX effects on the source picture, before the grade, in order.
-    /// TODO: Prism's renderer (facet_render) does not run them yet.
+    /// OpenFX effects on the source picture, before the grade, in order
+    /// (facet_render runs them with its `ofx` feature).
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
 }

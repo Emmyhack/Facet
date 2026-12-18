@@ -11,6 +11,8 @@ default = []
 ocio = ["dep:facet_ocio"]
 # Smart masks: on-device models through ONNX Runtime (loaded at run time).
 smart = ["dep:facet_ml"]
+# Clip OpenFX effects: loads third-party plugin binaries from the OFX folders.
+ofx = ["dep:facet_ofx"]
 
 [dependencies]
 facet_core.workspace = true
@@ -20,6 +22,7 @@ facet_project.workspace = true
 facet_lens.workspace = true
 facet_ocio = { workspace = true, optional = true }
 facet_ml = { workspace = true, optional = true }
+facet_ofx = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
