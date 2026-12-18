@@ -13,6 +13,8 @@ pub mod lut;
 pub mod mask;
 pub mod photo;
 pub mod pyramid;
+pub mod skin;
+pub mod skin_bench;
 pub mod tracker;
 pub mod math;
 pub mod transfer;

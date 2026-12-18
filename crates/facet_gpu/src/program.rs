@@ -22,6 +22,9 @@ pub const OP_CURVES: u32 = 4;
 pub const OP_HUE_CURVES: u32 = 5;
 pub const OP_LUT: u32 = 6;
 pub const OP_PHOTO: u32 = 7;
+pub const OP_SKIN: u32 = 8;
+/// Skin Protect of the current layer: params [strength, to_lms (9), from_lms (9)].
+pub const OP_SKIN_PROTECT: u32 = 9;
 
 /// `in_curve` value meaning: sample the input table at `in_table` in params.
 pub const CURVE_TABLE: u32 = 11;
@@ -129,7 +132,20 @@ impl Program {
                         params.extend_from_slice(&ph.luma);
                         ops.push([OP_PHOTO, off]);
                     }
+                    PreparedOp::Skin(k) => {
+                        params.extend_from_slice(&k.p);
+                        params.extend(k.to_lms.0.iter().flatten());
+                        params.extend(k.from_lms.0.iter().flatten());
+                        ops.push([OP_SKIN, off]);
+                    }
                 }
+            }
+            if let Some(p) = &layer.protect {
+                let off = params.len() as u32;
+                params.push(p.strength);
+                params.extend(p.to_lms.0.iter().flatten());
+                params.extend(p.from_lms.0.iter().flatten());
+                ops.push([OP_SKIN_PROTECT, off]);
             }
             let off = params.len() as u32;
             params.push(layer.opacity);

@@ -827,6 +827,91 @@ fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
 
 var<private> MATTE: f32 = 1.0;
 
+// ---- Skin (mirrors facet_core::skin) --------------------------------------
+
+fn m3_at(o: u32, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot3(v3_at(o), v), dot3(v3_at(o + 3u), v), dot3(v3_at(o + 6u), v));
+}
+
+fn cct_to_lab(x: vec3<f32>, to_lms: u32) -> vec3<f32> {
+    let lms = m3_at(to_lms, cct3_decode(x));
+    let c = vec3<f32>(spow(lms.x, 1.0 / 3.0), spow(lms.y, 1.0 / 3.0), spow(lms.z, 1.0 / 3.0));
+    return vec3<f32>(
+        0.21045426 * c.x + 0.7936178 * c.y - 0.004072047 * c.z,
+        1.9779985 * c.x - 2.4285922 * c.y + 0.4505937 * c.z,
+        0.025904037 * c.x + 0.78277177 * c.y - 0.80867577 * c.z);
+}
+
+fn lab_to_cct(lab: vec3<f32>, from_lms: u32) -> vec3<f32> {
+    let l = lab.x + 0.39633778 * lab.y + 0.21580376 * lab.z;
+    let m = lab.x - 0.105561346 * lab.y - 0.06385417 * lab.z;
+    let s = lab.x - 0.08948418 * lab.y - 1.2914855 * lab.z;
+    return cct3_encode(m3_at(from_lms, vec3<f32>(l * l * l, m * m * m, s * s * s)));
+}
+
+const SKIN_HUE_CENTRE: f32 = 68.0;
+const SKIN_HUE_HALF: f32 = 34.0;
+const SKIN_HUE_SOFT: f32 = 16.0;
+const DEG: f32 = 57.29577951308232;
+
+fn skin_matte(lab: vec3<f32>) -> f32 {
+    let c = sqrt(lab.y * lab.y + lab.z * lab.z);
+    let h = atan2(lab.z, lab.y) * DEG;
+    var d = abs(h - SKIN_HUE_CENTRE);
+    if (d > 180.0) { d = 360.0 - d; }
+    let mh = 1.0 - soft_step(SKIN_HUE_HALF, SKIN_HUE_HALF + SKIN_HUE_SOFT, d);
+    let k = clamp(lab.x / 0.3, 0.1, 1.0);
+    let mc = soft_step(0.0015 * k, 0.004 * k, c) * (1.0 - soft_step(0.17, 0.25, c));
+    let ml = soft_step(0.01, 0.04, lab.x);
+    return soft_step(0.0, 0.7, mh * mc * ml);
+}
+
+// Mirrors skin::denoised: the layer input minus the source's fine detail.
+fn skin_denoised(x: vec3<f32>) -> vec3<f32> {
+    return x - (SRC_CCT - blur_at(8.0 * f32(H.height) / 1080.0));
+}
+
+fn hue_delta(h0: f32, h1: f32) -> f32 {
+    var d = h1 - h0;
+    if (d > 180.0) { d = d - 360.0; }
+    if (d < -180.0) { d = d + 360.0; }
+    return d;
+}
+
+fn op_skin(o: u32, x: vec3<f32>) -> vec3<f32> {
+    let m = skin_matte(cct_to_lab(skin_denoised(x), o + 4u));
+    if (m == 0.0) { return x; }
+    let lab = cct_to_lab(x, o + 4u);
+    var l = lab.x;
+    var a = lab.y;
+    var b = lab.z;
+    let shadow = 1.0 - soft_step(0.15, 0.55, l);
+    let ash = P[o + 3u] * m * shadow;
+    let g = 1.0 + 0.8 * ash;
+    let hr = SKIN_HUE_CENTRE / DEG;
+    a = a * g + 0.012 * ash * cos(hr);
+    b = b * g + 0.012 * ash * sin(hr);
+    let gain = max(1.0 + 0.5 * P[o] * m, 0.0);
+    let w = P[o + 1u];
+    let goal = select(38.0, 78.0, w >= 0.0);
+    let d = clamp(hue_delta(atan2(lab.z, lab.y) * DEG, goal), -12.0, 12.0);
+    let ang = d * abs(w) * m / DEG;
+    let s = sin(ang);
+    let c = cos(ang);
+    let a2 = (a * c - b * s) * gain;
+    let b2 = (a * s + b * c) * gain;
+    l = l + 0.06 * P[o + 2u] * m;
+    return lab_to_cct(vec3<f32>(l, a2, b2), o + 13u);
+}
+
+fn op_skin_protect(o: u32, y: vec3<f32>, x: vec3<f32>) -> vec3<f32> {
+    let t = P[o] * skin_matte(cct_to_lab(skin_denoised(x), o + 1u));
+    if (t == 0.0) { return y; }
+    let lx = cct_to_lab(x, o + 1u);
+    let ly = cct_to_lab(y, o + 1u);
+    return lab_to_cct(vec3<f32>(ly.x, ly.y + (lx.y - ly.y) * t, ly.z + (lx.z - ly.z) * t), o + 10u);
+}
+
 fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
     var x = cct;
     var layer_in = cct;
@@ -851,6 +936,8 @@ fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
             case 5u: { x = op_hue_curves(op.y, x); }
             case 6u: { x = op_lut(op.y, x); }
             case 7u: { x = op_photo(op.y, x, pos); }
+            case 8u: { x = op_skin(op.y, x); }
+            case 9u: { x = op_skin_protect(op.y, x, layer_in); }
             default: {}
         }
     }

@@ -2221,8 +2221,19 @@ impl FacetApp {
                 if ui.button("Photo").on_hover_text("Highlights, shadows, clarity, dehaze, vibrance, vignette, grain").clicked() {
                     layer.operations.push(Operation::Photo(PhotoControls::default()));
                 }
+                if ui.button("Skin").on_hover_text("Skin fidelity: richness, warmth, lift and anti ash, on skin only").clicked() {
+                    layer.operations.push(Operation::Skin(Default::default()));
+                }
                 if ui.button("LUT…").clicked() {
                     import_lut = true;
+                }
+                ui.separator();
+                let mut on = layer.skin_protect > 0.0;
+                if ui.checkbox(&mut on, "Skin Protect").on_hover_text("Skin keeps its hue and saturation through this layer; brightness changes still apply").changed() {
+                    layer.skin_protect = if on { 1.0 } else { 0.0 };
+                }
+                if on {
+                    ui.add(egui::Slider::new(&mut layer.skin_protect, 0.01..=1.0).text("strength").max_decimals(2));
                 }
             }
         });
@@ -2261,6 +2272,7 @@ impl FacetApp {
                                         Operation::Curves(c) => curves_ui(ui, c, curve_tab),
                                         Operation::HueCurves(h) => hue_curves_ui(ui, h, hue_tab),
                                         Operation::Photo(p) => grade_ui::photo_ui(ui, p),
+                                        Operation::Skin(k) => grade_ui::skin_ui(ui, k),
                                         Operation::Lut(l) => {
                                             ui.label(format!("{} ({} {:?})", Path::new(&l.source).file_name().unwrap_or_default().to_string_lossy(), l.lut.size, l.lut.kind));
                                             egui::ComboBox::from_label("LUT space").selected_text(match l.space {
@@ -2754,6 +2766,7 @@ fn reset_op(op: &mut Operation) {
         Operation::HueCurves(h) => *h = HueCurves::default(),
         Operation::Lut(_) => {}
         Operation::Photo(p) => *p = PhotoControls::default(),
+        Operation::Skin(k) => *k = Default::default(),
     }
 }
 

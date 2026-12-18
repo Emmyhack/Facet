@@ -42,6 +42,17 @@ pub fn photo_ui(ui: &mut egui::Ui, p: &mut PhotoControls) {
     });
 }
 
+/// Skin Fidelity controls (OKLCh, through the automatic skin matte).
+pub fn skin_ui(ui: &mut egui::Ui, k: &mut facet_core::grade::SkinFidelity) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new("Works on skin only, found automatically").small().weak());
+        slider(ui, &mut k.richness, -1.0..=1.0, "richness", 0.0);
+        slider(ui, &mut k.warmth, -1.0..=1.0, "warmth (- rosy, + golden)", 0.0);
+        slider(ui, &mut k.lift, -1.0..=1.0, "luminance lift", 0.0);
+        slider(ui, &mut k.anti_ash, 0.0..=1.0, "anti ash", 0.0);
+    });
+}
+
 /// What the viewer's pointer does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Pick {

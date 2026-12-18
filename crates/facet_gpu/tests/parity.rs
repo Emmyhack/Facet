@@ -644,3 +644,28 @@ fn display_lut_output_stage() {
         }
     }
 }
+
+/// Skin Fidelity and Skin Protect (OKLab, skin matte) against the CPU.
+#[test]
+fn skin_fidelity_and_protect() {
+    use facet_core::grade::SkinFidelity;
+    let frame = test_frame(31);
+    for (name, k) in [
+        ("skin all controls", SkinFidelity { richness: 0.7, warmth: -0.6, lift: 0.5, anti_ash: 0.8 }),
+        ("skin negative", SkinFidelity { richness: -0.9, warmth: 1.0, lift: -0.7, anti_ash: 0.0 }),
+    ] {
+        assert_parity(name, run(&single(Operation::Skin(k)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
+    }
+    let g = Grade {
+        layers: vec![
+            Layer {
+                operations: vec![Operation::Primaries(Primaries { saturation: 1.5, contrast: 1.2, gain: facet_core::grade::Wheel { rgb: [-0.1, 0.05, 0.15], ..Default::default() }, ..Default::default() })],
+                skin_protect: 0.8,
+                ..Default::default()
+            },
+            Layer { operations: vec![Operation::Skin(SkinFidelity { richness: 0.3, ..Default::default() })], opacity: 0.7, ..Default::default() },
+        ],
+    };
+    assert_parity("skin protect + fidelity layers", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, true));
+    assert_parity("skin protect display", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, false));
+}

@@ -37,6 +37,9 @@ pub struct Layer {
     pub operations: Vec<Operation>,
     /// Keyframed parameters (empty: everything is static).
     pub tracks: Vec<Track>,
+    /// Skin Protect strength (0 off, 1 full): skin keeps the hue and chroma
+    /// it had before this layer, while the layer's lightness change applies.
+    pub skin_protect: f32,
 }
 
 impl Default for Layer {
@@ -50,6 +53,7 @@ impl Default for Layer {
             mask: Mask::default(),
             operations: Vec::new(),
             tracks: Vec::new(),
+            skin_protect: 0.0,
         }
     }
 }
@@ -251,6 +255,22 @@ pub enum Operation {
     HueCurves(HueCurves),
     Lut(LutOp),
     Photo(PhotoControls),
+    Skin(SkinFidelity),
+}
+
+/// Skin Fidelity controls, applied through the automatic skin matte in
+/// OKLCh. All 0 is neutral.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkinFidelity {
+    /// -1..1: skin chroma.
+    pub richness: f32,
+    /// -1..1: skin hue, + golden, - rosy.
+    pub warmth: f32,
+    /// -1..1: skin lightness.
+    pub lift: f32,
+    /// 0..1: restores chroma lost in the shadows of deeper skin tones.
+    pub anti_ash: f32,
 }
 
 /// Photo style controls (they work on video too). All amounts are -1..1
@@ -316,6 +336,7 @@ impl Operation {
             Operation::HueCurves(_) => "Hue curves",
             Operation::Lut(_) => "LUT",
             Operation::Photo(_) => "Photo controls",
+            Operation::Skin(_) => "Skin fidelity",
         }
     }
 
@@ -326,6 +347,7 @@ impl Operation {
             Operation::HueCurves(h) => *h == HueCurves::default(),
             Operation::Lut(_) => false,
             Operation::Photo(p) => *p == PhotoControls::default(),
+            Operation::Skin(k) => *k == SkinFidelity::default(),
         }
     }
 }

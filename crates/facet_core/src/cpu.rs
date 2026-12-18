@@ -25,6 +25,7 @@ pub struct PreparedLayer {
     pub ops: Vec<PreparedOp>,
     /// None: the whole frame.
     pub mask: Option<crate::mask::PreparedMask>,
+    pub protect: Option<crate::skin::PreparedProtect>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +35,7 @@ pub enum PreparedOp {
     HueCurves(PreparedHueCurves),
     Lut(PreparedLut),
     Photo(crate::photo::PreparedPhoto),
+    Skin(crate::skin::PreparedSkin),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +84,12 @@ impl PreparedGrade {
             .layers
             .iter()
             .filter(|l| l.enabled)
-            .map(|l| PreparedLayer { opacity: l.opacity.clamp(0.0, 1.0), ops: l.operations.iter().map(prepare_op).collect(), mask: crate::mask::PreparedMask::new(&l.mask) })
+            .map(|l| PreparedLayer {
+                opacity: l.opacity.clamp(0.0, 1.0),
+                ops: l.operations.iter().map(prepare_op).collect(),
+                mask: crate::mask::PreparedMask::new(&l.mask),
+                protect: (l.skin_protect > 0.0).then(|| crate::skin::PreparedProtect::new(l.skin_protect)),
+            })
             .collect();
         PreparedGrade { layers }
     }
@@ -98,10 +105,7 @@ impl PreparedGrade {
         let (pos, aspect) = (env.pos(), env.aspect());
         let mut x = cct;
         for layer in &self.layers {
-            let mut y = x;
-            for op in &layer.ops {
-                y = op.apply_env(y, env);
-            }
+            let y = layer.apply_ops(x, env);
             let amount = match &layer.mask {
                 Some(m) => layer.opacity * m.value(x, pos, aspect, env),
                 None => layer.opacity,
@@ -120,10 +124,7 @@ impl PreparedGrade {
             if i == index {
                 return m;
             }
-            let mut y = x;
-            for op in &layer.ops {
-                y = op.apply_env(y, env);
-            }
+            let y = layer.apply_ops(x, env);
             x = mix(x, y, layer.opacity * m);
         }
         1.0
@@ -131,11 +132,26 @@ impl PreparedGrade {
 
     /// Whether evaluating the grade reads the blur pyramid.
     pub fn needs_pyramid(&self) -> bool {
-        self.layers.iter().any(|l| l.ops.iter().any(|o| o.needs_pyramid()) || l.mask.as_ref().map(|m| m.needs_pyramid()).unwrap_or(false))
+        self.layers.iter().any(|l| l.ops.iter().any(|o| o.needs_pyramid()) || l.protect.is_some() || l.mask.as_ref().map(|m| m.needs_pyramid()).unwrap_or(false))
     }
 
     pub fn has_windows(&self) -> bool {
         self.layers.iter().any(|l| l.mask.as_ref().map(|m| m.components.iter().any(|c| matches!(c.source, crate::mask::PreparedSource::Window(_)))).unwrap_or(false))
+    }
+}
+
+impl PreparedLayer {
+    /// The layer's operations on its input `x`, then Skin Protect (before
+    /// the mask and opacity mix).
+    pub fn apply_ops(&self, x: Rgb, env: &PixelEnv) -> Rgb {
+        let mut y = x;
+        for op in &self.ops {
+            y = op.apply_env(y, env);
+        }
+        match &self.protect {
+            Some(p) => p.apply(y, x, env),
+            None => y,
+        }
     }
 }
 
@@ -163,6 +179,7 @@ fn prepare_op(op: &Operation) -> PreparedOp {
             })
         }
         Operation::Photo(p) => PreparedOp::Photo(crate::photo::PreparedPhoto::new(p)),
+        Operation::Skin(k) => PreparedOp::Skin(crate::skin::PreparedSkin::new(k)),
     }
 }
 
@@ -188,11 +205,12 @@ impl PreparedOp {
             PreparedOp::HueCurves(h) => h.apply(x),
             PreparedOp::Lut(l) => l.apply(x),
             PreparedOp::Photo(p) => p.apply(x, env),
+            PreparedOp::Skin(k) => k.apply(x, env),
         }
     }
 
     pub fn needs_pyramid(&self) -> bool {
-        matches!(self, PreparedOp::Photo(p) if p.p[4] != 0.0 || p.p[5] != 0.0 || p.p[6] != 0.0)
+        matches!(self, PreparedOp::Photo(p) if p.p[4] != 0.0 || p.p[5] != 0.0 || p.p[6] != 0.0) || matches!(self, PreparedOp::Skin(_))
     }
 }
 
