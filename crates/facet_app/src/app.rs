@@ -167,6 +167,7 @@ pub struct FacetApp {
     batch: BatchDialog,
     sync: SyncDialog,
     looks: LooksPanel,
+    library: LibraryPanel,
     ocio: OcioState,
     tracking: Option<Tracking>,
     track_mode: facet_core::tracker::Mode,
@@ -232,6 +233,19 @@ impl Default for SyncDialog {
 struct LooksPanel {
     list: Option<Vec<(String, PathBuf)>>,
     name: String,
+}
+
+/// The look and LUT library panel.
+#[derive(Default)]
+struct LibraryPanel {
+    lib: Option<crate::library::Library>,
+    query: String,
+    pack: Option<String>,
+    favourites: bool,
+    rename: String,
+    confirm_delete: Option<String>,
+    /// The item under the pointer, shown in the viewer on top of the grade.
+    hover: Option<(String, Arc<Vec<facet_core::grade::Layer>>)>,
 }
 
 impl FacetApp {
@@ -301,6 +315,7 @@ impl FacetApp {
             batch: Default::default(),
             sync: Default::default(),
             looks: Default::default(),
+            library: Default::default(),
             ocio: Default::default(),
             tracking: None,
             track_mode: facet_core::tracker::Mode::Planar,
@@ -705,6 +720,155 @@ impl FacetApp {
         });
     }
 
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
+        let mut hovered: Option<String> = None;
+        egui::CollapsingHeader::new("Look and LUT packs").id_salt("library").show(ui, |ui| {
+            let lp = &mut self.library;
+            let lib = lp.lib.get_or_insert_with(|| crate::library::Library::open(&crate::library::dir()));
+            let mut status = None;
+            ui.horizontal(|ui| {
+                let mut import = None;
+                if ui.button("Import folder…").on_hover_text("Copy a folder of .cube LUTs and looks into the library as a pack").clicked() {
+                    import = rfd::FileDialog::new().pick_folder();
+                }
+                if ui.button("Import file…").on_hover_text("A .zip pack, or single .cube or .facetlook files").clicked() {
+                    import = rfd::FileDialog::new().add_filter("Packs, LUTs and looks", &["zip", "cube", crate::presets::EXTENSION]).pick_file();
+                }
+                if let Some(src) = import {
+                    status = Some(match lib.import(&src) {
+                        Ok((pack, n)) => {
+                            lp.pack = Some(pack.clone());
+                            format!("Imported {n} item(s) into {pack}")
+                        }
+                        Err(e) => e,
+                    });
+                }
+            });
+            if lib.items.is_empty() {
+                ui.label(egui::RichText::new("Import a folder or .zip of .cube LUTs and looks. Hover an item to preview it on the picture.").small().weak());
+            }
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut lp.query).hint_text("Search").desired_width(110.0));
+                ui.toggle_value(&mut lp.favourites, "★").on_hover_text("Favourites only");
+                egui::ComboBox::from_id_salt("library_pack").selected_text(lp.pack.clone().unwrap_or_else(|| "All packs".into())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut lp.pack, None, "All packs");
+                    for p in &lib.packs {
+                        ui.selectable_value(&mut lp.pack, Some(p.clone()), p);
+                    }
+                });
+            });
+            if let Some(pack) = lp.pack.clone().filter(|p| lib.packs.contains(p)) {
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut lp.rename).hint_text("New pack name").desired_width(110.0));
+                    if ui.add_enabled(!lp.rename.trim().is_empty(), egui::Button::new("Rename")).clicked() {
+                        match lib.rename_pack(&pack, &lp.rename) {
+                            Ok(()) => {
+                                lp.pack = Some(crate::naming::sanitize(lp.rename.trim()));
+                                lp.rename.clear();
+                            }
+                            Err(e) => status = Some(e),
+                        }
+                    }
+                    let confirming = lp.confirm_delete.as_deref() == Some(pack.as_str());
+                    if ui.button(if confirming { "Really delete?" } else { "Delete pack" }).clicked() {
+                        if confirming {
+                            status = Some(lib.delete_pack(&pack).map(|_| format!("Deleted {pack}")).unwrap_or_else(|e| e));
+                            lp.pack = None;
+                            lp.confirm_delete = None;
+                        } else {
+                            lp.confirm_delete = Some(pack.clone());
+                        }
+                    }
+                });
+            }
+            let items: Vec<crate::library::Item> = lib.search(&lp.query, lp.pack.as_deref(), lp.favourites).into_iter().cloned().collect();
+            let mut apply = None;
+            let mut action: Option<Box<dyn FnOnce(&mut crate::library::Library) -> Result<(), String>>> = None;
+            egui::ScrollArea::vertical().id_salt("library_items").max_height(240.0).show(ui, |ui| {
+                for item in &items {
+                    ui.horizontal(|ui| {
+                        let fav = lib.is_favourite(&item.id);
+                        if ui.small_button(if fav { "★" } else { "☆" }).on_hover_text("Favourite").clicked() {
+                            let id = item.id.clone();
+                            action = Some(Box::new(move |l| l.set_favourite(&id, !fav).map_err(|e| e.to_string())));
+                        }
+                        let tag = match item.kind {
+                            crate::library::ItemKind::Lut => "LUT",
+                            crate::library::ItemKind::Look => "Look",
+                        };
+                        let label = if lp.pack.is_some() { item.name.clone() } else { format!("{} · {}", item.name, item.pack) };
+                        let r = ui.add(egui::Label::new(format!("{label}  ")).sense(egui::Sense::click())).on_hover_text(format!("{tag}: {}\nClick to add to the selected clips", item.id));
+                        ui.label(egui::RichText::new(tag).small().weak());
+                        if r.hovered() {
+                            hovered = Some(item.id.clone());
+                        }
+                        if r.clicked() {
+                            apply = Some(item.id.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if item.kind == crate::library::ItemKind::Lut {
+                                let now = lib.lut_space(&item.id);
+                                for (space, name) in [(LutSpace::Rec709, "Expects Rec.709 gamma 2.4"), (LutSpace::Working, "Expects ACEScct")] {
+                                    if ui.radio(now == space, name).clicked() {
+                                        let id = item.id.clone();
+                                        action = Some(Box::new(move |l| l.set_lut_space(&id, space).map_err(|e| e.to_string())));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                            }
+                            if ui.button("Remove from library").clicked() {
+                                let id = item.id.clone();
+                                action = Some(Box::new(move |l| l.delete_item(&id)));
+                                ui.close();
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some(a) = action {
+                if let Err(e) = a(lib) {
+                    status = Some(e);
+                }
+                lp.hover = None;
+            }
+            // Preview: the hovered item's layers (read once, then cached).
+            match &hovered {
+                Some(id) if lp.hover.as_ref().map(|(h, _)| h) != Some(id) => match lib.layers(id) {
+                    Ok(layers) => lp.hover = Some((id.clone(), layers)),
+                    Err(e) => status = Some(e),
+                },
+                Some(_) => {}
+                None => lp.hover = None,
+            }
+            if let Some(id) = apply {
+                match lib.layers(&id) {
+                    Ok(layers) => {
+                        let name = items.iter().find(|i| i.id == id).map(|i| i.name.clone()).unwrap_or_default();
+                        status = Some(self.apply_layers(&layers, &name));
+                    }
+                    Err(e) => status = Some(e),
+                }
+            }
+            if let Some(s) = status {
+                self.status = s;
+            }
+        });
+        if hovered.is_none() {
+            self.library.hover = None;
+        }
+    }
+
+    /// Add copies of `layers` (fresh ids) to the selected clips, or the current one.
+    fn apply_layers(&mut self, layers: &[facet_core::grade::Layer], name: &str) -> String {
+        let targets: Vec<ClipId> = if self.selected_clips.is_empty() { self.clip.into_iter().collect() } else { self.selected_clips.iter().copied().collect() };
+        for t in &targets {
+            let copy = self.fresh_copy(&Grade { layers: layers.to_vec() });
+            self.project.grade_mut(*t).layers.extend(copy.layers);
+        }
+        format!("Applied {name} to {} clip(s)", targets.len())
+    }
+
     fn save_look(&mut self) {
         let Some(id) = self.clip else { return };
         let frame = self.current_frame();
@@ -728,12 +892,7 @@ impl FacetApp {
                 return;
             }
         };
-        let targets: Vec<ClipId> = if self.selected_clips.is_empty() { self.clip.into_iter().collect() } else { self.selected_clips.iter().copied().collect() };
-        for t in &targets {
-            let copy = self.fresh_copy(&Grade { layers: preset.layers.clone() });
-            self.project.grade_mut(*t).layers.extend(copy.layers);
-        }
-        self.status = format!("Applied {} to {} clip(s)", preset.name, targets.len());
+        self.status = self.apply_layers(&preset.layers, &preset.name);
     }
 
     /// Open the current clip again (proxies toggled, RAW developed again),
@@ -1757,7 +1916,12 @@ impl FacetApp {
             self.status = e;
         }
         let Some(clip) = self.project.clip(clip_id) else { return };
-        let key = (clip_id, self.project.effective_grade(clip_id, index), clip.input_transform, self.project.output_transform, clip.raw);
+        let mut shown = self.project.effective_grade(clip_id, index);
+        // Library hover preview: the item's layers on top, nothing stored.
+        if let Some((_, layers)) = &self.library.hover {
+            shown.layers.extend(layers.iter().enumerate().map(|(i, l)| facet_core::grade::Layer { id: u64::MAX - i as u64, ..l.clone() }));
+        }
+        let key = (clip_id, shown, clip.input_transform, self.project.output_transform, clip.raw);
         if self.last_program.as_ref() != Some(&key) {
             let cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
             let program = Program::new(&cpu.input, &cpu.grade, &cpu.output);
@@ -2351,6 +2515,7 @@ impl FacetApp {
             self.ocio_ui(ui);
             self.geometry_ui(ui, clip_id);
             self.looks_ui(ui);
+            self.library_ui(ui);
             ui.separator();
             ui.horizontal(|ui| {
                 widgets::section(ui, "Layers");
