@@ -57,6 +57,8 @@ pub struct ExportRequest {
     /// Smart mask models, for grades that use smart masks (mattes are made
     /// per frame, as in the viewer). None: smart masks select nothing.
     pub smart: Option<crate::smart::Models>,
+    /// The clip's OpenFX effects, run on each frame before the grade.
+    pub effects: Vec<facet_project::EffectSpec>,
 }
 
 pub enum ExportTarget {
@@ -138,7 +140,9 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
             let (w, h) = engine.output_size(still.frame.width, still.frame.height);
             bind_mattes(engine, &req, &still.frame);
-            let src = engine.upload(&still.frame, None);
+            let fx = with_effects(&mut crate::effects::Effects::default(), &req, &still.frame, 0)?;
+            let src = engine.upload(fx.as_ref().unwrap_or(&still.frame), None);
+            drop(fx);
             let info = still.info;
             drop(still.frame); // batches of large photos: hold one copy at a time
             engine.render(&src, &ViewOptions::default());
@@ -178,6 +182,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
     let mut encoder = VideoEncoder::create(&req.output, settings.clone()).map_err(e)?;
     let mut source = None;
     let mut index = 0u64;
+    let mut effects = crate::effects::Effects::default();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -195,7 +200,8 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
         }
         bind_mattes(engine, &req, &frame);
-        let src = engine.upload(&frame, source.take());
+        let fx = with_effects(&mut effects, &req, &frame, index)?;
+        let src = engine.upload(fx.as_ref().unwrap_or(&frame), source.take());
         engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
         source = Some(src);
@@ -214,6 +220,11 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
 }
 
 /// The frame's smart mask mattes, when the grade uses them.
+/// The frame through the clip's OpenFX effects; None without any.
+fn with_effects(fx: &mut crate::effects::Effects, req: &ExportRequest, frame: &facet_core::frame::Frame, index: u64) -> Result<Option<facet_core::frame::Frame>, String> {
+    fx.apply(0, &req.effects, frame, index as f64).transpose()
+}
+
 fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame) {
     let mattes = match &req.smart {
         Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref(), req.grade.smart_needs()).ok(),
@@ -345,6 +356,7 @@ mod tests {
             raw: Default::default(),
             resize: Default::default(),
             smart: None,
+            effects: Vec::new(),
         };
         let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
@@ -363,6 +375,7 @@ mod tests {
             raw: Default::default(),
             resize: Default::default(),
             smart: None,
+            effects: Vec::new(),
         };
         run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let t = image::open(&turned).unwrap().into_rgb8();
@@ -413,6 +426,7 @@ mod tests {
             raw: Default::default(),
             resize,
             smart: None,
+            effects: Vec::new(),
         };
         let reqs = vec![
             req(src.clone(), "a.jpg", facet_image::Resize::LongEdge(100)),
@@ -501,6 +515,7 @@ mod tests {
                 raw: Default::default(),
                 resize: Default::default(),
                 smart: None,
+                effects: Vec::new(),
             })
             .collect();
         let start = std::time::Instant::now();

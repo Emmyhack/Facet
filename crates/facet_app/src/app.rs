@@ -171,6 +171,9 @@ pub struct FacetApp {
     /// The node view panel: shown, and its drag state.
     show_nodes: bool,
     panels: crate::panels::Panels,
+    /// OpenFX plugins and instances; the effects the viewer's frame went through.
+    effects: crate::effects::Effects,
+    effects_shown: Option<(ClipId, Vec<facet_project::EffectSpec>)>,
     /// Panel buttons for the keyboard's actions, and jog frames, this update.
     panel_presses: Vec<facet_panels::Button>,
     panel_jog: i32,
@@ -325,6 +328,8 @@ impl FacetApp {
             library: Default::default(),
             show_nodes: false,
             panels: Default::default(),
+            effects: Default::default(),
+            effects_shown: None,
             panel_presses: Vec::new(),
             panel_jog: 0,
             nodes: Default::default(),
@@ -643,6 +648,7 @@ impl FacetApp {
                 raw: raw_options(&clip.raw, false),
                 resize: self.batch.resize,
                 smart: self.smart.models(),
+            effects: clip.effects.clone(),
             });
         }
         let n = reqs.len();
@@ -869,6 +875,138 @@ impl FacetApp {
         if hovered.is_none() {
             self.library.hover = None;
         }
+    }
+
+    fn effects_ui(&mut self, ui: &mut egui::Ui, clip_id: ClipId) {
+        use facet_ofx::{ParamKind, ParamValue};
+        egui::CollapsingHeader::new("Effects (OpenFX)").id_salt("ofx").show(ui, |ui| {
+            ui.label(egui::RichText::new("Plugins run on the source picture, before the grade.").small().weak());
+            let mut add = None;
+            ui.horizontal(|ui| {
+                if !self.effects.scanned {
+                    if ui.button("Find plugins").on_hover_text("Load the OpenFX plugins installed on this computer").clicked() {
+                        self.effects.scan();
+                    }
+                } else {
+                    let mut plugins: Vec<_> = self.effects.plugins.values().cloned().collect();
+                    plugins.sort_by(|a, b| (&a.group, &a.label).cmp(&(&b.group, &b.label)));
+                    ui.add_enabled_ui(!plugins.is_empty(), |ui| {
+                        ui.menu_button("+ Effect", |ui| {
+                            for p in &plugins {
+                                let name = if p.group.is_empty() { p.label.clone() } else { format!("{} / {}", p.group, p.label) };
+                                if ui.button(name).clicked() {
+                                    add = Some(crate::effects::Effects::spec(p));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                }
+                if ui.button("Load bundle…").on_hover_text("An .ofx.bundle folder outside the standard plugin folders").clicked() {
+                    if let Some(b) = rfd::FileDialog::new().pick_folder() {
+                        self.effects.scanned = true;
+                        self.effects.load_bundle(&b);
+                    }
+                }
+            });
+            for n in &self.effects.notes {
+                ui.label(egui::RichText::new(n).small().weak());
+            }
+            let Some(clip) = self.project.clip(clip_id) else { return };
+            let mut specs = clip.effects.clone();
+            if let Some(s) = add {
+                specs.push(s);
+            }
+            let mut action: Option<(usize, i32)> = None;
+            for (i, spec) in specs.iter_mut().enumerate() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut spec.enabled, egui::RichText::new(&spec.label).strong());
+                    if ui.small_button("↑").clicked() && i > 0 {
+                        action = Some((i, -1));
+                    }
+                    if ui.small_button("↓").clicked() {
+                        action = Some((i, 1));
+                    }
+                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                        action = Some((i, 0));
+                    }
+                });
+                let Some(plugin) = self.effects.plugin(spec) else {
+                    ui.label(egui::RichText::new(format!("Plugin {} is not installed", spec.plugin)).small().weak());
+                    continue;
+                };
+                for info in &plugin.params {
+                    let current = spec.params.get(&info.name).map(crate::effects::to_ofx).unwrap_or_else(|| info.default.clone());
+                    let mut next = current.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(&info.label).on_hover_text(&info.hint);
+                        match (info.kind, &mut next) {
+                            (ParamKind::Colour(n), ParamValue::Numbers(v)) if n >= 3 => {
+                                let mut c = [v[0] as f32, v[1] as f32, v[2] as f32];
+                                if ui.color_edit_button_rgb(&mut c).changed() {
+                                    for k in 0..3 {
+                                        v[k] = f64::from(c[k]);
+                                    }
+                                }
+                            }
+                            (ParamKind::Double(_) | ParamKind::Colour(_), ParamValue::Numbers(v)) => {
+                                for (k, x) in v.iter_mut().enumerate() {
+                                    let (lo, hi) = info.range.get(k).copied().unwrap_or((0.0, 1.0));
+                                    ui.add(egui::Slider::new(x, lo..=hi));
+                                }
+                            }
+                            (ParamKind::Bool, ParamValue::Ints(v)) => {
+                                let mut b = v[0] != 0;
+                                if ui.checkbox(&mut b, "").changed() {
+                                    v[0] = b as i32;
+                                }
+                            }
+                            (ParamKind::Choice, ParamValue::Ints(v)) => {
+                                let sel = info.options.get(v[0] as usize).cloned().unwrap_or_default();
+                                egui::ComboBox::from_id_salt(("ofx_choice", i, &info.name)).selected_text(sel).show_ui(ui, |ui| {
+                                    for (k, o) in info.options.iter().enumerate() {
+                                        ui.selectable_value(&mut v[0], k as i32, o);
+                                    }
+                                });
+                            }
+                            (ParamKind::Int(_), ParamValue::Ints(v)) => {
+                                for (k, x) in v.iter_mut().enumerate() {
+                                    let (lo, hi) = info.range.get(k).copied().unwrap_or((-100.0, 100.0));
+                                    ui.add(egui::DragValue::new(x).range(lo as i32..=hi as i32));
+                                }
+                            }
+                            (ParamKind::Text, ParamValue::Text(t)) => {
+                                ui.text_edit_singleline(t);
+                            }
+                            _ => {}
+                        }
+                        if ui.small_button("↺").on_hover_text("Default").clicked() {
+                            next = info.default.clone();
+                        }
+                    });
+                    if next != current {
+                        spec.params.insert(info.name.clone(), crate::effects::from_ofx(&next));
+                    }
+                }
+            }
+            if let Some((i, a)) = action {
+                match a {
+                    0 => {
+                        specs.remove(i);
+                    }
+                    -1 => specs.swap(i, i - 1),
+                    _ if i + 1 < specs.len() => specs.swap(i, i + 1),
+                    _ => {}
+                }
+                self.effects.reset(clip_id);
+            }
+            if let Some(c) = self.project.clip_mut(clip_id) {
+                if c.effects != specs {
+                    c.effects = specs;
+                }
+            }
+        });
     }
 
     /// Control panel events: turns and resets go to the selected layer's
@@ -1546,6 +1684,7 @@ impl FacetApp {
             raw: raw_options(&clip.raw, false),
             resize: Default::default(),
             smart: self.smart.models(),
+            effects: clip.effects.clone(),
         };
         if self.queue.writes(&req.output) {
             self.status = format!("{} is already in the render queue", req.output.display());
@@ -2013,8 +2152,22 @@ impl FacetApp {
         let index = self.current_frame();
         let playing = self.transport.speed != 0;
         reader.request(Want { index, playing, reverse: self.transport.speed < 0 });
+        // OpenFX effects changed: the frame goes through them again.
+        let effects = self.project.clip(clip_id).map(|c| c.effects.clone()).unwrap_or_default();
+        if self.effects_shown.as_ref().is_some_and(|(c, e)| *c == clip_id && *e != effects) {
+            self.uploaded = None;
+        }
         if self.uploaded != Some((clip_id, index)) {
             if let Some(frame) = reader.get(index) {
+                let frame = match self.effects.apply(clip_id, &effects, &frame, index as f64) {
+                    Some(Ok(f)) => Arc::new(f),
+                    Some(Err(e)) => {
+                        self.status = e;
+                        frame
+                    }
+                    None => frame,
+                };
+                self.effects_shown = Some((clip_id, effects));
                 self.source = Some(self.engine.upload(&frame, self.source.take()));
                 let pixels = frame.width as u64 * frame.height as u64;
                 self.preview = (self.still.is_some() && pixels > PREVIEW_PIXELS).then(|| {
@@ -2661,6 +2814,7 @@ impl FacetApp {
             .on_hover_text(if ocio_view { "The OCIO view sets the look; this is the display's encoding (and the profile written to exports)" } else { "Facet's display transform" });
             self.ocio_ui(ui);
             self.geometry_ui(ui, clip_id);
+            self.effects_ui(ui, clip_id);
             self.looks_ui(ui);
             self.library_ui(ui);
             ui.separator();

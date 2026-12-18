@@ -76,6 +76,37 @@ pub struct Clip {
     /// Host timeline clips (Prism) that use this source.
     #[serde(default)]
     pub host_clips: Vec<link::HostClip>,
+    /// OpenFX effects on the source picture, before the grade, in order.
+    /// TODO: Prism's renderer (facet_render) does not run them yet.
+    #[serde(default)]
+    pub effects: Vec<EffectSpec>,
+}
+
+/// An OpenFX effect on a clip: which plugin, and its parameter values
+/// (parameters not listed keep the plugin's defaults).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectSpec {
+    /// The plugin's identifier, e.g. "com.example.Denoise".
+    pub plugin: String,
+    /// The bundle it was loaded from.
+    pub bundle: PathBuf,
+    pub label: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, EffectParam>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectParam {
+    Numbers(Vec<f64>),
+    Ints(Vec<i32>),
+    Text(String),
 }
 
 /// How a camera RAW file is developed before grading.
@@ -225,7 +256,7 @@ impl Project {
 
     pub fn add_clip(&mut self, path: PathBuf, input_transform: InputTransform, metadata: ClipMetadata) -> ClipId {
         let id = self.alloc_id();
-        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None, host_clips: Vec::new() });
+        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None, host_clips: Vec::new(), effects: Vec::new() });
         self.grades.insert(id, Grade::default());
         id
     }
