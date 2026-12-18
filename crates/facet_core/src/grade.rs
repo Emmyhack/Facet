@@ -19,6 +19,12 @@ pub struct Grade {
 }
 
 impl Grade {
+    /// Whether any active mask reads a smart mask matte (the frame then
+    /// needs its mattes from the models).
+    pub fn uses_smart(&self) -> bool {
+        self.layers.iter().any(|l| l.enabled && l.mask.is_active() && l.mask.components.iter().any(|c| c.enabled && matches!(c.source, MaskSource::Smart(_))))
+    }
+
     pub fn is_neutral(&self) -> bool {
         self.layers.iter().all(|l| !l.enabled || l.opacity == 0.0 || l.operations.iter().all(Operation::is_neutral))
     }
@@ -121,6 +127,24 @@ pub enum Combine {
 pub enum MaskSource {
     Qualifier(Qualifier),
     Window(Window),
+    /// A matte from an on-device model (subject, face, sky, background).
+    Smart(SmartMask),
+}
+
+/// A smart mask: the model's matte for `kind`, remapped so `low` becomes
+/// 0 and `high` becomes 1 (a soft step), to tighten or loosen its edge.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartMask {
+    pub kind: crate::matte::SmartKind,
+    pub low: f32,
+    pub high: f32,
+}
+
+impl Default for SmartMask {
+    fn default() -> Self {
+        SmartMask { kind: Default::default(), low: 0.1, high: 0.9 }
+    }
 }
 
 /// HSL key on the layer input (ACEScct), using the hue curves' axes: hue is

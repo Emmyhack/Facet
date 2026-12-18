@@ -54,6 +54,9 @@ pub struct ExportRequest {
     /// How a camera RAW source is developed.
     pub raw: facet_image::RawOptions,
     pub resize: facet_image::Resize,
+    /// Smart mask models, for grades that use smart masks (mattes are made
+    /// per frame, as in the viewer). None: smart masks select nothing.
+    pub smart: Option<crate::smart::Models>,
 }
 
 pub enum ExportTarget {
@@ -134,6 +137,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             // Full resolution, rgba32float, the same GPU program as the viewer.
             let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
             let (w, h) = engine.output_size(still.frame.width, still.frame.height);
+            bind_mattes(engine, &req, &still.frame);
             let src = engine.upload(&still.frame, None);
             let info = still.info;
             drop(still.frame); // batches of large photos: hold one copy at a time
@@ -190,6 +194,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(index), req.transform);
             engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
         }
+        bind_mattes(engine, &req, &frame);
         let src = engine.upload(&frame, source.take());
         engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
@@ -206,6 +211,15 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
     }
     encoder.finish().map_err(e)?;
     Ok(Vec::new())
+}
+
+/// The frame's smart mask mattes, when the grade uses them.
+fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame) {
+    let mattes = match &req.smart {
+        Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref()).ok(),
+        _ => None,
+    };
+    engine.set_mattes(mattes.as_ref());
 }
 
 fn crop(rgba: &[f32], src_w: usize, w: usize, h: usize) -> Vec<f32> {
@@ -330,6 +344,7 @@ mod tests {
             geometry: None,
             raw: Default::default(),
             resize: Default::default(),
+            smart: None,
         };
         let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
@@ -347,6 +362,7 @@ mod tests {
             geometry: Some((geo, None)),
             raw: Default::default(),
             resize: Default::default(),
+            smart: None,
         };
         run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let t = image::open(&turned).unwrap().into_rgb8();
@@ -396,6 +412,7 @@ mod tests {
             geometry: None,
             raw: Default::default(),
             resize,
+            smart: None,
         };
         let reqs = vec![
             req(src.clone(), "a.jpg", facet_image::Resize::LongEdge(100)),
@@ -483,6 +500,7 @@ mod tests {
                 geometry: None,
                 raw: Default::default(),
                 resize: Default::default(),
+                smart: None,
             })
             .collect();
         let start = std::time::Instant::now();

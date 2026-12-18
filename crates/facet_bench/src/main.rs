@@ -7,6 +7,8 @@
 //! * Cold launch < 2 s.
 //! * Memory < 2 GB for a 1080p project with 50 clips.
 //! * v0.2: UHD plays in real time with proxies (3 layers + scopes).
+//! * v0.4: smart masks run at >= 10 fps at 1080p (with the installed
+//!   models; not judged when none is installed).
 
 use facet_colour::{InputTransform, OutputTransform, Pipeline};
 use facet_core::grade::*;
@@ -394,6 +396,55 @@ fn main() {
         total < 2 << 30,
     );
     println!("    (one 1080p frame in cache: {:.1} MB; cache holds {} frames)", frame_bytes as f64 / 1e6, cache_budget / frame_bytes);
+
+    // ---- smart masks ------------------------------------------------------------
+    // Per frame, as in playback and export: the model input from the decoded
+    // frame, every installed model, the mattes uploaded, the grade rendered.
+    let smart_frame = |models: &mut facet_ml::SmartModels, eng: &mut GradeEngine, src: &facet_gpu::GpuSource, f: &facet_core::frame::Frame| {
+        let m = models.frame_mattes(f, &InputTransform::Rec709.prepare(), None).unwrap();
+        eng.set_mattes(Some(&m));
+        eng.render(src, &ViewOptions::default());
+        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    let mut smart_grade = three_layer_grade(0.0);
+    smart_grade.layers[0].mask = Mask {
+        enabled: true,
+        components: vec![MaskComponent { source: MaskSource::Smart(SmartMask { kind: facet_core::matte::SmartKind::Subject, ..Default::default() }), ..Default::default() }],
+        ..Default::default()
+    };
+    let time_smart = |models: &mut facet_ml::SmartModels| {
+        let mut eng = GradeEngine::new(ctx.clone());
+        eng.set_program(program(&smart_grade));
+        let src = eng.upload(&frames[0], None);
+        smart_frame(models, &mut eng, &src, &frames[0]);
+        let t = Instant::now();
+        let n = 30;
+        for i in 0..n {
+            smart_frame(models, &mut eng, &src, &frames[i % frames.len()]);
+        }
+        n as f64 / t.elapsed().as_secs_f64()
+    };
+    match facet_ml::Runtime::shared() {
+        Err(e) => println!("  smart masks: not measured ({e})"),
+        Ok(rt) => {
+            let mut installed = facet_ml::SmartModels::load(rt, &facet_ml::model_dirs());
+            if installed.any() {
+                let fps = time_smart(&mut installed);
+                r.add("Smart masks 1080p (installed models)", format!("{fps:.1} fps"), ">= 10 fps", fps >= 10.0);
+                for d in installed.describe() {
+                    println!("    {d}");
+                }
+            } else {
+                println!("  smart masks: not judged, no model installed (looked in {})", facet_ml::model_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+            }
+            // The pipeline around the models, with a trivial model: the part
+            // Facet itself adds.
+            let dir = media_dir().join("test_models");
+            facet_ml::testutil::install_test_model(&dir, "subject", 320, [8.0, 0.0, -8.0], 0.0).unwrap();
+            let fps = time_smart(&mut facet_ml::SmartModels::load(rt, &[dir]));
+            println!("    smart mask pipeline without model cost (1x1 conv test model at 320): {fps:.1} fps");
+        }
+    }
 
     // ---- cold launch -----------------------------------------------------------
     let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/facet");

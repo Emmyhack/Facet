@@ -199,7 +199,7 @@ pub fn from_reference(target: &[Rgb], reference: &[Rgb]) -> Vec<Layer> {
     for op in m.operations {
         match op {
             Operation::Primaries(p) => {
-                layers.push(named("balance", vec![Operation::Primaries(Primaries { saturation: 1.0, ..p.clone() })]));
+                layers.push(named("balance", vec![Operation::Primaries(Primaries { saturation: 1.0, ..p })]));
                 colour.push(Operation::Primaries(Primaries { saturation: p.saturation, ..Default::default() }));
             }
             Operation::Curves(c) => layers.push(named("contrast", vec![Operation::Curves(c)])),

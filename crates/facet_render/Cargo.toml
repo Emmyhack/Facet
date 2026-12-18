@@ -9,6 +9,8 @@ license.workspace = true
 default = []
 # Projects that use an OpenColorIO config (needs the OCIO C++ library).
 ocio = ["dep:facet_ocio"]
+# Smart masks: on-device models through ONNX Runtime (loaded at run time).
+smart = ["dep:facet_ml"]
 
 [dependencies]
 facet_core.workspace = true
@@ -17,7 +19,9 @@ facet_gpu.workspace = true
 facet_project.workspace = true
 facet_lens.workspace = true
 facet_ocio = { workspace = true, optional = true }
+facet_ml = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+facet_ml.workspace = true
 serde_json.workspace = true

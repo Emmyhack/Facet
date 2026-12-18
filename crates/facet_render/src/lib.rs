@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+pub use facet_core::matte::Mattes;
+#[cfg(feature = "smart")]
+pub use facet_ml;
 pub use facet_project::link;
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +90,13 @@ impl ClipRender {
             output: project.output_transform,
             geometry: clip_geometry(clip),
         }
+    }
+
+    /// Whether rendering needs the frame's smart mask mattes (made with
+    /// `facet_ml::SmartModels::frame_mattes`, feature `smart`). Without
+    /// them, smart masks select nothing.
+    pub fn uses_smart(&self) -> bool {
+        self.grade.uses_smart()
     }
 
     pub fn pipeline(&self) -> Pipeline {
@@ -200,8 +210,14 @@ impl Renderer {
     /// Render `frame` (decoded source) through `settings`: output size and
     /// display encoded RGBA f32 in the project's output transform.
     pub fn render(&mut self, frame: &Frame, settings: &ClipRender, frame_no: u32) -> Result<(u32, u32, Vec<f32>), RenderError> {
+        self.render_with(frame, settings, frame_no, None)
+    }
+
+    /// [`Renderer::render`] with the frame's smart mask mattes.
+    pub fn render_with(&mut self, frame: &Frame, settings: &ClipRender, frame_no: u32, mattes: Option<&Mattes>) -> Result<(u32, u32, Vec<f32>), RenderError> {
         let p = settings.pipeline();
         self.engine.set_program(Program::new(&p.input, &p.grade, &p.output));
+        self.engine.set_mattes(mattes);
         self.engine.set_geometry(settings.geometry);
         let src = self.engine.upload(frame, self.source.take());
         self.engine.render(&src, &ViewOptions { frame: frame_no, ..Default::default() });
@@ -214,6 +230,11 @@ impl Renderer {
 
 /// The CPU reference of [`Renderer::render`].
 pub fn render_cpu(frame: &Frame, settings: &ClipRender, frame_no: u32) -> (u32, u32, Vec<f32>) {
+    render_cpu_with(frame, settings, frame_no, None)
+}
+
+/// [`render_cpu`] with the frame's smart mask mattes.
+pub fn render_cpu_with(frame: &Frame, settings: &ClipRender, frame_no: u32, mattes: Option<&Mattes>) -> (u32, u32, Vec<f32>) {
     let resampled;
     let (frame, input) = match &settings.geometry {
         Some((g, l)) => {
@@ -229,7 +250,7 @@ pub fn render_cpu(frame: &Frame, settings: &ClipRender, frame_no: u32) -> (u32, 
     let mut out = Vec::with_capacity((frame.width * frame.height * 4) as usize);
     for y in 0..frame.height {
         for x in 0..frame.width {
-            let o = p.output.apply(p.grade_pixel(frame, x, y, frame_no, pyramid.as_ref()));
+            let o = p.output.apply(p.grade_pixel_with(frame, x, y, frame_no, pyramid.as_ref(), mattes));
             out.extend_from_slice(&[o[0], o[1], o[2], 1.0]);
         }
     }

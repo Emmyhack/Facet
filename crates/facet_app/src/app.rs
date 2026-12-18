@@ -172,6 +172,10 @@ pub struct FacetApp {
     track_mode: facet_core::tracker::Mode,
     /// Text typed into the Look menu's style box.
     look_label: String,
+    /// Smart mask models and the current frame's mattes.
+    smart: crate::smart::SmartState,
+    /// Whether the engines hold mattes (so they are cleared once when not needed).
+    mattes_bound: Option<Arc<facet_core::matte::Mattes>>,
 }
 
 /// A window being tracked.
@@ -299,6 +303,8 @@ impl FacetApp {
             tracking: None,
             track_mode: facet_core::tracker::Mode::Planar,
             look_label: String::new(),
+            smart: crate::smart::SmartState::start(),
+            mattes_bound: None,
         };
         if let Some(p) = open {
             if facet_project::link::TimelineFile::is_timeline(&p) {
@@ -606,6 +612,7 @@ impl FacetApp {
                 geometry: self.clip_geometry(clip),
                 raw: raw_options(&clip.raw, false),
                 resize: self.batch.resize,
+                smart: self.smart.models(),
             });
         }
         let n = reqs.len();
@@ -1256,6 +1263,7 @@ impl FacetApp {
             geometry: self.clip_geometry(&clip),
             raw: raw_options(&clip.raw, false),
             resize: Default::default(),
+            smart: self.smart.models(),
         };
         if self.queue.writes(&req.output) {
             self.status = format!("{} is already in the render queue", req.output.display());
@@ -1764,6 +1772,27 @@ impl FacetApp {
                 p.engine.set_geometry(geometry);
             }
             self.last_geometry = Some(geometry);
+            self.needs_render = true;
+        }
+        // Smart masks: the frame's mattes from the models.
+        let wanted = if key_uses_smart(&self.last_program) {
+            let frame = reader.get(index);
+            match frame {
+                Some(f) => {
+                    let input = self.input_stage(clip);
+                    self.smart.mattes(clip_id, index, &f, &input, geometry.as_ref())
+                }
+                None => self.mattes_bound.clone(),
+            }
+        } else {
+            None
+        };
+        if wanted.as_ref().map(Arc::as_ptr) != self.mattes_bound.as_ref().map(Arc::as_ptr) {
+            self.engine.set_mattes(wanted.as_deref());
+            if let Some(p) = &mut self.preview {
+                p.engine.set_mattes(wanted.as_deref());
+            }
+            self.mattes_bound = wanted;
             self.needs_render = true;
         }
         // Matte view: the selected layer's mask, as an index among enabled layers.
@@ -2507,7 +2536,8 @@ impl FacetApp {
                 keyed: self.layer(layer_id).map(|l| (0..l.mask.components.len()).map(|i| facet_core::tracker::shape_is_keyed(l, i)).collect()).unwrap_or_default(),
                 action: None,
             };
-            grade_ui::mask_ui(ui, &mut layer.mask, &mut self.pick, &mut self.viewer.matte, &mut panel);
+            let (smart_kinds, smart_note) = (self.smart.kinds(), self.smart.describe());
+            grade_ui::mask_ui(ui, &mut layer.mask, &mut self.pick, &mut self.viewer.matte, &mut panel, &smart_kinds, &smart_note);
             self.track_mode = panel.mode;
             track_action = panel.action;
         } else {
@@ -2937,7 +2967,7 @@ impl FacetApp {
                     continue;
                 }
                 let src = input.apply(f.signal_at(px as u32, py as u32));
-                let env = facet_core::pyramid::PixelEnv { x: px as u32, y: py as u32, width: f.width, height: f.height, frame: frame as u32, src, pyramid: None };
+                let env = facet_core::pyramid::PixelEnv { mattes: None, x: px as u32, y: py as u32, width: f.width, height: f.height, frame: frame as u32, src, pyramid: None };
                 out.push(prepared.apply_env(src, &env));
             }
         }
@@ -3118,6 +3148,11 @@ pub fn probe_media(path: &Path) -> Result<(InputTransform, ClipMetadata, Option<
         pixel_format: info.pixel_format.clone(),
     };
     Ok((guess, meta, still))
+}
+
+/// Whether the program's grade reads smart mask mattes.
+fn key_uses_smart<A, B, C, D>(key: &Option<(A, Grade, B, C, D)>) -> bool {
+    key.as_ref().is_some_and(|k| k.1.uses_smart())
 }
 
 pub fn input_stage_for(project: &Project, clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {

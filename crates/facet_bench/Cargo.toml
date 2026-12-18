@@ -1,5 +1,6 @@
 [package]
 name = "facet_bench"
+default-run = "facet_bench"
 description = "Facet performance and accuracy benchmarks (run on every release)."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +8,7 @@ license.workspace = true
 
 [[bin]]
 name = "facet_bench"
+default-run = "facet_bench"
 path = "src/main.rs"
 
 [dependencies]
@@ -15,5 +17,6 @@ facet_colour.workspace = true
 facet_gpu.workspace = true
 facet_io.workspace = true
 facet_image.workspace = true
+facet_ml.workspace = true
 facet_scopes.workspace = true
 wgpu = "30"

@@ -87,10 +87,15 @@ fn run(grade: &Grade, input: InputTransform, output: OutputTransform, frame: &Fr
 }
 
 fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTransform, frame: &Frame, working: bool) -> Option<Result> {
+    run_with_mattes(grade, input, output, frame, working, None)
+}
+
+fn run_with_mattes(grade: &Grade, input: facet_colour::InputStage, output: OutputTransform, frame: &Frame, working: bool, mattes: Option<&facet_core::matte::Mattes>) -> Option<Result> {
     let ctx = ctx()?;
     let cpu = Pipeline::with_input(input, grade, output);
     let mut eng = GradeEngine::new(ctx);
     eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+    eng.set_mattes(mattes);
     let src = eng.upload(frame, None);
     let flags = if working { FLAG_WORKING_OUTPUT } else { 0 };
     const FRAME_NO: u32 = 17;
@@ -99,7 +104,7 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
     let pyramid = cpu.pyramid(frame);
     let eval_at = |s: [f32; 3], x: u32, y: u32| {
         let src = cpu.input.apply(s);
-        let env = facet_core::pyramid::PixelEnv { x, y, width: frame.width, height: frame.height, frame: FRAME_NO, src, pyramid: pyramid.as_ref() };
+        let env = facet_core::pyramid::PixelEnv { mattes, x, y, width: frame.width, height: frame.height, frame: FRAME_NO, src, pyramid: pyramid.as_ref() };
         let cct = cpu.grade.apply_env(src, &env);
         if working {
             cct
@@ -511,7 +516,7 @@ fn matte_view() {
     for y in 0..frame.height {
         for x in 0..frame.width {
             let src = cpu.input.apply(frame.signal_at(x, y));
-            let env = facet_core::pyramid::PixelEnv { x, y, width: frame.width, height: frame.height, frame: 0, src, pyramid: None };
+            let env = facet_core::pyramid::PixelEnv { mattes: None, x, y, width: frame.width, height: frame.height, frame: 0, src, pyramid: None };
             let want = cpu.grade.matte_env(src, &env, 1);
             let i = ((y * frame.width + x) * 4) as usize;
             worst = worst.max((f16_to_f32(disp[i]) - want).abs());
@@ -599,7 +604,7 @@ fn geometry_and_lens() {
             for x in 0..map.out_w {
                 let l = lin[(y * map.out_w + x) as usize];
                 let cct = [acescct_encode(l[0]), acescct_encode(l[1]), acescct_encode(l[2])];
-                let env = facet_core::pyramid::PixelEnv { x, y, width: map.out_w, height: map.out_h, frame: 0, src: cct, pyramid: None };
+                let env = facet_core::pyramid::PixelEnv { mattes: None, x, y, width: map.out_w, height: map.out_h, frame: 0, src: cct, pyramid: None };
                 let want = cpu.grade.apply_env(cct, &env);
                 let i = ((y * map.out_w + x) * 4) as usize;
                 for c in 0..3 {
@@ -668,4 +673,40 @@ fn skin_fidelity_and_protect() {
     };
     assert_parity("skin protect + fidelity layers", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, true));
     assert_parity("skin protect display", run(&g, InputTransform::SLog3SGamut3Cine, OutputTransform::Rec709, &frame, false));
+}
+
+#[test]
+fn smart_masks() {
+    use facet_core::grade::SmartMask;
+    use facet_core::matte::{Mattes, SmartKind};
+    let mut r = Rng(77);
+    let frame = test_frame(5);
+    // Mattes at a different size from the frame (models run small), with
+    // smooth content so bilinear sampling is well conditioned; no sky.
+    let (mw, mh) = (37u32, 23u32);
+    let mut mattes = Mattes::new(mw, mh);
+    let plane = |fx: f32, fy: f32| (0..mw * mh).map(|i| {
+        let (x, y) = ((i % mw) as f32 / mw as f32, (i / mw) as f32 / mh as f32);
+        (0.5 + 0.5 * ((x * fx).sin() * (y * fy).cos())).clamp(0.0, 1.0)
+    }).collect::<Vec<f32>>();
+    mattes.set(SmartKind::Subject.layer(), &plane(5.0, 3.0));
+    mattes.set(SmartKind::Face.layer(), &plane(2.0, 7.0));
+    let smart = |kind, low, high| MaskComponent { source: MaskSource::Smart(SmartMask { kind, low, high }), ..Default::default() };
+    let masked = |components: Vec<MaskComponent>, r: &mut Rng| Layer {
+        operations: vec![Operation::Primaries(random_primaries(r))],
+        mask: Mask { enabled: true, components, ..Default::default() },
+        ..Default::default()
+    };
+    let grade = Grade {
+        layers: vec![
+            masked(vec![smart(SmartKind::Subject, 0.1, 0.9)], &mut r),
+            masked(vec![smart(SmartKind::Background, 0.2, 0.6)], &mut r),
+            masked(vec![smart(SmartKind::Face, 0.0, 1.0), window(Shape::Circle { center: [0.5, 0.5], size: [0.3, 0.2], rotation: 10.0 }, 0.02, 0.05, Combine::Intersect, false)], &mut r),
+            // No sky matte: selects nothing, so this layer must change nothing.
+            masked(vec![smart(SmartKind::Sky, 0.1, 0.9)], &mut r),
+        ],
+    };
+    assert_parity("smart masks", run_with_mattes(&grade, InputTransform::Srgb.prepare(), OutputTransform::Rec709, &frame, true, Some(&mattes)));
+    // Without mattes every smart mask selects nothing.
+    assert_parity("smart masks, no mattes", run_with_mattes(&grade, InputTransform::Srgb.prepare(), OutputTransform::Rec709, &frame, true, None));
 }

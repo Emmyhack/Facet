@@ -84,6 +84,10 @@ pub struct GradeEngine {
     pyramid: Option<PyramidTextures>,
     /// Bound as the pyramid when the grade does not need one.
     dummy_pyramid: wgpu::TextureView,
+    /// Smart mask mattes of the current frame (a 1x1 blank when none), and
+    /// which layers are present.
+    smart: (wgpu::Texture, wgpu::TextureView),
+    smart_present: u32,
     /// Clip geometry and lens correction (None: the source as is).
     geometry: Option<(Geometry, Option<LensCorrection>)>,
     resample_pipelines: [wgpu::ComputePipeline; 2],
@@ -125,7 +129,42 @@ fn storage_texture_entry(binding: u32, format: wgpu::TextureFormat) -> wgpu::Bin
     }
 }
 
+fn smart_texture(d: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
+    let t = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smart mattes"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: facet_core::matte::LAYERS as u32 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let v = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    (t, v)
+}
+
 impl GradeEngine {
+    /// The smart mask mattes for the frames rendered next (None: no mattes,
+    /// smart masks select nothing).
+    pub fn set_mattes(&mut self, mattes: Option<&facet_core::matte::Mattes>) {
+        let Some(m) = mattes.filter(|m| m.present.iter().any(|p| *p)) else {
+            self.smart_present = 0;
+            return;
+        };
+        let size = self.smart.0.size();
+        if (size.width, size.height) != (m.width, m.height) {
+            self.smart = smart_texture(&self.ctx.device, m.width, m.height);
+        }
+        self.ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.smart.0, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&m.data),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * m.width), rows_per_image: Some(m.height) },
+            wgpu::Extent3d { width: m.width, height: m.height, depth_or_array_layers: facet_core::matte::LAYERS as u32 },
+        );
+        self.smart_present = m.present.iter().enumerate().map(|(i, p)| (*p as u32) << i).sum();
+    }
+
     pub fn new(ctx: Arc<GpuContext>) -> GradeEngine {
         let d = &ctx.device;
         let make = |fmt: SourceFormat| {
@@ -153,6 +192,12 @@ impl GradeEngine {
                     storage_texture_entry(4, wgpu::TextureFormat::Rgba32Float),
                     storage_texture_entry(5, wgpu::TextureFormat::Rgba16Float),
                     float_texture_entry(6),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false },
+                        count: None,
+                    },
                 ],
             });
             let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -245,6 +290,7 @@ impl GradeEngine {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let smart = smart_texture(d, 1, 1);
         let header = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grade header"),
             size: std::mem::size_of::<Header>() as u64,
@@ -264,6 +310,8 @@ impl GradeEngine {
             pyr,
             pyramid: None,
             dummy_pyramid,
+            smart,
+            smart_present: 0,
             geometry: None,
             resample_header,
             resample_params,
@@ -397,6 +445,7 @@ impl GradeEngine {
         }
         header.matte_layer = view.matte.unwrap_or(crate::program::NO_MATTE);
         header.frame = view.frame;
+        header.smart = self.smart_present;
         let levels = header.pyr_levels;
         self.ctx.queue.write_buffer(&self.header, 0, bytemuck::bytes_of(&header));
         self.ensure_targets(w, h);
@@ -429,6 +478,7 @@ impl GradeEngine {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.output_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t.display_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(pyr_view) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.smart.1) },
             ],
         });
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("grade"), timestamp_writes: None });

@@ -137,13 +137,15 @@ pub struct PixelEnv<'a> {
     /// The layer-stack input at this pixel (ACEScct).
     pub src: Rgb,
     pub pyramid: Option<&'a Pyramid>,
+    /// Smart mask mattes of this frame (from on-device models).
+    pub mattes: Option<&'a crate::matte::Mattes>,
 }
 
 impl PixelEnv<'_> {
     /// A pixel at the centre of a 1080p frame with no pyramid (blurs return
     /// the pixel itself).
     pub fn point(src: Rgb) -> PixelEnv<'static> {
-        PixelEnv { x: 960, y: 540, width: 1920, height: 1080, frame: 0, src, pyramid: None }
+        PixelEnv { mattes: None, x: 960, y: 540, width: 1920, height: 1080, frame: 0, src, pyramid: None }
     }
 
     pub fn pos(&self) -> [f32; 2] {
@@ -196,7 +198,7 @@ mod tests {
         }
         // A step edge blurs into a ramp whose width grows with the radius.
         let p = Pyramid::build(256, 64, |x, _| if x < 128 { [0.0; 3] } else { [1.0; 3] });
-        let env = |x: u32| PixelEnv { x, y: 32, width: 256, height: 64, frame: 0, src: if x < 128 { [0.0; 3] } else { [1.0; 3] }, pyramid: Some(&p) };
+        let env = |x: u32| PixelEnv { mattes: None, x, y: 32, width: 256, height: 64, frame: 0, src: if x < 128 { [0.0; 3] } else { [1.0; 3] }, pyramid: Some(&p) };
         let width = |r: f32| (0..256).filter(|&x| { let v = env(x).blur(r)[0]; v > 0.05 && v < 0.95 }).count();
         assert_eq!(width(1.0), 0);
         let (w4, w16) = (width(4.0), width(16.0));

@@ -13,7 +13,7 @@ struct Header {
     width: u32, height: u32, in_curve: u32, out_curve: u32,
     op_count: u32, in_uses_cv: u32, wipe_x: i32, flags: u32,
     in_table: u32, matte_layer: u32, pyr_levels: u32, frame: u32,
-    out_lut: u32, out_peak: f32, preview: u32, pad0: u32,
+    out_lut: u32, out_peak: f32, preview: u32, smart: u32,
     disp_m0: vec4<f32>, disp_m1: vec4<f32>, disp_m2: vec4<f32>,
 };
 
@@ -25,6 +25,8 @@ struct Header {
 @group(0) @binding(5) var DISP: texture_storage_2d<rgba16float, write>;
 // Blur pyramid: mip k - 1 holds level k (facet_core::pyramid).
 @group(0) @binding(6) var PYR: texture_2d<f32>;
+// Smart mask mattes (facet_core::matte), one layer each: subject, face, sky.
+@group(0) @binding(7) var SMART: texture_2d_array<f32>;
 // Pyramid build passes.
 @group(1) @binding(0) var PIN: texture_2d<f32>;
 @group(1) @binding(1) var POUT: texture_storage_2d<rgba32float, write>;
@@ -800,6 +802,32 @@ fn qualifier_input(o: u32, x: vec3<f32>) -> vec3<f32> {
     return x - (SRC_CCT - b);
 }
 
+// Mirrors facet_core::matte::Mattes::sample (exact loads, same order).
+fn smart_sample(layer: u32, pos: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(SMART));
+    let f = pos * vec2<f32>(size) - 0.5;
+    let p0 = floor(f);
+    let t = f - p0;
+    let i = vec2<i32>(p0);
+    let hi = size - vec2<i32>(1, 1);
+    let a = textureLoad(SMART, clamp(i, vec2<i32>(0, 0), hi), i32(layer), 0).r;
+    let b = textureLoad(SMART, clamp(i + vec2<i32>(1, 0), vec2<i32>(0, 0), hi), i32(layer), 0).r;
+    let c = textureLoad(SMART, clamp(i + vec2<i32>(0, 1), vec2<i32>(0, 0), hi), i32(layer), 0).r;
+    let d = textureLoad(SMART, clamp(i + vec2<i32>(1, 1), vec2<i32>(0, 0), hi), i32(layer), 0).r;
+    let top = a + (b - a) * t.x;
+    let bottom = c + (d - c) * t.x;
+    return top + (bottom - top) * t.y;
+}
+
+// Mirrors facet_core::mask::smart_value. Params [layer, inverted, low, high].
+fn smart_value(o: u32, pos: vec2<f32>) -> f32 {
+    let layer = u32(P[o]);
+    if ((H.smart & (1u << layer)) == 0u) { return 0.0; }
+    var v = smart_sample(layer, pos);
+    if (P[o + 1u] != 0.0) { v = 1.0 - v; }
+    return soft_step(P[o + 2u], P[o + 3u], v);
+}
+
 fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
     let n = u32(P[o]);
     var c = o + 2u;
@@ -811,6 +839,8 @@ fn mask_value(o: u32, x: vec3<f32>, pos: vec2<f32>, aspect: f32) -> f32 {
         var v: f32;
         if (kind == 1u) {
             v = qualifier(body, qualifier_input(body, x));
+        } else if (kind == 6u) {
+            v = smart_value(body, pos);
         } else {
             v = 1.0 - soft_step(-P[body], P[body + 1u], window_distance(kind, body + 2u, pos, aspect));
         }

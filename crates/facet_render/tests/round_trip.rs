@@ -12,7 +12,7 @@ use facet_core::geometry::Geometry;
 use facet_core::grade::*;
 use facet_project::link::{Time, TimelineClip, TimelineFile, TIMELINE_VERSION};
 use facet_project::{ClipMetadata, Group, Project};
-use facet_render::{render_cpu, ClipRender, GradeLibrary, Renderer};
+use facet_render::{render_cpu, render_cpu_with, ClipRender, GradeLibrary, Renderer};
 use std::path::{Path, PathBuf};
 
 const TOLERANCE: f32 = 1e-4;
@@ -210,4 +210,46 @@ fn open_in_facet_timeline() {
     let neutral = Pipeline::new(InputTransform::LinearRec709, &Grade::default(), OutputTransform::Rec709);
     let lin = ClipRender { input: InputTransform::LinearRec709.prepare(), ..graded };
     assert!(render_cpu(&px, &lin, 0).2[1] > neutral.output.apply(neutral.grade_pixel(&px, 0, 0, 0, None))[1] + 0.05, "one stop brighter");
+}
+
+#[test]
+fn smart_masks_render_identically() {
+    use facet_core::grade::SmartMask;
+    use facet_core::matte::SmartKind;
+    let Ok(rt) = facet_ml::Runtime::shared() else {
+        eprintln!("SKIPPING: no ONNX Runtime");
+        return;
+    };
+    let dir = scratch("smart");
+    let models = dir.join("models");
+    facet_ml::testutil::install_test_model(&models, "subject", 64, [8.0, 0.0, -8.0], 0.0).unwrap();
+    let media = dir.join("clip.mov");
+    let mut p = project(&media);
+    let id = p.clips[0].id;
+    let mut l = layer(7, vec![Operation::Primaries(Primaries { exposure: 1.0, saturation: 0.3, ..Default::default() })]);
+    l.mask = Mask { enabled: true, components: vec![MaskComponent { source: MaskSource::Smart(SmartMask { kind: SmartKind::Background, ..Default::default() }), ..Default::default() }], ..Default::default() };
+    p.grade_mut(id).layers.push(l);
+    let path = dir.join("smart.facet");
+    p.save(&path).unwrap();
+    let lib = GradeLibrary::open(&path).unwrap();
+    let settings = lib.clip_render(&media, 0).unwrap();
+    assert!(settings.uses_smart());
+
+    // Both sides make the mattes from the same frame with the same models.
+    let frame = source(96, 64);
+    let mut sm = facet_ml::SmartModels::load(rt, &[models]);
+    let mattes = sm.frame_mattes(&frame, &settings.input, settings.geometry.as_ref()).unwrap();
+    assert_eq!(mattes.present, [true, false, false]);
+    let ours = ClipRender::new(&p, &p.clips[0], 0);
+    let (_, _, a) = render_cpu_with(&frame, &ours, 0, Some(&mattes));
+    let (_, _, b) = render_cpu_with(&frame, &settings, 0, Some(&mattes));
+    assert!(worst(&a, &b) <= TOLERANCE);
+    let (_, _, none) = render_cpu(&frame, &settings, 0);
+    assert!(worst(&b, &none) > 0.01, "the smart mask changes the picture");
+    if let Ok(mut r) = Renderer::new() {
+        let (_, _, g) = r.render_with(&frame, &settings, 0, Some(&mattes)).unwrap();
+        let d = worst(&g, &b);
+        eprintln!("smart mask: Prism GPU vs CPU reference {d:.2e}");
+        assert!(d <= 1e-3);
+    }
 }

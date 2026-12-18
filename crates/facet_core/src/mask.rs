@@ -188,10 +188,25 @@ impl PreparedWindow {
     }
 }
 
+/// A smart mask's value: the matte (inverted for background), remapped.
+/// Without mattes (no model, or not computed yet) it selects nothing.
+pub fn smart_value(s: &SmartMask, pos: [f32; 2], env: &PixelEnv) -> f32 {
+    let Some(m) = env.mattes else { return 0.0 };
+    if !m.present[s.kind.layer() as usize] {
+        return 0.0;
+    }
+    let mut v = m.sample(s.kind.layer(), pos);
+    if s.kind.inverted() {
+        v = 1.0 - v;
+    }
+    soft_step(s.low, s.high, v)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedSource {
     Qualifier(PreparedQualifier),
     Window(PreparedWindow),
+    Smart(SmartMask),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +238,7 @@ impl PreparedMask {
                 source: match &c.source {
                     MaskSource::Qualifier(q) => PreparedSource::Qualifier(PreparedQualifier::new(q)),
                     MaskSource::Window(w) => PreparedSource::Window(PreparedWindow::new(w)),
+                    MaskSource::Smart(s) => PreparedSource::Smart(*s),
                 },
             })
             .collect();
@@ -244,6 +260,7 @@ impl PreparedMask {
             let mut v = match &c.source {
                 PreparedSource::Qualifier(q) => q.clean(q.key(q.denoised(x, env))),
                 PreparedSource::Window(w) => w.value(pos, aspect),
+                PreparedSource::Smart(s) => smart_value(s, pos, env),
             };
             if c.invert {
                 v = 1.0 - v;

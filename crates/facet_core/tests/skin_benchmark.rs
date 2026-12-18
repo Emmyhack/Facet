@@ -44,7 +44,7 @@ fn render(p: &Patch, grade: &Grade) -> Vec<Rgb> {
         .iter()
         .enumerate()
         .map(|(i, x)| {
-            let env = PixelEnv { x: i as u32 % p.width, y: i as u32 / p.width, width: p.width, height: p.height, frame: 0, src: *x, pyramid: pyr.as_ref() };
+            let env = PixelEnv { mattes: None, x: i as u32 % p.width, y: i as u32 / p.width, width: p.width, height: p.height, frame: 0, src: *x, pyramid: pyr.as_ref() };
             g.apply_env(*x, &env)
         })
         .collect()
@@ -58,7 +58,7 @@ fn mattes(p: &Patch) -> Vec<f32> {
         .iter()
         .enumerate()
         .map(|(i, x)| {
-            let env = PixelEnv { x: i as u32 % p.width, y: i as u32 / p.width, width: p.width, height: p.height, frame: 0, src: *x, pyramid: Some(&pyr) };
+            let env = PixelEnv { mattes: None, x: i as u32 % p.width, y: i as u32 / p.width, width: p.width, height: p.height, frame: 0, src: *x, pyramid: Some(&pyr) };
             matte(cct_to_lab(denoised(*x, &env), &to))
         })
         .collect()

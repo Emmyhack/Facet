@@ -354,8 +354,13 @@ impl Pipeline {
     /// for a whole frame, including windows and spatial ops. `pyramid` comes
     /// from [`Pipeline::pyramid`]; `frame_no` seeds grain.
     pub fn grade_pixel(&self, frame: &Frame, x: u32, y: u32, frame_no: u32, pyramid: Option<&Pyramid>) -> Rgb {
+        self.grade_pixel_with(frame, x, y, frame_no, pyramid, None)
+    }
+
+    /// [`Pipeline::grade_pixel`] with the frame's smart mask mattes.
+    pub fn grade_pixel_with(&self, frame: &Frame, x: u32, y: u32, frame_no: u32, pyramid: Option<&Pyramid>, mattes: Option<&facet_core::matte::Mattes>) -> Rgb {
         let src = self.input.apply(frame.signal_at(x, y));
-        let env = PixelEnv { x, y, width: frame.width, height: frame.height, frame: frame_no, src, pyramid };
+        let env = PixelEnv { mattes, x, y, width: frame.width, height: frame.height, frame: frame_no, src, pyramid };
         self.grade.apply_env(src, &env)
     }
 

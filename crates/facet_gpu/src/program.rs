@@ -67,7 +67,8 @@ pub struct Header {
     pub out_peak: f32,
     /// 1: the display texture shows an SDR preview of HDR output (`disp_m`).
     pub preview: u32,
-    pub _pad: u32,
+    /// Bit per smart matte layer present this frame (set by the engine).
+    pub smart: u32,
     /// Output gamut to Rec.709, for the preview.
     pub disp_m: [f32; 12],
 }
@@ -204,7 +205,7 @@ impl Program {
             out_lut: self.out_lut,
             out_peak: self.output.peak,
             preview: self.output.preview.is_some() as u32,
-            _pad: 0,
+            smart: 0,
             disp_m: self.output.preview.unwrap_or(M3::IDENTITY).to_padded_rows(),
         }
     }
@@ -223,7 +224,7 @@ fn push_lut(p: &mut Vec<f32>, lut: &facet_core::lut::Lut, kind: f32, space: f32,
 
 /// Mask layout: [count, invert] then per component
 /// [kind, combine, invert, len, params(len)]. Kinds: 1 qualifier, 2 ellipse,
-/// 3 rectangle, 4 polygon, 5 half plane.
+/// 3 rectangle, 4 polygon, 5 half plane, 6 smart [layer, inverted, low, high].
 fn push_mask(p: &mut Vec<f32>, m: &facet_core::mask::PreparedMask) {
     use facet_core::grade::Combine;
     use facet_core::mask::{PreparedShape, PreparedSource};
@@ -239,6 +240,10 @@ fn push_mask(p: &mut Vec<f32>, m: &facet_core::mask::PreparedMask) {
                 body.extend_from_slice(&q.luma_w);
                 body.push(q.denoise);
                 1.0
+            }
+            PreparedSource::Smart(sm) => {
+                body.extend_from_slice(&[sm.kind.layer() as f32, sm.kind.inverted() as u32 as f32, sm.low, sm.high]);
+                6.0
             }
             PreparedSource::Window(w) => {
                 body.extend_from_slice(&[w.feather_in, w.feather_out]);

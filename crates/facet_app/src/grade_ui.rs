@@ -126,7 +126,7 @@ fn track_ui(ui: &mut egui::Ui, i: usize, t: &mut TrackPanel) {
 }
 
 /// The mask editor for one layer. Returns the component the eyedropper should fill, if armed.
-pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut bool, track: &mut TrackPanel) {
+pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut bool, track: &mut TrackPanel, smart: &[facet_core::matte::SmartKind], smart_note: &str) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut mask.enabled, "Mask");
         ui.checkbox(&mut mask.invert, "Invert");
@@ -152,6 +152,20 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
                 }
             }
         });
+        // Smart masks only when a model can make them.
+        if !smart.is_empty() {
+            ui.menu_button("Smart", |ui| {
+                for kind in smart {
+                    if ui.button(kind.label()).clicked() {
+                        let combine = if mask.components.is_empty() { Combine::Add } else { Combine::Intersect };
+                        mask.components.push(MaskComponent { combine, source: MaskSource::Smart(facet_core::grade::SmartMask { kind: *kind, ..Default::default() }), ..Default::default() });
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(smart_note);
+        }
         if mask.components.iter().any(|c| matches!(c.source, MaskSource::Window(_))) {
             use facet_core::tracker::Mode;
             ui.separator();
@@ -180,6 +194,7 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
                                 let name = match &c.source {
                                     MaskSource::Qualifier(_) => "Qualifier",
                                     MaskSource::Window(w) => shape_label(&w.shape),
+                                    MaskSource::Smart(_) => "Smart",
                                 };
                                 ui.checkbox(&mut c.enabled, egui::RichText::new(name).strong());
                                 if i > 0 {
@@ -207,6 +222,7 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
                                     window_ui(ui, w);
                                     track_ui(ui, i, track);
                                 }
+                                MaskSource::Smart(sm) => smart_ui(ui, sm, smart),
                             }
                         });
                     });
@@ -217,6 +233,25 @@ pub fn mask_ui(ui: &mut egui::Ui, mask: &mut Mask, pick: &mut Pick, matte: &mut 
     if let Some(i) = remove {
         mask.components.remove(i);
         *pick = Pick::None;
+    }
+}
+
+fn smart_ui(ui: &mut egui::Ui, sm: &mut facet_core::grade::SmartMask, available: &[facet_core::matte::SmartKind]) {
+    use facet_core::matte::SmartKind;
+    egui::ComboBox::from_id_salt("smart kind").width(110.0).selected_text(sm.kind.label()).show_ui(ui, |ui| {
+        for k in SmartKind::ALL {
+            ui.add_enabled_ui(available.contains(&k), |ui| {
+                ui.selectable_value(&mut sm.kind, k, k.label());
+            });
+        }
+    });
+    if !available.contains(&sm.kind) {
+        ui.label(egui::RichText::new("No model for this on this machine: selects nothing").small().weak());
+    }
+    ui.add(egui::Slider::new(&mut sm.low, 0.0..=1.0).text("Low")).on_hover_text("Matte values below this select nothing");
+    ui.add(egui::Slider::new(&mut sm.high, 0.0..=1.0).text("High")).on_hover_text("Matte values above this select fully");
+    if sm.high < sm.low {
+        sm.high = sm.low;
     }
 }
 
@@ -567,7 +602,7 @@ mod tests {
                     .map(|i| {
                         let (x, y) = (i % w, i / w);
                         let src = pipe.input.apply(f.signal_at(x, y));
-                        let env = PixelEnv { x, y, width: w, height: h, frame: 0, src, pyramid: pyr.as_ref() };
+                        let env = PixelEnv { mattes: None, x, y, width: w, height: h, frame: 0, src, pyramid: pyr.as_ref() };
                         prepared.value(src, [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32], w as f32 / h as f32, &env)
                     })
                     .collect()

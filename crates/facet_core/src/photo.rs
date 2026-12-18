@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn vignette_darkens_corners_only() {
         let c = PreparedPhoto::new(&PhotoControls { vignette: -1.0, ..Default::default() });
-        let env = |x, y| PixelEnv { x, y, width: 200, height: 100, frame: 0, src: [0.4; 3], pyramid: None };
+        let env = |x, y| PixelEnv { mattes: None, x, y, width: 200, height: 100, frame: 0, src: [0.4; 3], pyramid: None };
         assert_eq!(c.apply([0.4; 3], &env(100, 50))[0], 0.4);
         assert!(c.apply([0.4; 3], &env(0, 0))[0] < 0.4 - STOP);
     }
@@ -225,7 +225,7 @@ mod tests {
             let pc = PreparedPhoto::new(&c);
             let at = |x| {
                 let s = src(x, 64);
-                pc.apply(s, &PixelEnv { x, y: 64, width: w, height: h, frame: 0, src: s, pyramid: Some(&p) })[0]
+                pc.apply(s, &PixelEnv { mattes: None, x, y: 64, width: w, height: h, frame: 0, src: s, pyramid: Some(&p) })[0]
             };
             at(129) - at(133)
         };
@@ -236,7 +236,7 @@ mod tests {
         // Dehaze darkens the hazy field and keeps the stripes' order.
         let pc = PreparedPhoto::new(&PhotoControls { dehaze: 1.0, ..Default::default() });
         let s = src(129, 64);
-        let y = pc.apply(s, &PixelEnv { x: 129, y: 64, width: w, height: h, frame: 0, src: s, pyramid: Some(&p) });
+        let y = pc.apply(s, &PixelEnv { mattes: None, x: 129, y: 64, width: w, height: h, frame: 0, src: s, pyramid: Some(&p) });
         assert!(y[0] < s[0]);
         assert!(contrast(PhotoControls { dehaze: 1.0, ..Default::default() }) > base);
     }

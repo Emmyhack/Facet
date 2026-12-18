@@ -8,6 +8,7 @@ mod grade_ui;
 mod naming;
 mod presets;
 mod render_queue;
+mod smart;
 mod tracking;
 mod widgets;
 
