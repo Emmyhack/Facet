@@ -168,6 +168,9 @@ pub struct FacetApp {
     sync: SyncDialog,
     looks: LooksPanel,
     library: LibraryPanel,
+    /// The node view panel: shown, and its drag state.
+    show_nodes: bool,
+    nodes: crate::node_view::NodeView,
     ocio: OcioState,
     tracking: Option<Tracking>,
     track_mode: facet_core::tracker::Mode,
@@ -316,6 +319,8 @@ impl FacetApp {
             sync: Default::default(),
             looks: Default::default(),
             library: Default::default(),
+            show_nodes: false,
+            nodes: Default::default(),
             ocio: Default::default(),
             tracking: None,
             track_mode: facet_core::tracker::Mode::Planar,
@@ -856,6 +861,34 @@ impl FacetApp {
         });
         if hovered.is_none() {
             self.library.hover = None;
+        }
+    }
+
+    fn nodes_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            widgets::section(ui, "Nodes");
+            ui.label(egui::RichText::new("The grade's layers as a chain from source to output. Masks feed in from below.").small().weak());
+            if ui.small_button("+ Node").on_hover_text("Add a node after the selected one").clicked() {
+                let after = self.selected_layer;
+                self.node_action(crate::node_view::Action::AddAfter(after));
+            }
+        });
+        let Some(id) = self.clip else {
+            ui.label("Open a clip to see its grade as nodes.");
+            return;
+        };
+        let grade = self.project.grade(id).cloned().unwrap_or_default();
+        if let Some(a) = self.nodes.ui(ui, &grade, self.selected_layer) {
+            self.node_action(a);
+        }
+    }
+
+    fn node_action(&mut self, a: crate::node_view::Action) {
+        let Some(id) = self.clip else { return };
+        let new_id = self.project.alloc_id();
+        let select = crate::node_view::apply(self.project.grade_mut(id), &a, || new_id);
+        if select.is_some() {
+            self.selected_layer = select;
         }
     }
 
@@ -2203,6 +2236,9 @@ impl eframe::App for FacetApp {
         if !self.project.clips.is_empty() {
             egui::Panel::bottom("clip strip").resizable(false).show(ui, |ui| self.clip_strip(ui));
         }
+        if self.show_nodes {
+            egui::Panel::bottom("nodes").default_size(190.0).resizable(true).show(ui, |ui| self.nodes_panel(ui));
+        }
         egui::Panel::right("scopes").default_size(440.0).resizable(true).show(ui, |ui| self.scopes_panel(ui));
         egui::Panel::left("layers").default_size(270.0).resizable(true).show(ui, |ui| self.layers_panel(ui));
         if self.browser.open {
@@ -2337,6 +2373,7 @@ impl FacetApp {
                         self.browser.set_folder(d);
                     }
                 }
+                ui.checkbox(&mut self.show_nodes, "Node view");
                 ui.separator();
                 ui.checkbox(&mut self.viewer.before, "Before (B)");
                 let mut wipe = self.viewer.wipe.is_some();
