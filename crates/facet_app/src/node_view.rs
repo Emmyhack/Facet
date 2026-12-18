@@ -120,8 +120,15 @@ impl NodeView {
                     p.text(Pos2::new(r.left() + 10.0, y), egui::Align2::LEFT_TOP, op.name(), egui::FontId::proportional(11.0), weak);
                     y += 14.0;
                 }
-                if layer.opacity < 1.0 {
-                    p.text(r.right_bottom() + Vec2::new(-8.0, -6.0), egui::Align2::RIGHT_BOTTOM, format!("{:.0}%", layer.opacity * 100.0), egui::FontId::proportional(10.5), weak);
+                // Opacity and a blend other than Normal, bottom right.
+                let mix = match (layer.opacity < 1.0, layer.blend != facet_core::grade::BlendMode::Normal) {
+                    (true, true) => format!("{} {:.0}%", layer.blend.label(), layer.opacity * 100.0),
+                    (true, false) => format!("{:.0}%", layer.opacity * 100.0),
+                    (false, true) => layer.blend.label().to_string(),
+                    (false, false) => String::new(),
+                };
+                if !mix.is_empty() {
+                    p.text(r.right_bottom() + Vec2::new(-8.0, -6.0), egui::Align2::RIGHT_BOTTOM, mix, egui::FontId::proportional(10.5), weak);
                 }
                 // The mask, as a key input from below.
                 let mask = mask_label(layer);

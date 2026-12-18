@@ -17,7 +17,8 @@ grades, and a Facet grade renders the same in both.
 ## Features
 
 **Grading**
-- Layers with opacity, masks and keyframes.
+- Layers with opacity, blend modes (Add, Multiply, Screen, Lighten,
+  Darken, Color, Luminosity), masks and keyframes.
 - Primaries: exposure, temperature and tint, lift, gamma, gain and offset
   wheels, contrast and pivot, saturation.
 - Curves, hue curves, 3D LUTs, and photo tools: highlights, shadows,

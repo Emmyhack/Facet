@@ -395,6 +395,23 @@ fn layer_stack_with_opacity() {
     assert_parity("3+1 layers, display", run(&g, InputTransform::LogC3Awg3, OutputTransform::Rec709, &frame, false));
 }
 
+/// Every blend mode, with opacity and a mask (so the layer end parameters
+/// are read at the right offsets), stacked over a normal layer.
+#[test]
+fn blend_modes() {
+    let frame = test_frame(19);
+    let mut r = Rng(4321);
+    for mode in BlendMode::ALL {
+        let mask = Mask { components: vec![window(Shape::Circle { center: [0.5, 0.5], size: [0.35, 0.3], rotation: 10.0 }, 0.05, 0.1, Combine::Add, false)], ..Default::default() };
+        let layers = vec![
+            Layer { id: 1, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() },
+            Layer { id: 2, blend: mode, opacity: 0.8, mask, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() },
+        ];
+        let g = Grade { layers };
+        assert_parity(&format!("blend {}", mode.label()), run(&g, InputTransform::LogC3Awg3, OutputTransform::Rec709, &frame, true));
+    }
+}
+
 /// 10 bit YUV code values decode identically (including super whites).
 #[test]
 fn yuv_decode() {

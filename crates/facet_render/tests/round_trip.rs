@@ -76,6 +76,7 @@ fn project(media: &Path) -> Project {
         ],
     };
     masked.opacity = 0.8;
+    masked.blend = BlendMode::Luminosity;
     let mut skin = layer(4, vec![Operation::Skin(SkinFidelity { richness: 0.4, warmth: 0.3, lift: 0.2, anti_ash: 0.5 })]);
     skin.skin_protect = 0.0;
     let mut look = layer(5, vec![Operation::Primaries(Primaries { temperature: 3800.0, gain: Wheel { rgb: [0.0, 0.05, 0.08], master: 0.0 }, ..Default::default() })]);

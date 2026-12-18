@@ -34,6 +34,7 @@ impl PreparedGrade {
 #[derive(Clone, Debug)]
 pub struct PreparedLayer {
     pub opacity: f32,
+    pub blend: BlendMode,
     pub ops: Vec<PreparedOp>,
     /// None: the whole frame.
     pub mask: Option<crate::mask::PreparedMask>,
@@ -98,6 +99,7 @@ impl PreparedGrade {
             .filter(|l| l.enabled)
             .map(|l| PreparedLayer {
                 opacity: l.opacity.clamp(0.0, 1.0),
+                blend: l.blend,
                 ops: l.operations.iter().map(prepare_op).collect(),
                 mask: crate::mask::PreparedMask::new(&l.mask),
                 protect: (l.skin_protect > 0.0).then(|| crate::skin::PreparedProtect::new(l.skin_protect)),
@@ -117,7 +119,7 @@ impl PreparedGrade {
         let (pos, aspect) = (env.pos(), env.aspect());
         let mut x = cct;
         for layer in &self.layers {
-            let y = layer.apply_ops(x, env);
+            let y = blend(layer.blend, x, layer.apply_ops(x, env));
             let amount = match &layer.mask {
                 Some(m) => layer.opacity * m.value(x, pos, aspect, env),
                 None => layer.opacity,
@@ -136,7 +138,7 @@ impl PreparedGrade {
             if i == index {
                 return m;
             }
-            let y = layer.apply_ops(x, env);
+            let y = blend(layer.blend, x, layer.apply_ops(x, env));
             x = mix(x, y, layer.opacity * m);
         }
         1.0
@@ -149,6 +151,27 @@ impl PreparedGrade {
 
     pub fn has_windows(&self) -> bool {
         self.layers.iter().any(|l| l.mask.as_ref().map(|m| m.components.iter().any(|c| matches!(c.source, crate::mask::PreparedSource::Window(_)))).unwrap_or(false))
+    }
+}
+
+/// Combine a layer's input (`base`) and its result (`top`), both ACEScct,
+/// by `mode`. Opacity and the mask then mix the input with this.
+pub fn blend(mode: BlendMode, base: Rgb, top: Rgb) -> Rgb {
+    let lin = |f: &dyn Fn(f32, f32) -> f32| {
+        let c = |i: usize| acescct_encode(f(acescct_decode(base[i]), acescct_decode(top[i])));
+        [c(0), c(1), c(2)]
+    };
+    let shift = |x: Rgb, d: f32| [x[0] + d, x[1] + d, x[2] + d];
+    let w = gamut::ap1_luma();
+    match mode {
+        BlendMode::Normal => top,
+        BlendMode::Add => lin(&|b, t| b + t),
+        BlendMode::Multiply => lin(&|b, t| b * t),
+        BlendMode::Screen => lin(&|b, t| b + t - b.clamp(0.0, 1.0) * t.clamp(0.0, 1.0)),
+        BlendMode::Lighten => [base[0].max(top[0]), base[1].max(top[1]), base[2].max(top[2])],
+        BlendMode::Darken => [base[0].min(top[0]), base[1].min(top[1]), base[2].min(top[2])],
+        BlendMode::Color => shift(top, dot(base, w) - dot(top, w)),
+        BlendMode::Luminosity => shift(base, dot(top, w) - dot(base, w)),
     }
 }
 
@@ -538,6 +561,37 @@ mod tests {
         assert!((red[0] - red[1]).abs() < 1e-5);
         let cyan = p.apply([0.2, 0.8, 0.8]);
         assert!((cyan[0] - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blend_modes() {
+        let e = |v: f32| acescct_encode(v);
+        let close = |a: Rgb, b: Rgb| (0..3).all(|c| (a[c] - b[c]).abs() < 1e-5);
+        let (base, top) = ([e(0.5), e(0.2), e(2.0)], [e(0.5), e(0.8), e(0.5)]);
+        assert_eq!(blend(BlendMode::Normal, base, top), top);
+        assert!(close(blend(BlendMode::Add, base, top), [e(1.0), e(1.0), e(2.5)]));
+        assert!(close(blend(BlendMode::Multiply, base, top), [e(0.25), e(0.16), e(1.0)]));
+        // Screen: 1 - (1-b)(1-t) at or below 1; above 1 it never darkens.
+        assert!(close(blend(BlendMode::Screen, base, top), [e(0.75), e(0.84), e(2.0)]));
+        assert!(close(blend(BlendMode::Lighten, base, top), [e(0.5), e(0.8), e(2.0)]));
+        assert!(close(blend(BlendMode::Darken, base, top), [e(0.5), e(0.2), e(0.5)]));
+        let w = gamut::ap1_luma();
+        let c = blend(BlendMode::Color, base, top);
+        assert!((dot(c, w) - dot(base, w)).abs() < 1e-6, "Color keeps the input's lightness");
+        assert!(close([c[0] - c[1], c[1] - c[2], 0.0], [top[0] - top[1], top[1] - top[2], 0.0]), "and takes the result's colour");
+        let l = blend(BlendMode::Luminosity, base, top);
+        assert!((dot(l, w) - dot(top, w)).abs() < 1e-6, "Luminosity takes the result's lightness");
+        assert!(close([l[0] - l[1], l[1] - l[2], 0.0], [base[0] - base[1], base[1] - base[2], 0.0]));
+        // In a grade, opacity mixes the input with the blend.
+        let mut layer = Layer { blend: BlendMode::Multiply, opacity: 0.5, ..Default::default() };
+        layer.operations.push(Operation::Primaries(Primaries { exposure: 1.0, ..Default::default() }));
+        let g = PreparedGrade::new(&Grade { layers: vec![layer] });
+        let x = [e(0.5); 3];
+        let top = PreparedGrade::new(&Grade { layers: vec![Layer { operations: g_ops(), ..Default::default() }] }).apply(x);
+        assert!(close(g.apply(x), mix(x, blend(BlendMode::Multiply, x, top), 0.5)));
+        fn g_ops() -> Vec<Operation> {
+            vec![Operation::Primaries(Primaries { exposure: 1.0, ..Default::default() })]
+        }
     }
 
     #[test]

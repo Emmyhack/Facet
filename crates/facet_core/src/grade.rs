@@ -80,9 +80,46 @@ impl Default for Layer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
-    // TODO(later): add, multiply, screen. v0.1 asks for opacity only.
+    /// The layer's result.
     #[default]
     Normal,
+    /// Input + result, in linear light.
+    Add,
+    /// Input × result, in linear light.
+    Multiply,
+    /// Input + result − input × result, in linear light (the product
+    /// term clipped at 1, so highlights above 1 never darken).
+    Screen,
+    /// The brighter of input and result, per channel.
+    Lighten,
+    /// The darker of input and result, per channel.
+    Darken,
+    /// The result's colour at the input's lightness.
+    Color,
+    /// The input's colour at the result's lightness.
+    Luminosity,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 8] = [BlendMode::Normal, BlendMode::Add, BlendMode::Multiply, BlendMode::Screen, BlendMode::Lighten, BlendMode::Darken, BlendMode::Color, BlendMode::Luminosity];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Add => "Add",
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Screen => "Screen",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::Darken => "Darken",
+            BlendMode::Color => "Color",
+            BlendMode::Luminosity => "Luminosity",
+        }
+    }
+
+    /// The code the GPU program carries.
+    pub fn code(self) -> u32 {
+        BlendMode::ALL.iter().position(|m| *m == self).unwrap() as u32
+    }
 }
 
 /// Layer mask: where the layer applies. An empty mask is the whole frame.

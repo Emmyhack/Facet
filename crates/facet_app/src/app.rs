@@ -3012,7 +3012,14 @@ impl FacetApp {
                                 }
                             });
                         });
-                        ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("opacity"));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("opacity"));
+                            egui::ComboBox::from_id_salt(("blend", layer.id)).width(96.0).selected_text(layer.blend.label()).show_ui(ui, |ui| {
+                                for m in facet_core::grade::BlendMode::ALL {
+                                    ui.selectable_value(&mut layer.blend, m, m.label());
+                                }
+                            });
+                        });
                         let ops: Vec<&str> = layer.operations.iter().map(|o| o.name()).collect();
                         ui.label(egui::RichText::new(if ops.is_empty() { "empty".to_string() } else { ops.join(" · ") }).small().weak());
                     });

@@ -942,6 +942,22 @@ fn op_skin_protect(o: u32, y: vec3<f32>, x: vec3<f32>) -> vec3<f32> {
     return lab_to_cct(vec3<f32>(ly.x, ly.y + (lx.y - ly.y) * t, ly.z + (lx.z - ly.z) * t), o + 10u);
 }
 
+// Mirrors facet_core::cpu::blend (codes: BlendMode::code).
+fn blend(mode: u32, base: vec3<f32>, top: vec3<f32>, luma: vec3<f32>) -> vec3<f32> {
+    let b = cct3_decode(base);
+    let t = cct3_decode(top);
+    switch mode {
+        case 1u: { return cct3_encode(b + t); }
+        case 2u: { return cct3_encode(b * t); }
+        case 3u: { return cct3_encode(b + t - clamp(b, vec3<f32>(0.0), vec3<f32>(1.0)) * clamp(t, vec3<f32>(0.0), vec3<f32>(1.0))); }
+        case 4u: { return max(base, top); }
+        case 5u: { return min(base, top); }
+        case 6u: { return top + vec3<f32>(dot3(base, luma) - dot3(top, luma)); }
+        case 7u: { return base + vec3<f32>(dot3(top, luma) - dot3(base, luma)); }
+        default: { return top; }
+    }
+}
+
 fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
     var x = cct;
     var layer_in = cct;
@@ -953,13 +969,14 @@ fn grade(cct: vec3<f32>, pos: vec2<f32>, aspect: f32) -> vec3<f32> {
             case 2u: {
                 var t = P[op.y];
                 var m = 1.0;
-                if (P[op.y + 1u] != 0.0) {
-                    m = mask_value(op.y + 2u, layer_in, pos, aspect);
+                if (P[op.y + 5u] != 0.0) {
+                    m = mask_value(op.y + 6u, layer_in, pos, aspect);
                     t = t * m;
                 }
                 if (layer_index == H.matte_layer) { MATTE = m; }
                 layer_index = layer_index + 1u;
-                x = layer_in + (x - layer_in) * t;
+                let luma = vec3<f32>(P[op.y + 2u], P[op.y + 3u], P[op.y + 4u]);
+                x = layer_in + (blend(u32(P[op.y + 1u]), layer_in, x, luma) - layer_in) * t;
             }
             case 3u: { x = op_primaries(op.y, x); }
             case 4u: { x = op_curves(op.y, x); }

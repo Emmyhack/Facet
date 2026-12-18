@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Current schema version written by this build.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const EXTENSION: &str = "facet";
 
 #[derive(Debug, thiserror::Error)]
@@ -473,7 +473,7 @@ type Migration = fn(serde_json::Value) -> serde_json::Value;
 
 /// Migrations indexed by the version they upgrade from. Index 0 upgrades the
 /// pre-release format (no layer ids) to schema 1.
-const MIGRATIONS: &[Migration] = &[migrate_0_to_1, migrate_1_to_2];
+const MIGRATIONS: &[Migration] = &[migrate_0_to_1, migrate_1_to_2, migrate_2_to_3];
 
 /// Upgrade a project JSON value to [`SCHEMA_VERSION`].
 pub fn migrate(mut value: serde_json::Value) -> Result<serde_json::Value, ProjectError> {
@@ -528,6 +528,14 @@ fn migrate_1_to_2(mut v: serde_json::Value) -> serde_json::Value {
             }
         }
     }
+    v
+}
+
+/// Schema 3 adds layer blend modes beyond Normal (and OpenFX effects that
+/// run after the grade, with keyframes). Schema 2 layers are all Normal and
+/// every new field defaults, so nothing changes: the version bump only stops
+/// older builds from opening a project whose blends they would ignore.
+fn migrate_2_to_3(v: serde_json::Value) -> serde_json::Value {
     v
 }
 
@@ -675,12 +683,31 @@ mod tests {
             "next_id": 3
         }"#;
         let p = Project::from_json(v1).unwrap();
-        assert_eq!(p.schema_version, 2);
+        assert_eq!(p.schema_version, SCHEMA_VERSION);
         let l = &p.grade(1).unwrap().layers[0];
         assert_eq!(l.mask, facet_core::grade::Mask::default());
         assert!(l.tracks.is_empty());
         assert!(p.clips[0].geometry.is_identity() && p.clips[0].group.is_none());
         assert!(p.groups.is_empty() && p.stills.is_empty());
+    }
+
+    #[test]
+    fn migrates_schema_2_unchanged() {
+        let v2 = r#"{
+            "schema_version": 2,
+            "clips": [{ "id": 1, "path": "/a.mov", "input_transform": "rec709" }],
+            "grades": { "1": { "layers": [ { "id": 2, "blend": "normal", "opacity": 0.5 } ] } },
+            "next_id": 3
+        }"#;
+        let p = Project::from_json(v2).unwrap();
+        assert_eq!(p.schema_version, SCHEMA_VERSION);
+        let l = &p.grade(1).unwrap().layers[0];
+        assert_eq!((l.blend, l.opacity), (facet_core::grade::BlendMode::Normal, 0.5));
+        // A schema 3 blend round trips.
+        let mut p = p;
+        p.grade_mut(1).layers[0].blend = facet_core::grade::BlendMode::Luminosity;
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.grade(1).unwrap().layers[0].blend, facet_core::grade::BlendMode::Luminosity);
     }
 
     #[test]

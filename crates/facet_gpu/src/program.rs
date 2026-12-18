@@ -148,8 +148,12 @@ impl Program {
                 params.extend(p.from_lms.0.iter().flatten());
                 ops.push([OP_SKIN_PROTECT, off]);
             }
+            // Layer end: opacity, blend mode, AP1 luma (Color and Luminosity),
+            // then the mask flag and mask.
             let off = params.len() as u32;
             params.push(layer.opacity);
+            params.push(layer.blend.code() as f32);
+            params.extend(facet_core::gamut::ap1_luma());
             match &layer.mask {
                 Some(m) => {
                     params.push(1.0);
