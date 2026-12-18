@@ -88,6 +88,30 @@ pub fn decode_thumbnail(path: &std::path::Path, frame_count: u64) -> Option<Fram
     Some(if k > 1 { frame.downscale(k) } else { frame })
 }
 
+/// Grade a small frame on the CPU into working values (ACEScct, after the
+/// grade, before any display transform): what shot matching measures.
+pub fn working_pixels(frame: &Frame, input: &InputStage, grade: &Grade, geometry: Option<&ClipGeometry>) -> Vec<facet_core::Rgb> {
+    let resampled;
+    let (frame, input) = match geometry {
+        Some((g, l)) => {
+            let map = GeometryMap::new(g, l.as_ref(), frame.width, frame.height);
+            let lin = resample(&map, frame.width, frame.height, |x, y| frame.signal_at(x, y), |s| input.linear(s));
+            resampled = Frame::from_rgba_f32(map.out_w, map.out_h, lin.iter().flat_map(|p| [p[0], p[1], p[2], 1.0]).collect());
+            (&resampled, InputTransform::AcesCg.prepare())
+        }
+        None => (frame, input.clone()),
+    };
+    let p = Pipeline::with_input(input, grade, OutputTransform::Rec709);
+    let pyramid = p.pyramid(frame);
+    let mut px = Vec::with_capacity((frame.width * frame.height) as usize);
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            px.push(p.grade_pixel(frame, x, y, 0, pyramid.as_ref()));
+        }
+    }
+    px
+}
+
 /// Grade a small frame on the CPU into an egui image.
 pub fn grade_image(frame: &Frame, input: &InputStage, grade: &Grade, output: OutputTransform, geometry: Option<&ClipGeometry>) -> egui::ColorImage {
     // Geometry first (on the CPU, like the GPU resample pass), as linear AP1.
@@ -230,6 +254,79 @@ mod tests {
         // A quarter turn swaps the thumbnail's sides.
         let turned = grade_image(&f, &input, &Grade::default(), OutputTransform::Srgb, Some(&(Geometry { rotate: 1, ..Default::default() }, None)));
         assert_eq!(turned.resolution(), [f.height as usize, f.width as usize]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+    use facet_colour::metrics::{delta_e_2000, srgb_display_to_lab, COLORCHECKER_SRGB8};
+
+    /// Reference image match: a graded look saved as a PNG (with its ICC
+    /// profile) is loaded like any dropped-in still, and a differently shot
+    /// frame of the same chart is matched to it within delta E 3.
+    #[test]
+    fn match_to_an_image_file() {
+        let (w, h) = (240u32, 160u32);
+        let chart = |stops: f32, cast: [f32; 3]| {
+            let mut d = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let c = if y > h * 7 / 8 {
+                        [x as f32 / w as f32; 3]
+                    } else {
+                        let p = COLORCHECKER_SRGB8[((y * 4 / (h * 7 / 8)).min(3) * 6 + x * 6 / w) as usize];
+                        p.map(|v| facet_core::transfer::srgb_decode(v as f32 / 255.0))
+                    };
+                    let o = [0, 1, 2].map(|i| c[i] * cast[i] * stops.exp2());
+                    d.extend_from_slice(&[o[0], o[1], o[2], 1.0]);
+                }
+            }
+            Frame::from_rgba_f32(w, h, d)
+        };
+        let lin = InputTransform::LinearRec709.prepare();
+        // The reference look: a warm, contrasty grade, saved as an sRGB PNG.
+        let look = Grade {
+            layers: vec![facet_core::Layer {
+                operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { contrast: 1.2, saturation: 1.2, offset: facet_core::grade::Wheel { rgb: [0.02, 0.0, -0.03], master: 0.0 }, ..Default::default() })],
+                ..Default::default()
+            }],
+        };
+        let p = Pipeline::with_input(lin.clone(), &look, OutputTransform::Srgb);
+        let src = chart(0.0, [1.0; 3]);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let o = p.process(src.signal_at(x, y));
+                rgba.extend_from_slice(&[o[0], o[1], o[2], 1.0]);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("facet_match_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("look.png");
+        facet_image::save(&png, &rgba, w, h, OutputTransform::Srgb, &Default::default(), &facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: true }, ..Default::default() }).unwrap();
+
+        // Drop the PNG in as the reference, the way the app does.
+        let still = facet_image::load(&png).unwrap();
+        let input = InputTransform::IccProfile.prepare_with(still.info.icc_input.as_ref());
+        let reference = working_pixels(&still.frame, &input, &Grade::default(), None);
+        // The target: the same chart shot darker and cooler, ungraded.
+        let target_frame = chart(-0.7, [0.85, 1.0, 1.15]);
+        let target = working_pixels(&target_frame, &lin, &Grade::default(), None);
+        let layer = facet_core::matching::match_layer(&target, &facet_core::matching::stats(&reference));
+        let g = facet_core::PreparedGrade::new(&Grade { layers: vec![layer] });
+        let out = OutputTransform::Srgb.prepare();
+        let de = |t: &[facet_core::Rgb]| {
+            let n = t.len();
+            // As a display shows them: clipped to 0..1 (the reference PNG is).
+            let show = |v: facet_core::Rgb| srgb_display_to_lab(out.apply(v).map(|c| c.clamp(0.0, 1.0)));
+            t.iter().zip(&reference).map(|(a, b)| delta_e_2000(show(*a), show(*b))).sum::<f64>() / n as f64
+        };
+        let before = de(&target);
+        let after = de(&target.iter().map(|p| g.apply(*p)).collect::<Vec<_>>());
+        println!("image match: dE2000 {before:.2} -> {after:.2}");
+        assert!(before > 3.0 && after < 3.0, "{before} -> {after}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

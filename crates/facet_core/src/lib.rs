@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod grade;
 pub mod lut;
 pub mod mask;
+pub mod matching;
 pub mod photo;
 pub mod pyramid;
 pub mod skin;

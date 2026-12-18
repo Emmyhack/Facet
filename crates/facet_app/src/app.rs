@@ -1009,6 +1009,60 @@ impl FacetApp {
         self.selected_layer = Some(id);
     }
 
+    /// Match the current clip's look to another clip (its graded middle frame)
+    /// or to any image, as a new editable layer on the clip.
+    // TODO(v0.3): group layers apply after the clip's own; the match layer is
+    // measured after them but sits before them.
+    fn match_to(&mut self, reference: MatchSource) {
+        let (Some(clip_id), Some(reader)) = (self.clip, &self.reader) else { return };
+        let index = self.current_frame();
+        let Some(frame) = reader.get(index) else {
+            self.status = "The current frame is not decoded yet".into();
+            return;
+        };
+        let small = |f: facet_core::frame::Frame| {
+            let k = f.width.div_ceil(320).max(1);
+            if k > 1 { f.downscale(k) } else { f }
+        };
+        let (ref_px, name) = match &reference {
+            MatchSource::Clip(id) => {
+                let Some(clip) = self.project.clip(*id).cloned() else { return };
+                let Some(f) = crate::clip_strip::decode_thumbnail(&clip.path, clip.metadata.frame_count) else {
+                    self.status = format!("Could not decode {}", clip.path.display());
+                    return;
+                };
+                let info = self.still_info(&clip);
+                let input = input_stage_for(&self.project, &clip, info.as_ref());
+                let grade = self.project.effective_grade(*id, clip.metadata.frame_count / 2);
+                let px = crate::clip_strip::working_pixels(&small(f), &input, &grade, self.clip_geometry(&clip).as_ref());
+                (px, clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+            }
+            MatchSource::Image(path) => match facet_image::load(path) {
+                Ok(still) => {
+                    let input = if still.info.float { InputTransform::LinearRec709.prepare() } else { InputTransform::IccProfile.prepare_with(still.info.icc_input.as_ref()) };
+                    let px = crate::clip_strip::working_pixels(&small(still.frame), &input, &Grade::default(), None);
+                    (px, path.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+                }
+                Err(e) => {
+                    self.status = format!("Could not open {}: {e}", path.display());
+                    return;
+                }
+            },
+        };
+        let Some(clip) = self.project.clip(clip_id).cloned() else { return };
+        let input = self.input_stage(&clip);
+        let grade = self.project.effective_grade(clip_id, index);
+        let target = crate::clip_strip::working_pixels(&small((*frame).clone()), &input, &grade, self.clip_geometry(&clip).as_ref());
+        let mut layer = facet_core::matching::match_layer(&target, &facet_core::matching::stats(&ref_px));
+        layer.id = self.project.alloc_id();
+        layer.name = format!("Match: {name}");
+        let id = layer.id;
+        self.project.grade_mut(clip_id).layers.push(layer);
+        self.edit_group = false;
+        self.selected_layer = Some(id);
+        self.status = format!("Matched to {name}: the new layer is editable like any other");
+    }
+
     fn import_lut(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).pick_file() else { return };
         let lut = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lut::parse_cube(&t).map_err(|e| e.to_string())) {
@@ -2129,6 +2183,31 @@ impl FacetApp {
                 if ui.button("+ Layer").on_hover_text("Add a layer with primaries").clicked() {
                     self.add_layer(vec![Operation::Primaries(Primaries::default())]);
                 }
+                let others: Vec<(ClipId, String)> = self.project.clips.iter().filter(|c| c.id != clip_id).map(|c| (c.id, c.path.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect();
+                let mut chosen = None;
+                ui.menu_button("Match", |ui| {
+                    ui.label(egui::RichText::new("Adds an editable layer matching exposure, balance, contrast, saturation and skin").small().weak());
+                    ui.menu_button("To clip", |ui| {
+                        if others.is_empty() {
+                            ui.label("No other clips");
+                        }
+                        for (id, name) in &others {
+                            if ui.button(name).clicked() {
+                                chosen = Some(MatchSource::Clip(*id));
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui.button("To image…").clicked() {
+                        ui.close();
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png", "tif", "tiff", "heic", "webp", "exr", "dng", "cr3", "nef", "arw", "raf"]).pick_file() {
+                            chosen = Some(MatchSource::Image(p));
+                        }
+                    }
+                });
+                if let Some(c) = chosen {
+                    self.match_to(c);
+                }
             });
             if let Some(g) = self.current_clip().and_then(|c| c.group).and_then(|g| self.project.group(g)).map(|g| g.name.clone()) {
                 ui.horizontal(|ui| {
@@ -2906,6 +2985,12 @@ pub fn waveform_graticule(output: OutputTransform) -> Vec<(f32, String)> {
         }
     }
     lines
+}
+
+/// What a shot match measures its target look from.
+pub enum MatchSource {
+    Clip(ClipId),
+    Image(std::path::PathBuf),
 }
 
 #[cfg(test)]
