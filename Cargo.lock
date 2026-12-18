@@ -1062,6 +1062,7 @@ dependencies = [
  "facet_lens",
  "facet_ocio",
  "facet_project",
+ "facet_render",
  "facet_scopes",
  "image",
  "kamadak-exif",
@@ -1175,6 +1176,20 @@ dependencies = [
  "facet_colour",
  "facet_core",
  "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "facet_render"
+version = "0.1.0"
+dependencies = [
+ "facet_colour",
+ "facet_core",
+ "facet_gpu",
+ "facet_lens",
+ "facet_ocio",
+ "facet_project",
  "serde_json",
  "thiserror 2.0.21",
 ]

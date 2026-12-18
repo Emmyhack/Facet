@@ -1,0 +1,23 @@
+[package]
+name = "facet_render"
+description = "Facet's colour engine for embedding (Prism): read .facet grades, follow them live, render them exactly as Facet does."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Projects that use an OpenColorIO config (needs the OCIO C++ library).
+ocio = ["dep:facet_ocio"]
+
+[dependencies]
+facet_core.workspace = true
+facet_colour.workspace = true
+facet_gpu.workspace = true
+facet_project.workspace = true
+facet_lens.workspace = true
+facet_ocio = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

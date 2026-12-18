@@ -298,7 +298,9 @@ impl FacetApp {
             track_mode: facet_core::tracker::Mode::Planar,
         };
         if let Some(p) = open {
-            if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
+            if facet_project::link::TimelineFile::is_timeline(&p) {
+                app.open_timeline(&p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some(facet_project::EXTENSION) {
                 app.open_project(&p);
             } else {
                 app.import_clip(&p);
@@ -321,33 +323,12 @@ impl FacetApp {
 
     /// Add a clip or still to the project (or find it there) without opening it.
     fn add_clip(&mut self, path: &Path) -> Option<ClipId> {
-        let info = match facet_io::decode::probe(path) {
-            Ok(i) => i,
+        let (guess, meta, still) = match probe_media(path) {
+            Ok(p) => p,
             Err(e) => {
                 self.status = format!("Could not open {}: {e}", path.display());
                 return None;
             }
-        };
-        let still = info.is_still.then(|| facet_image::probe(path).ok()).flatten();
-        let guess = match &still {
-            // A declared profile (ICC, HEIF nclx or the EXIF Adobe RGB tag) wins.
-            Some(s) if s.icc_input.is_some() => InputTransform::IccProfile,
-            Some(s) if s.float => InputTransform::LinearRec709,
-            Some(_) => InputTransform::Srgb,
-            None => match info.hdr {
-                Some(facet_io::HdrTransfer::Pq) => InputTransform::Rec2020Pq,
-                Some(facet_io::HdrTransfer::Hlg) => InputTransform::Rec2020Hlg,
-                None => InputTransform::Rec709,
-            },
-        };
-        let meta = ClipMetadata {
-            width: info.width,
-            height: info.height,
-            fps_num: info.fps_num,
-            fps_den: info.fps_den,
-            frame_count: info.frame_count,
-            codec: info.codec.clone(),
-            pixel_format: info.pixel_format.clone(),
         };
         let before = self.project.clone();
         if let Some(existing) = self.project.clips.iter().find(|c| c.path == path).map(|c| c.id) {
@@ -898,6 +879,48 @@ impl FacetApp {
         self.needs_render = true;
     }
 
+    /// "Open in Facet" from a host editor (Prism): take in its timeline and
+    /// keep the grades in the project it names, which it watches (live link).
+    fn open_timeline(&mut self, path: &Path) {
+        let t = match facet_project::link::TimelineFile::load(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Could not read the timeline {}: {e}", path.display());
+                return;
+            }
+        };
+        if t.project.exists() {
+            self.open_project(&t.project);
+        } else {
+            self.project = Project::default();
+            self.history.clear();
+        }
+        let before = self.project.clone();
+        let first = self.project.clips.is_empty();
+        let added = self.project.apply_timeline(&t, |p| probe_media(p).ok().map(|(input, meta, _)| (input, meta)));
+        if first && !self.project.clips.is_empty() {
+            self.project.output_transform = OutputTransform::Rec709;
+        }
+        let missing = t.clips.iter().filter(|c| self.project.clip_for_media(&c.media).is_none()).count();
+        self.history.record("Open timeline", &before, &self.project);
+        match self.project.save(&t.project) {
+            Ok(()) => self.project_path = Some(t.project.clone()),
+            Err(e) => self.status = format!("Could not save {}: {e}", t.project.display()),
+        }
+        if let Some(id) = self.project.clips.first().map(|c| c.id) {
+            self.select_clip(id);
+        }
+        self.status = format!(
+            "Opened {} from {}: {} clip(s), {} new{}. Saves update {}.",
+            t.sequence,
+            t.source,
+            self.project.clips.len(),
+            added.len(),
+            if missing > 0 { format!(", {missing} source(s) could not be read") } else { String::new() },
+            t.source
+        );
+    }
+
     fn open_project(&mut self, path: &Path) {
         match Project::load(path) {
             Ok(p) => {
@@ -935,22 +958,7 @@ impl FacetApp {
     /// The prepared input transform for a clip, resolving an embedded profile.
     /// A clip's geometry and resolved lens correction (None: the source as is).
     fn clip_geometry(&self, clip: &facet_project::Clip) -> Option<crate::clip_strip::ClipGeometry> {
-        let lens = clip.lens.as_ref().filter(|l| l.enabled).and_then(|l| {
-            let profile = facet_lens::LensDb::bundled().lens_by_id(&l.lens_id)?;
-            let mut c = profile.correction(l.focal_length, l.aperture, l.distance, l.crop_factor);
-            if !l.distortion {
-                c.distortion = facet_core::geometry::Distortion::None;
-            }
-            if !l.tca {
-                c.tca = None;
-            }
-            if !l.vignetting {
-                c.vignetting = None;
-            }
-            c.amount = l.amount;
-            (!c.is_none()).then_some(c)
-        });
-        (!clip.geometry.is_identity() || lens.is_some()).then_some((clip.geometry, lens))
+        facet_render::clip_geometry(clip)
     }
 
     /// Profile and RAW details of any clip's still (probed once per path).
@@ -2910,13 +2918,39 @@ fn hue_curves_ui(ui: &mut egui::Ui, h: &mut HueCurves, tab: &mut HueTab) {
 
 /// The input stage of a clip: a RAW photo's camera matrix and white balance,
 /// otherwise its input transform (with the still's embedded profile).
+/// Probe a source: the input transform Facet guesses for it, its metadata,
+/// and a still's profile and RAW details.
+pub fn probe_media(path: &Path) -> Result<(InputTransform, ClipMetadata, Option<StillInfo>), String> {
+    let info = facet_io::decode::probe(path).map_err(|e| e.to_string())?;
+    let still = info.is_still.then(|| facet_image::probe(path).ok()).flatten();
+    let guess = match &still {
+        // A declared profile (ICC, HEIF nclx or the EXIF Adobe RGB tag) wins.
+        Some(s) if s.icc_input.is_some() => InputTransform::IccProfile,
+        Some(s) if s.float => InputTransform::LinearRec709,
+        Some(_) => InputTransform::Srgb,
+        None => match info.hdr {
+            Some(facet_io::HdrTransfer::Pq) => InputTransform::Rec2020Pq,
+            Some(facet_io::HdrTransfer::Hlg) => InputTransform::Rec2020Hlg,
+            None => InputTransform::Rec709,
+        },
+    };
+    let meta = ClipMetadata {
+        width: info.width,
+        height: info.height,
+        fps_num: info.fps_num,
+        fps_den: info.fps_den,
+        frame_count: info.frame_count,
+        codec: info.codec.clone(),
+        pixel_format: info.pixel_format.clone(),
+    };
+    Ok((guess, meta, still))
+}
+
 pub fn input_stage_for(project: &Project, clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {
-    if project.ocio_input(clip).is_some() {
-        return InputStage::passthrough();
-    }
+    // Shared with facet_render, so hosts (Prism) resolve clips the same way.
     match still.and_then(|s| s.raw.as_ref()) {
-        Some(raw) => raw.colour.input_stage(&clip.raw.white_balance),
-        None => clip.input_transform.prepare_with(still.and_then(|s| s.icc_input.as_ref())),
+        Some(raw) if project.ocio_input(clip).is_none() => raw.colour.input_stage(&clip.raw.white_balance),
+        _ => facet_render::input_stage(project, clip, still.and_then(|s| s.icc_input.as_ref())),
     }
 }
 
