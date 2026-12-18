@@ -7,6 +7,7 @@ mod export;
 mod grade_ui;
 mod library;
 mod node_view;
+mod panels;
 mod naming;
 mod presets;
 mod render_queue;

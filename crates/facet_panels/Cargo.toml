@@ -1,0 +1,17 @@
+[package]
+name = "facet_panels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Control panels for Facet: Tangent (through Tangent Hub) and generic MIDI"
+
+[features]
+default = ["midi"]
+# Live MIDI input through the platform's MIDI system (CoreMIDI, ALSA, WinMM).
+midi = ["dep:midir"]
+
+[dependencies]
+facet_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+midir = { version = "0.10", optional = true }

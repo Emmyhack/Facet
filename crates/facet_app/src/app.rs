@@ -170,6 +170,10 @@ pub struct FacetApp {
     library: LibraryPanel,
     /// The node view panel: shown, and its drag state.
     show_nodes: bool,
+    panels: crate::panels::Panels,
+    /// Panel buttons for the keyboard's actions, and jog frames, this update.
+    panel_presses: Vec<facet_panels::Button>,
+    panel_jog: i32,
     nodes: crate::node_view::NodeView,
     ocio: OcioState,
     tracking: Option<Tracking>,
@@ -320,6 +324,9 @@ impl FacetApp {
             looks: Default::default(),
             library: Default::default(),
             show_nodes: false,
+            panels: Default::default(),
+            panel_presses: Vec::new(),
+            panel_jog: 0,
             nodes: Default::default(),
             ocio: Default::default(),
             tracking: None,
@@ -862,6 +869,86 @@ impl FacetApp {
         if hovered.is_none() {
             self.library.hover = None;
         }
+    }
+
+    /// Control panel events: turns and resets go to the selected layer's
+    /// primaries (added if it has none), buttons to the app.
+    fn panel_events(&mut self, ctx: &egui::Context) {
+        use facet_panels::{Button as PB, Event};
+        if !self.panels.active() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        for e in self.panels.poll() {
+            match e {
+                Event::Turn(..) | Event::Reset(..) => {
+                    if let Some(p) = self.panel_primaries() {
+                        facet_panels::apply(p, &e);
+                    }
+                }
+                Event::Jog(n) => self.panel_jog += n,
+                Event::Press(b) => match b {
+                    PB::NextClip | PB::PreviousClip => {
+                        let ids: Vec<ClipId> = self.project.clips.iter().map(|c| c.id).collect();
+                        if let Some(i) = self.clip.and_then(|c| ids.iter().position(|x| *x == c)) {
+                            let j = if b == PB::NextClip { (i + 1).min(ids.len() - 1) } else { i.saturating_sub(1) };
+                            if j != i {
+                                self.select_clip(ids[j]);
+                            }
+                        }
+                    }
+                    PB::NextLayer | PB::PreviousLayer => {
+                        let ids: Vec<u64> = self.clip.and_then(|c| self.project.grade(c)).map(|g| g.layers.iter().map(|l| l.id).collect()).unwrap_or_default();
+                        let i = self.selected_layer.and_then(|s| ids.iter().position(|x| *x == s));
+                        let j = match (i, b == PB::NextLayer) {
+                            (None, _) => 0,
+                            (Some(i), true) => (i + 1).min(ids.len().saturating_sub(1)),
+                            (Some(i), false) => i.saturating_sub(1),
+                        };
+                        if let Some(id) = ids.get(j) {
+                            self.selected_layer = Some(*id);
+                        }
+                    }
+                    PB::ToggleLayer => {
+                        if let Some(id) = self.selected_layer {
+                            self.node_action(crate::node_view::Action::Toggle(id));
+                        }
+                    }
+                    PB::AddLayer => self.add_layer(vec![Operation::Primaries(Primaries::default())]),
+                    _ => self.panel_presses.push(b),
+                },
+            }
+        }
+        let shown = self.panel_primaries_ref().unwrap_or_default();
+        self.panels.show(&shown);
+    }
+
+    /// The selected layer's primaries, for panels to turn (a primaries
+    /// operation is added to the layer, or a layer to the grade, if needed).
+    fn panel_primaries(&mut self) -> Option<&mut Primaries> {
+        let clip = self.clip?;
+        let has_layer = self.selected_layer.is_some_and(|s| self.project.grade(clip).is_some_and(|g| g.layers.iter().any(|l| l.id == s)));
+        if !has_layer {
+            self.add_layer(vec![Operation::Primaries(Primaries::default())]);
+        }
+        let sel = self.selected_layer?;
+        let layer = self.project.grade_mut(clip).layers.iter_mut().find(|l| l.id == sel)?;
+        if !layer.operations.iter().any(|o| matches!(o, Operation::Primaries(_))) {
+            layer.operations.insert(0, Operation::Primaries(Primaries::default()));
+        }
+        layer.operations.iter_mut().find_map(|o| match o {
+            Operation::Primaries(p) => Some(p),
+            _ => None,
+        })
+    }
+
+    fn panel_primaries_ref(&self) -> Option<Primaries> {
+        let g = self.project.grade(self.clip?)?;
+        let l = g.layers.iter().find(|l| Some(l.id) == self.selected_layer)?;
+        l.operations.iter().find_map(|o| match o {
+            Operation::Primaries(p) => Some(p.clone()),
+            _ => None,
+        })
     }
 
     fn nodes_panel(&mut self, ui: &mut egui::Ui) {
@@ -2080,7 +2167,9 @@ impl FacetApp {
         if self.browser.open {
             return;
         }
-        let (undo, redo, space, j, k, l, left, right, home, end, b, w, f, one, s) = ctx.input(|i| {
+        let presses = std::mem::take(&mut self.panel_presses);
+        let jog = std::mem::take(&mut self.panel_jog);
+        let (mut undo, mut redo, mut space, j, k, l, mut left, mut right, home, end, mut b, w, f, one, s) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             (
                 cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
@@ -2102,6 +2191,22 @@ impl FacetApp {
         });
         if ctx.input(|i| !i.modifiers.command && i.key_pressed(Key::G)) {
             self.grab_still();
+        }
+        use facet_panels::Button as PB;
+        for p in presses {
+            match p {
+                PB::Undo => undo = true,
+                PB::Redo => redo = true,
+                PB::PlayPause => space = true,
+                PB::NextFrame => right = true,
+                PB::PreviousFrame => left = true,
+                PB::Bypass => b = true,
+                _ => {}
+            }
+        }
+        if jog != 0 {
+            self.transport.speed = 0;
+            self.transport.position = (self.transport.position.floor() + jog as f64).clamp(0.0, (self.frame_count() - 1) as f64);
         }
         if undo {
             if let Some(p) = self.history.undo(&self.project) {
@@ -2207,6 +2312,7 @@ impl eframe::App for FacetApp {
         // Before the undo snapshot: baking is not an edit.
         self.sync_ocio();
         let before = self.project.clone();
+        self.panel_events(&ctx);
         self.handle_keys(&ctx);
         self.advance_playback(&ctx);
         // Dropped files: clips, stills, projects or LUTs.
@@ -2258,6 +2364,7 @@ impl eframe::App for FacetApp {
         }
         self.export_window(&ctx);
         self.queue_window(&ctx);
+        self.panels.window(&ctx);
         self.batch_window(&ctx);
         self.sync_window(&ctx);
         self.tick_queue();
@@ -2328,6 +2435,9 @@ impl FacetApp {
                 }
                 if ui.add_enabled(!self.selected_clips.is_empty(), egui::Button::new(format!("Batch export {} selected…", self.selected_clips.len()))).clicked() {
                     self.batch.open = true;
+                }
+                if ui.button("Control panels…").clicked() {
+                    self.panels.open = true;
                 }
                 if ui.button("Render queue…").clicked() {
                     self.show_queue = true;
