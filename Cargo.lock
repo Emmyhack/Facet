@@ -1081,6 +1081,7 @@ dependencies = [
  "facet_colour",
  "facet_core",
  "facet_gpu",
+ "facet_image",
  "facet_io",
  "facet_scopes",
  "wgpu",

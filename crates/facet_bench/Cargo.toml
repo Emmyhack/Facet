@@ -14,5 +14,6 @@ facet_core.workspace = true
 facet_colour.workspace = true
 facet_gpu.workspace = true
 facet_io.workspace = true
+facet_image.workspace = true
 facet_scopes.workspace = true
 wgpu = "30"

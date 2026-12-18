@@ -2,6 +2,7 @@
 //! reference implementation of every operation. No UI, no GPU, no IO.
 
 pub mod anim;
+pub mod assist;
 pub mod cpu;
 pub mod curve;
 pub mod fmath;

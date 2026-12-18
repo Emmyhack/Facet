@@ -1071,6 +1071,35 @@ impl FacetApp {
         self.status = format!("Matched to {name}: the new layer is editable like any other");
     }
 
+    /// One click neutral starting point: exposure, white balance and
+    /// contrast measured on the ungraded current frame, added as the first
+    /// layer so the rest of the grade builds on it.
+    fn auto_balance(&mut self) {
+        let (Some(clip_id), Some(reader)) = (self.clip, &self.reader) else { return };
+        let Some(frame) = reader.get(self.current_frame()) else {
+            self.status = "The current frame is not decoded yet".into();
+            return;
+        };
+        let k = frame.width.div_ceil(480).max(1);
+        let small = if k > 1 { frame.downscale(k) } else { (*frame).clone() };
+        let Some(clip) = self.project.clip(clip_id).cloned() else { return };
+        let input = self.input_stage(&clip);
+        let px = crate::clip_strip::working_pixels(&small, &input, &Grade::default(), self.clip_geometry(&clip).as_ref());
+        let b = facet_core::assist::analyse(&px);
+        let mut layer = facet_core::assist::balance_layer(&b);
+        layer.id = self.project.alloc_id();
+        let id = layer.id;
+        self.project.grade_mut(clip_id).layers.insert(0, layer);
+        self.edit_group = false;
+        self.selected_layer = Some(id);
+        self.status = format!(
+            "Auto balance: {:+.2} stops, contrast {:.2}, white balance from {}. The first layer is editable like any other.",
+            b.exposure,
+            b.contrast,
+            if b.from_neutrals { "neutral surfaces" } else { "the whole frame" }
+        );
+    }
+
     fn import_lut(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).pick_file() else { return };
         let lut = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lut::parse_cube(&t).map_err(|e| e.to_string())) {
@@ -2192,6 +2221,9 @@ impl FacetApp {
                     self.add_layer(vec![Operation::Primaries(Primaries::default())]);
                 }
                 let others: Vec<(ClipId, String)> = self.project.clips.iter().filter(|c| c.id != clip_id).map(|c| (c.id, c.path.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect();
+                if ui.button("Auto balance").on_hover_text("Adds a first layer with a neutral starting point: exposure, white balance and contrast from the current frame").clicked() {
+                    self.auto_balance();
+                }
                 let mut chosen = None;
                 ui.menu_button("Match", |ui| {
                     ui.label(egui::RichText::new("Adds an editable layer matching exposure, balance, contrast, saturation and skin").small().weak());
