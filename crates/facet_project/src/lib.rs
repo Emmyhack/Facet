@@ -5,6 +5,7 @@
 //! projects keep opening. This is also the format Prism reads (v0.3).
 
 mod history;
+pub mod link;
 pub use history::History;
 
 use facet_colour::{InputTransform, OutputTransform};
@@ -72,6 +73,9 @@ pub struct Clip {
     /// `input_transform` while the config is loaded).
     #[serde(default)]
     pub ocio_space: Option<String>,
+    /// Host timeline clips (Prism) that use this source.
+    #[serde(default)]
+    pub host_clips: Vec<link::HostClip>,
 }
 
 /// How a camera RAW file is developed before grading.
@@ -221,7 +225,7 @@ impl Project {
 
     pub fn add_clip(&mut self, path: PathBuf, input_transform: InputTransform, metadata: ClipMetadata) -> ClipId {
         let id = self.alloc_id();
-        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None });
+        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None, host_clips: Vec::new() });
         self.grades.insert(id, Grade::default());
         id
     }
@@ -287,6 +291,44 @@ impl Project {
     /// with keyframes resolved.
     pub fn effective_grade(&self, clip: ClipId, frame: u64) -> Grade {
         self.combined_grade(clip).at(frame)
+    }
+
+    /// Take in a host timeline: one clip per source file (found by path or
+    /// added with `probe`'s transform and metadata), each remembering the
+    /// host clips that use it; clips sent by the host are ordered by where
+    /// they first appear on its timeline. Returns the clips added.
+    pub fn apply_timeline(&mut self, t: &link::TimelineFile, probe: impl Fn(&std::path::Path) -> Option<(InputTransform, ClipMetadata)>) -> Vec<ClipId> {
+        let mut added = Vec::new();
+        for c in &mut self.clips {
+            c.host_clips.retain(|h| h.source != t.source);
+        }
+        for tc in &t.clips {
+            let id = match self.clips.iter().find(|c| c.path == tc.media) {
+                Some(c) => c.id,
+                None => {
+                    let Some((input, meta)) = probe(&tc.media) else { continue };
+                    let id = self.add_clip(tc.media.clone(), input, meta);
+                    added.push(id);
+                    id
+                }
+            };
+            if let Some(c) = self.clip_mut(id) {
+                c.host_clips.push(link::HostClip { source: t.source.clone(), id: tc.id.clone(), source_start: tc.source_start, source_duration: tc.source_duration, timeline_start: tc.timeline_start });
+            }
+        }
+        let first = |c: &Clip| c.host_clips.iter().map(|h| h.timeline_start.seconds()).fold(f64::INFINITY, f64::min);
+        self.clips.sort_by(|a, b| first(a).total_cmp(&first(b)));
+        if self.name == "Untitled" {
+            self.name = t.sequence.clone();
+        }
+        added
+    }
+
+    /// The Facet clip graded for a source file, if any.
+    pub fn clip_for_media(&self, media: &std::path::Path) -> Option<&Clip> {
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let want = canon(media);
+        self.clips.iter().find(|c| c.path == media).or_else(|| self.clips.iter().find(|c| canon(&c.path) == want))
     }
 
     pub fn to_json(&self) -> Result<String, ProjectError> {
@@ -380,6 +422,41 @@ fn migrate_1_to_2(mut v: serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_timeline_round_trip() {
+        use crate::link::*;
+        let t = |v: i64| Time { value: v, timescale: 24 };
+        let tl = TimelineFile {
+            version: TIMELINE_VERSION,
+            source: "prism".into(),
+            sequence: "Edit".into(),
+            project: PathBuf::from("/tmp/edit.facet"),
+            clips: vec![
+                TimelineClip { id: "c2".into(), media: PathBuf::from("/m/b.mov"), source_start: t(48), source_duration: t(24), timeline_start: t(0) },
+                TimelineClip { id: "c1".into(), media: PathBuf::from("/m/a.mov"), source_start: t(0), source_duration: t(24), timeline_start: t(24) },
+                TimelineClip { id: "c3".into(), media: PathBuf::from("/m/b.mov"), source_start: t(0), source_duration: t(12), timeline_start: t(48) },
+                TimelineClip { id: "x".into(), media: PathBuf::from("/m/missing.mov"), source_start: t(0), source_duration: t(1), timeline_start: t(60) },
+            ],
+        };
+        let probe = |p: &std::path::Path| (!p.ends_with("missing.mov")).then(|| (InputTransform::Rec709, ClipMetadata { fps_num: 24, fps_den: 1, ..Default::default() }));
+        let mut p = Project::default();
+        let added = p.apply_timeline(&tl, probe);
+        // One clip per source, ordered by first timeline use; unreadable media skipped.
+        assert_eq!(added.len(), 2);
+        assert_eq!(p.clips.iter().map(|c| c.path.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["/m/b.mov", "/m/a.mov"]);
+        assert_eq!(p.clips[0].host_clips.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["c2", "c3"]);
+        assert_eq!(p.name, "Edit");
+        // Sending the timeline again replaces the host clips, adds nothing.
+        let again = p.apply_timeline(&tl, probe);
+        assert!(again.is_empty() && p.clips[0].host_clips.len() == 2);
+        assert_eq!(t(48).frame(24, 1), 48);
+        assert_eq!(Time { value: 1001, timescale: 30000 }.frame(30000, 1001), 1);
+        assert!(TimelineFile::is_timeline(std::path::Path::new("/x/edit.facet-timeline.json")));
+        // Saved projects keep the links.
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back.clips[0].host_clips, p.clips[0].host_clips);
+    }
     use facet_core::grade::{Layer, Operation, Primaries};
 
     fn sample() -> Project {
