@@ -99,6 +99,83 @@ pub struct EffectSpec {
     /// Run on the graded, display encoded picture instead of the source.
     #[serde(default)]
     pub after: bool,
+    /// Keyframes of numeric parameters (one track per component).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<EffectTrack>,
+}
+
+/// Keyframes of one component of a numeric effect parameter. Choice,
+/// boolean, integer and text parameters do not animate.
+/// TODO: hold keys for integer and choice parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectTrack {
+    pub param: String,
+    #[serde(default)]
+    pub component: usize,
+    /// Sorted by frame.
+    pub keys: Vec<facet_core::grade::Key>,
+}
+
+impl EffectSpec {
+    /// Whether any parameter changes over the clip.
+    pub fn is_animated(&self) -> bool {
+        self.tracks.iter().any(|t| t.keys.len() > 1)
+    }
+
+    /// Whether `param` has keyframes.
+    pub fn is_keyed(&self, param: &str) -> bool {
+        self.tracks.iter().any(|t| t.param == param && !t.keys.is_empty())
+    }
+
+    /// Whether `param` has a key at `frame`.
+    pub fn has_key(&self, param: &str, frame: u64) -> bool {
+        self.tracks.iter().any(|t| t.param == param && t.keys.iter().any(|k| k.frame == frame))
+    }
+
+    /// The spec with keyframed parameters resolved at `frame` (no tracks).
+    pub fn at(&self, frame: u64) -> EffectSpec {
+        let mut out = EffectSpec { tracks: Vec::new(), ..self.clone() };
+        for t in &self.tracks {
+            if let (Some(v), Some(EffectParam::Numbers(n))) = (facet_core::anim::track_value(&t.keys, frame), out.params.get_mut(&t.param)) {
+                if let Some(slot) = n.get_mut(t.component) {
+                    *slot = f64::from(v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Key every component of a numeric parameter at `frame` with `value`
+    /// (the parameter's static value becomes it too, so it is always set).
+    pub fn set_key(&mut self, param: &str, value: &[f64], frame: u64) {
+        self.params.insert(param.to_string(), EffectParam::Numbers(value.to_vec()));
+        for (component, v) in value.iter().enumerate() {
+            let i = match self.tracks.iter().position(|t| t.param == param && t.component == component) {
+                Some(i) => i,
+                None => {
+                    self.tracks.push(EffectTrack { param: param.to_string(), component, keys: Vec::new() });
+                    self.tracks.len() - 1
+                }
+            };
+            facet_core::anim::set_key(&mut self.tracks[i].keys, frame, *v as f32, Default::default());
+        }
+    }
+
+    /// Remove `param`'s keys at `frame`; tracks left empty go.
+    pub fn remove_key(&mut self, param: &str, frame: u64) {
+        for t in self.tracks.iter_mut().filter(|t| t.param == param) {
+            t.keys.retain(|k| k.frame != frame);
+        }
+        self.tracks.retain(|t| !t.keys.is_empty());
+    }
+
+    /// Forget `param`'s keyframes, keeping its value at `frame`.
+    pub fn clear_keys(&mut self, param: &str, frame: u64) {
+        if let Some(v) = self.at(frame).params.get(param).cloned() {
+            self.params.insert(param.to_string(), v);
+        }
+        self.tracks.retain(|t| t.param != param);
+    }
 }
 
 fn yes() -> bool {
@@ -457,6 +534,43 @@ fn migrate_1_to_2(mut v: serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_parameters_animate() {
+        let mut e = EffectSpec { plugin: "p".into(), bundle: PathBuf::new(), label: "Glow".into(), enabled: true, params: BTreeMap::new(), after: true, tracks: Vec::new() };
+        e.params.insert("mode".into(), EffectParam::Ints(vec![2]));
+        assert!(!e.is_keyed("tint") && e.at(5) == e);
+        e.set_key("tint", &[0.0, 1.0, 0.5], 10);
+        e.set_key("tint", &[1.0, 1.0, 0.5], 20);
+        assert!(e.is_animated() && e.is_keyed("tint") && e.has_key("tint", 20) && !e.has_key("tint", 15));
+        let num = |e: &EffectSpec, f: u64| match e.at(f).params.get("tint") {
+            Some(EffectParam::Numbers(n)) => n.clone(),
+            _ => panic!(),
+        };
+        // Held before the first key and after the last; linear between.
+        assert_eq!(num(&e, 0), vec![0.0, 1.0, 0.5]);
+        assert_eq!(num(&e, 15), vec![0.5, 1.0, 0.5]);
+        assert_eq!(num(&e, 99), vec![1.0, 1.0, 0.5]);
+        assert!(e.at(15).tracks.is_empty() && e.at(15).params["mode"] == EffectParam::Ints(vec![2]));
+        // Re-keying a frame replaces it; removing keys drops empty tracks.
+        e.set_key("tint", &[0.4, 1.0, 0.5], 20);
+        assert_eq!(num(&e, 20)[0], 0.4f32 as f64);
+        e.remove_key("tint", 10);
+        assert!(!e.is_animated() && e.is_keyed("tint"));
+        e.remove_key("tint", 20);
+        assert!(e.tracks.is_empty());
+        // Clearing keeps the value at the frame.
+        e.set_key("tint", &[0.0, 0.0, 0.0], 0);
+        e.set_key("tint", &[1.0, 1.0, 1.0], 10);
+        e.clear_keys("tint", 5);
+        assert!(e.tracks.is_empty() && e.params["tint"] == EffectParam::Numbers(vec![0.5, 0.5, 0.5]));
+        // Saved projects round trip, and old ones (no tracks) load.
+        e.set_key("tint", &[0.2, 0.2, 0.2], 3);
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<EffectSpec>(&json).unwrap(), e);
+        let old: EffectSpec = serde_json::from_str(r#"{"plugin":"p","bundle":"","label":"x"}"#).unwrap();
+        assert!(old.tracks.is_empty() && old.enabled && !old.after);
+    }
 
     #[test]
     fn host_timeline_round_trip() {

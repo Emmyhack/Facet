@@ -63,7 +63,7 @@ fn frames_run_through_a_clips_effects() {
     spec.enabled = false;
     assert!(fx.apply(1, std::slice::from_ref(&spec), &frame, 0.0).is_none());
     // A missing plugin is an error that names the effect.
-    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false };
+    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new() };
     assert!(fx.apply(2, &[missing], &frame, 0.0).unwrap().unwrap_err().contains("Gone"));
     // After the grade: skipped by `apply`, run by `apply_after` on RGBA.
     let mut after = Effects::spec(&plugin);
@@ -74,5 +74,14 @@ fn frames_run_through_a_clips_effects() {
     let out = fx.apply_after(3, &both, &graded, w, h, 0.0).unwrap().unwrap();
     assert!(out.chunks_exact(4).zip(graded.chunks_exact(4)).all(|(o, g)| (0..3).all(|c| (o[c] - g[c] * 2.0).abs() < 1e-6)));
     assert!(fx.apply_after(3, &both[..1], &graded, w, h, 0.0).is_none());
+    // Keyframed gain: 1 at frame 0, 3 at frame 10; time is the clip frame.
+    let mut anim = Effects::spec(&plugin);
+    anim.set_key("gain", &[1.0], 0);
+    anim.set_key("gain", &[3.0], 10);
+    for (t, g) in [(0.0, 1.0f32), (5.0, 2.0), (10.0, 3.0), (40.0, 3.0)] {
+        let out = fx.apply(4, std::slice::from_ref(&anim), &frame, t).unwrap().unwrap();
+        let (a, b) = (frame.signal_at(1, 1), out.signal_at(1, 1));
+        assert!((b[0] - a[0] * g).abs() < 1e-5, "frame {t}: {a:?} {b:?}");
+    }
     std::fs::remove_dir_all(dir).ok();
 }

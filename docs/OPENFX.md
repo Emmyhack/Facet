@@ -56,4 +56,11 @@ feature (`Renderer` runs them before upload and after readback; around
 `render_cpu`, call `apply_effects` and `apply_effects_after`). Built without it, `Renderer` refuses a clip with enabled
 effects (`RenderError::NeedsOfx`) rather than render a different picture.
 
-TODOs: animated parameters, GPU render suites.
+Numeric parameters (doubles and colours) can be keyframed: ◆ beside a
+parameter keys the current frame, right click clears its keyframes, and
+editing a keyed parameter (or any parameter with Auto key on) sets a key.
+Keys interpolate linearly and are held before the first and after the last.
+Choice, boolean, integer and text parameters do not animate.
+
+TODOs: hold keys for integer and choice parameters, easing for effect
+keys, GPU render suites.

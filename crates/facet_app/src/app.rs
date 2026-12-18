@@ -884,6 +884,7 @@ impl FacetApp {
     }
 
     fn effects_ui(&mut self, ui: &mut egui::Ui, clip_id: ClipId) {
+        let (frame, auto_key) = (self.current_frame(), self.auto_key);
         use facet_ofx::{ParamKind, ParamValue};
         egui::CollapsingHeader::new("Effects (OpenFX)").id_salt("ofx").show(ui, |ui| {
             ui.label(egui::RichText::new("Plugins run on the source picture before the grade, or on the graded picture after it.").small().weak());
@@ -946,9 +947,12 @@ impl FacetApp {
                     ui.label(egui::RichText::new(format!("Plugin {} is not installed", spec.plugin)).small().weak());
                     continue;
                 };
+                let shown = spec.at(frame);
                 for info in &plugin.params {
-                    let current = spec.params.get(&info.name).map(crate::effects::to_ofx).unwrap_or_else(|| info.default.clone());
+                    // The value shown is the one at this frame (keyframes resolved).
+                    let current = shown.params.get(&info.name).map(crate::effects::to_ofx).unwrap_or_else(|| info.default.clone());
                     let mut next = current.clone();
+                    let mut key: Option<bool> = None;
                     ui.horizontal(|ui| {
                         ui.label(&info.label).on_hover_text(&info.hint);
                         match (info.kind, &mut next) {
@@ -994,9 +998,28 @@ impl FacetApp {
                         if ui.small_button("↺").on_hover_text("Default").clicked() {
                             next = info.default.clone();
                         }
+                        if let ParamValue::Numbers(_) = current {
+                            let keyed = spec.is_keyed(&info.name);
+                            let here = spec.has_key(&info.name, frame);
+                            let glyph = egui::RichText::new(if here { "◆" } else { "◇" }).color(if keyed { ui.visuals().selection.bg_fill } else { ui.visuals().weak_text_color() });
+                            let r = ui.add(egui::Button::new(glyph).small().frame(false)).on_hover_text(if here { "Remove the key at this frame (right click: clear keyframes)" } else { "Key this frame (right click: clear keyframes)" });
+                            if r.clicked() {
+                                key = Some(!here);
+                            }
+                            if r.secondary_clicked() && keyed {
+                                spec.clear_keys(&info.name, frame);
+                            }
+                        }
                     });
-                    if next != current {
-                        spec.params.insert(info.name.clone(), crate::effects::from_ofx(&next));
+                    match (key, &next) {
+                        (Some(true), ParamValue::Numbers(v)) => spec.set_key(&info.name, v, frame),
+                        (Some(false), _) => spec.remove_key(&info.name, frame),
+                        _ if next == current => {}
+                        // An animated parameter (or any, with Auto key) keys its edits.
+                        (_, ParamValue::Numbers(v)) if spec.is_keyed(&info.name) || auto_key => spec.set_key(&info.name, v, frame),
+                        _ => {
+                            spec.params.insert(info.name.clone(), crate::effects::from_ofx(&next));
+                        }
                     }
                 }
             }
