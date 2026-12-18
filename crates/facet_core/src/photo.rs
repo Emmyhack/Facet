@@ -48,6 +48,22 @@ impl PreparedPhoto {
         }
     }
 
+    /// Grain for a picture rendered at `scale` of the source's size (a
+    /// proxy: rendered width / source width). Cells keep their size in
+    /// source pixels; cells smaller than a rendered pixel average out, as
+    /// the full size grain does when it is scaled down, so the strength
+    /// drops with their area's square root (their width).
+    pub fn set_pixel_scale(&mut self, scale: f32) {
+        if !(scale > 0.0) || scale == 1.0 {
+            return;
+        }
+        // Cell widths in rendered pixels before and after; relative, so
+        // scales compose (a proxy's downscaled preview).
+        let (before, after) = (1.0 / self.p[12], scale / self.p[12]);
+        self.p[12] /= scale;
+        self.p[11] *= after.min(1.0) / before.min(1.0);
+    }
+
     pub fn apply(&self, x: Rgb, env: &PixelEnv) -> Rgb {
         let p = &self.p;
         let w = self.luma;
@@ -212,6 +228,35 @@ mod tests {
         }
         assert!((sum / 4096.0).abs() < 0.05);
         assert!(differs > 4000);
+    }
+
+    #[test]
+    fn proxy_grain_keeps_its_size_in_source_pixels() {
+        let grain = |size: f32, scale: f32| {
+            let mut p = PreparedPhoto::new(&PhotoControls { grain: 0.8, grain_size: size, ..Default::default() });
+            p.set_pixel_scale(scale);
+            p
+        };
+        let at = |p: &PreparedPhoto, x: u32, y: u32, w: u32, h: u32| p.apply([0.4; 3], &PixelEnv { mattes: None, x, y, width: w, height: h, frame: 5, src: [0.4; 3], pyramid: None })[0] - 0.4;
+        // A half size proxy of 2 pixel grain: each proxy pixel shows the
+        // grain at its centre in source pixels (grey 0.4 has luma 0.4).
+        let proxy = grain(2.0, 0.5);
+        for (x, y) in [(0u32, 0u32), (17, 40), (300, 211), (1000, 500)] {
+            let (sx, sy) = ((x as f32 + 0.5) / 0.5, (y as f32 + 0.5) / 0.5);
+            let want = 0.8 * 0.05 * value_noise(sx * 0.5, sy * 0.5, 5) * (0.3 + 2.8 * 0.4 * 0.6);
+            let got = at(&proxy, x, y, 1024, 512);
+            assert!((got - want).abs() < 1e-5, "{x},{y}: {got} vs {want}");
+        }
+        // Cells smaller than a proxy pixel average out: a quarter size proxy
+        // of size 1 grain is a quarter as strong; scale 1 changes nothing.
+        assert!((grain(1.0, 0.25).p[11] - 0.8 * 0.25).abs() < 1e-6);
+        assert_eq!(grain(3.0, 1.0).p, PreparedPhoto::new(&PhotoControls { grain: 0.8, grain_size: 3.0, ..Default::default() }).p);
+        assert_eq!(grain(4.0, 0.5).p[11], 0.8, "2 pixel cells on the proxy keep their strength");
+        // Scales compose: half of a half is a quarter.
+        let mut twice = grain(1.0, 0.5);
+        twice.set_pixel_scale(0.5);
+        let once = grain(1.0, 0.25);
+        assert!(twice.p.iter().zip(&once.p).all(|(a, b)| (a - b).abs() < 1e-6), "{:?} {:?}", twice.p, once.p);
     }
 
     #[test]

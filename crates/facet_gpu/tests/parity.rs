@@ -91,8 +91,14 @@ fn run_stage(grade: &Grade, input: facet_colour::InputStage, output: OutputTrans
 }
 
 fn run_with_mattes(grade: &Grade, input: facet_colour::InputStage, output: OutputTransform, frame: &Frame, working: bool, mattes: Option<&facet_core::matte::Mattes>) -> Option<Result> {
+    run_scaled(grade, input, output, frame, working, mattes, 1.0)
+}
+
+/// As [`run_with_mattes`], rendered as a proxy at `pixel_scale` of the source size.
+fn run_scaled(grade: &Grade, input: facet_colour::InputStage, output: OutputTransform, frame: &Frame, working: bool, mattes: Option<&facet_core::matte::Mattes>, pixel_scale: f32) -> Option<Result> {
     let ctx = ctx()?;
-    let cpu = Pipeline::with_input(input, grade, output);
+    let mut cpu = Pipeline::with_input(input, grade, output);
+    cpu.grade.set_pixel_scale(pixel_scale);
     let mut eng = GradeEngine::new(ctx);
     eng.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
     eng.set_mattes(mattes);
@@ -533,6 +539,9 @@ fn photo_controls_and_pyramid() {
     let frame = test_frame(21);
     let tone = PhotoControls { highlights: -0.8, shadows: 0.6, whites: 0.3, blacks: -0.4, vibrance: 0.7, vignette: -0.6, vignette_midpoint: 0.3, vignette_feather: 0.6, grain: 0.5, grain_size: 1.7, ..Default::default() };
     assert_parity("photo tone/vibrance/vignette/grain", run(&single(Operation::Photo(tone)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
+    for scale in [0.5, 0.25] {
+        assert_parity(&format!("photo grain on a {scale} proxy"), run_scaled(&single(Operation::Photo(tone)), InputTransform::Rec709.prepare(), OutputTransform::Rec709, &frame, true, None, scale));
+    }
     for (name, c) in [
         ("photo clarity", PhotoControls { clarity: 0.9, ..Default::default() }),
         ("photo texture", PhotoControls { texture: -0.7, ..Default::default() }),

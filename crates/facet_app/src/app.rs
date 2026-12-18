@@ -35,6 +35,8 @@ struct Preview {
     engine: GradeEngine,
     source: GpuSource,
     tex: Option<(egui::TextureId, wgpu::Texture)>,
+    /// Preview width / full width: grain is scaled to match the full render.
+    scale: f32,
 }
 
 /// Point an egui texture slot at a wgpu texture, (re)registering when needed.
@@ -140,6 +142,9 @@ pub struct FacetApp {
     show_queue: bool,
     /// Play proxies where a clip has one (exports always use the source).
     use_proxies: bool,
+    /// Rendered width / source width of the clip in the viewer (below 1 on
+    /// a proxy): pixel sized effects such as grain are scaled by it.
+    pixel_scale: f32,
     /// What a click in the viewer does (the qualifier eyedropper).
     pick: Pick,
     /// Edits to unkeyed parameters start keyframe tracks.
@@ -291,6 +296,7 @@ impl FacetApp {
             source: None,
             uploaded: None,
             last_program: None,
+            pixel_scale: 1.0,
             still: None,
             preview: None,
             show_preview: false,
@@ -1289,8 +1295,8 @@ impl FacetApp {
         if let Some(note) = self.still.as_ref().and_then(|s| s.icc_note.clone()) {
             self.status = format!("Embedded profile not used ({note}); choose the input transform manually");
         }
-        // A proxy keeps its source's frame numbering and signal, at a smaller size.
-        // TODO: grain is sized in source pixels, so it looks coarser on a proxy (exports are right).
+        // A proxy keeps its source's frame numbering and signal, at a smaller
+        // size: grain is scaled to keep its size in source pixels.
         let proxy = clip.proxy.as_ref().filter(|p| self.use_proxies && p.exists());
         let path = proxy.unwrap_or(&clip.path);
         // The cache keys frames by source: proxy frames must not pass for the source's.
@@ -1301,6 +1307,11 @@ impl FacetApp {
                 let keep = self.status.starts_with("Embedded profile not used");
                 if !keep {
                     self.status = format!("{}  {}x{}  {:.3} fps  {} frames  {}", clip.path.file_name().unwrap_or_default().to_string_lossy(), i.width, i.height, i.fps(), i.frame_count, i.codec);
+                }
+                let scale = if proxy.is_some() && clip.metadata.width > 0 { (i.width as f32 / clip.metadata.width as f32).min(1.0) } else { 1.0 };
+                if scale != self.pixel_scale {
+                    self.pixel_scale = scale;
+                    self.last_program = None;
                 }
                 self.reader = Some(r);
             }
@@ -2173,8 +2184,10 @@ impl FacetApp {
                 self.preview = (self.still.is_some() && pixels > PREVIEW_PIXELS).then(|| {
                     let k = ((pixels as f64 / PREVIEW_PIXELS as f64).sqrt().ceil() as u32).max(2);
                     let engine = GradeEngine::new(self.gpu.clone());
-                    let source = engine.upload(&frame.downscale(k), None);
-                    Preview { engine, source, tex: None }
+                    let small = frame.downscale(k);
+                    let scale = small.width as f32 / frame.width as f32;
+                    let source = engine.upload(&small, None);
+                    Preview { engine, source, tex: None, scale }
                 });
                 // Rebuild the program so a new preview engine gets it too.
                 if self.preview.is_some() {
@@ -2196,10 +2209,13 @@ impl FacetApp {
         }
         let key = (clip_id, shown, clip.input_transform, self.project.output_transform, clip.raw);
         if self.last_program.as_ref() != Some(&key) {
-            let cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
+            let mut cpu = Pipeline::with_input(self.input_stage(clip), &key.1, key.3);
+            cpu.grade.set_pixel_scale(self.pixel_scale);
             let program = Program::new(&cpu.input, &cpu.grade, &cpu.output);
             if let Some(p) = &mut self.preview {
-                p.engine.set_program(program.clone());
+                let mut small = cpu.grade.clone();
+                small.set_pixel_scale(p.scale);
+                p.engine.set_program(Program::new(&cpu.input, &small, &cpu.output));
             }
             self.engine.set_program(program);
             self.last_program = Some(key);

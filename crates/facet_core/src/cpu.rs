@@ -19,6 +19,18 @@ pub struct PreparedGrade {
     pub layers: Vec<PreparedLayer>,
 }
 
+impl PreparedGrade {
+    /// Size pixel based effects (grain) for a picture rendered at `scale`
+    /// of the source's size, such as a proxy, so it looks as the source does.
+    pub fn set_pixel_scale(&mut self, scale: f32) {
+        for op in self.layers.iter_mut().flat_map(|l| l.ops.iter_mut()) {
+            if let PreparedOp::Photo(p) = op {
+                p.set_pixel_scale(scale);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedLayer {
     pub opacity: f32,
