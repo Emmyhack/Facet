@@ -12,3 +12,10 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# CoreML (Neural Engine / GPU), when the loaded runtime has it; CPU otherwise.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"] }
+
+[dev-dependencies]
+facet_image.workspace = true

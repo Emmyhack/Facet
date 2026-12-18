@@ -398,39 +398,69 @@ fn main() {
     println!("    (one 1080p frame in cache: {:.1} MB; cache holds {} frames)", frame_bytes as f64 / 1e6, cache_budget / frame_bytes);
 
     // ---- smart masks ------------------------------------------------------------
-    // Per frame, as in playback and export: the model input from the decoded
-    // frame, every installed model, the mattes uploaded, the grade rendered.
-    let smart_frame = |models: &mut facet_ml::SmartModels, eng: &mut GradeEngine, src: &facet_gpu::GpuSource, f: &facet_core::frame::Frame| {
-        let m = models.frame_mattes(f, &InputTransform::Rec709.prepare(), None).unwrap();
-        eng.set_mattes(Some(&m));
-        eng.render(src, &ViewOptions::default());
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    // Per frame, as in playback and export: frames go through the matte
+    // pipeline (model input, then the models, on worker threads) two ahead,
+    // and each frame renders with its mattes when they arrive.
+    let smart_grade = |kinds: &[facet_core::matte::SmartKind]| {
+        let mut g = three_layer_grade(0.0);
+        g.layers[0].mask = Mask {
+            enabled: true,
+            components: kinds.iter().map(|k| MaskComponent { source: MaskSource::Smart(SmartMask { kind: *k, ..Default::default() }), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        g
     };
-    let mut smart_grade = three_layer_grade(0.0);
-    smart_grade.layers[0].mask = Mask {
-        enabled: true,
-        components: vec![MaskComponent { source: MaskSource::Smart(SmartMask { kind: facet_core::matte::SmartKind::Subject, ..Default::default() }), ..Default::default() }],
-        ..Default::default()
-    };
-    let time_smart = |models: &mut facet_ml::SmartModels| {
+    // A grade with smart masks of `kinds`: only their models run.
+    let time_smart = |models: facet_ml::SmartModels, kinds: &[facet_core::matte::SmartKind]| {
+        let grade = smart_grade(kinds);
+        let needs = grade.smart_needs();
         let mut eng = GradeEngine::new(ctx.clone());
-        eng.set_program(program(&smart_grade));
+        eng.set_program(program(&grade));
         let src = eng.upload(&frames[0], None);
-        smart_frame(models, &mut eng, &src, &frames[0]);
-        let t = Instant::now();
+        let mut pipe = facet_ml::pipeline::MattePipeline::new(Arc::new(Mutex::new(models)));
+        let shared: Vec<Arc<facet_core::frame::Frame>> = frames.iter().map(|f| Arc::new(f.clone())).collect();
+        let job = |i: usize| facet_ml::pipeline::Job { id: i as u64, frame: shared[i % shared.len()].clone(), input: InputTransform::Rec709.prepare(), geometry: None, needs };
+        // Warm up: CoreML compiles on first use and takes a few frames to
+        // settle; playback is judged on the steady state.
+        for i in 0..5 {
+            pipe.submit(job(i));
+            pipe.recv();
+        }
         let n = 30;
-        for i in 0..n {
-            smart_frame(models, &mut eng, &src, &frames[i % frames.len()]);
+        let t = Instant::now();
+        let mut next = 0;
+        for _ in 0..2 {
+            pipe.submit(job(next));
+            next += 1;
+        }
+        for _ in 0..n {
+            let (_, m) = pipe.recv().unwrap();
+            if next < n {
+                pipe.submit(job(next));
+                next += 1;
+            }
+            eng.set_mattes(Some(&m.unwrap()));
+            eng.render(&src, &ViewOptions::default());
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         n as f64 / t.elapsed().as_secs_f64()
     };
     match facet_ml::Runtime::shared() {
         Err(e) => println!("  smart masks: not measured ({e})"),
         Ok(rt) => {
-            let mut installed = facet_ml::SmartModels::load(rt, &facet_ml::model_dirs());
+            let installed = facet_ml::SmartModels::load(rt, &facet_ml::model_dirs());
             if installed.any() {
-                let fps = time_smart(&mut installed);
-                r.add("Smart masks 1080p (installed models)", format!("{fps:.1} fps"), ">= 10 fps", fps >= 10.0);
+                use facet_core::matte::SmartKind;
+                for kind in [SmartKind::Subject, SmartKind::Face, SmartKind::Sky] {
+                    if installed.available(kind) {
+                        let fps = time_smart(facet_ml::SmartModels::load(rt, &facet_ml::model_dirs()), &[kind]);
+                        r.add(&format!("Smart mask 1080p: {}", kind.label().to_lowercase()), format!("{fps:.1} fps"), ">= 10 fps", fps >= 10.0);
+                    }
+                }
+                let all: Vec<SmartKind> = [SmartKind::Subject, SmartKind::Face, SmartKind::Sky].into_iter().filter(|k| installed.available(*k)).collect();
+                if all.len() > 1 {
+                    println!("    (all {} kinds in one grade: {:.1} fps)", all.len(), time_smart(facet_ml::SmartModels::load(rt, &facet_ml::model_dirs()), &all));
+                }
                 for d in installed.describe() {
                     println!("    {d}");
                 }
@@ -441,7 +471,7 @@ fn main() {
             // Facet itself adds.
             let dir = media_dir().join("test_models");
             facet_ml::testutil::install_test_model(&dir, "subject", 320, [8.0, 0.0, -8.0], 0.0).unwrap();
-            let fps = time_smart(&mut facet_ml::SmartModels::load(rt, &[dir]));
+            let fps = time_smart(facet_ml::SmartModels::load(rt, &[dir]), &[facet_core::matte::SmartKind::Subject]);
             println!("    smart mask pipeline without model cost (1x1 conv test model at 320): {fps:.1} fps");
         }
     }

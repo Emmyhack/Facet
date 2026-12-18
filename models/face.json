@@ -1,0 +1,11 @@
+{
+  "type": "yunet",
+  "model": "face_detection_yunet_2023mar.onnx",
+  "name": "YuNet face detector (OpenCV Zoo)",
+  "license": "MIT",
+  "width": 640,
+  "height": 640,
+  "bgr": true,
+  "scale": 255,
+  "score_threshold": 0.6
+}

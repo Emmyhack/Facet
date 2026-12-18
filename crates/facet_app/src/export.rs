@@ -216,7 +216,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
 /// The frame's smart mask mattes, when the grade uses them.
 fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame) {
     let mattes = match &req.smart {
-        Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref()).ok(),
+        Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref(), req.grade.smart_needs()).ok(),
         _ => None,
     };
     engine.set_mattes(mattes.as_ref());

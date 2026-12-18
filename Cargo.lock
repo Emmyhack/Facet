@@ -1167,6 +1167,7 @@ version = "0.1.0"
 dependencies = [
  "facet_colour",
  "facet_core",
+ "facet_image",
  "ort",
  "serde",
  "serde_json",

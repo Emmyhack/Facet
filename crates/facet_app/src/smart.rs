@@ -1,30 +1,40 @@
 //! Smart masks in the app: the models load in the background at start; a
-//! frame whose grade uses a smart mask gets its mattes from them (cached
-//! per clip and frame). Without the runtime or any model, smart masks are
-//! not offered and the app works as before.
+//! frame whose grade uses a smart mask gets its mattes from them. Without the
+//! runtime or any model, smart masks are not offered and the app works as
+//! before.
 //!
-//! TODO: the viewer runs the models on the UI thread when a frame changes;
-//! with heavy models, playback would be smoother computing mattes ahead on
-//! the decode thread. Kept synchronous (simpler) until a real model is chosen
-//! and its cost is known.
+//! The viewer never waits for the models (tens of ms each): a frame's
+//! mattes are computed on worker threads ([`facet_ml::pipeline`]) while the
+//! viewer shows the newest mattes it has. During playback the masks can
+//! lag the picture by a frame or two. Frames requested while the models are
+//! busy are skipped; the frame the viewer stops on always gets its own
+//! mattes. Export computes each frame's mattes before rendering it, so
+//! exports are exact.
 
 use crate::clip_strip::ClipGeometry;
 use facet_colour::InputStage;
 use facet_core::frame::Frame;
 use facet_core::matte::{Mattes, SmartKind};
+use facet_ml::pipeline::{Job, MattePipeline};
 use facet_ml::SmartModels;
 use std::sync::{Arc, Mutex};
 
 pub type Models = Arc<Mutex<SmartModels>>;
 
-type Key = (u64, u64, Option<ClipGeometry>, InputStage);
+type Key = (u64, u64, Option<ClipGeometry>, InputStage, [bool; facet_core::matte::LAYERS]);
 
 #[derive(Default)]
 pub struct SmartState {
     /// Set once the background load finishes.
     loaded: Arc<Mutex<Option<(Models, Option<String>)>>>,
-    /// (clip, frame, geometry, input) of the cached mattes.
+    /// (clip, frame, geometry, input, needs) of the newest mattes.
     cache: Option<(Key, Arc<Mattes>)>,
+    pipeline: Option<MattePipeline>,
+    /// The job being computed.
+    in_flight: Option<(u64, Key)>,
+    /// The newest request made while busy, sent when the models are free.
+    queued: Option<(Key, Arc<Frame>)>,
+    next_id: u64,
 }
 
 impl SmartState {
@@ -67,21 +77,58 @@ impl SmartState {
         SmartKind::ALL.into_iter().filter(|k| m.available(*k)).collect()
     }
 
-    /// Mattes for a clip's frame, from cache or the models.
-    pub fn mattes(&mut self, clip: u64, index: u64, frame: &Frame, input: &InputStage, geometry: Option<&ClipGeometry>) -> Option<Arc<Mattes>> {
-        let key = (clip, index, geometry.copied(), input.clone());
-        if let Some((k, m)) = &self.cache {
-            if *k == key {
-                return Some(m.clone());
+    /// The mattes to show for a clip's frame: its own when they are ready,
+    /// otherwise the newest there are (None before any), while the frame's
+    /// own are computed. Call every update; see [`SmartState::busy`].
+    pub fn mattes(&mut self, clip: u64, index: u64, frame: &Arc<Frame>, input: &InputStage, geometry: Option<&ClipGeometry>, needs: [bool; facet_core::matte::LAYERS]) -> Option<Arc<Mattes>> {
+        self.poll();
+        let key = (clip, index, geometry.copied(), input.clone(), needs);
+        let ready = matches!(&self.cache, Some((k, _)) if *k == key);
+        let pending = matches!(&self.in_flight, Some((_, k)) if *k == key);
+        if !ready && !pending {
+            if self.in_flight.is_some() {
+                self.queued = Some((key, frame.clone()));
+            } else {
+                self.submit(key, frame.clone());
             }
         }
-        let models = self.models()?;
-        let m = Arc::new(compute(&models, frame, input, geometry).ok()?);
-        self.cache = Some((key, m.clone()));
-        Some(m)
+        self.cache.as_ref().map(|(_, m)| m.clone())
+    }
+
+    /// Whether mattes are being computed (the viewer should keep updating).
+    pub fn busy(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    fn submit(&mut self, key: Key, frame: Arc<Frame>) {
+        let Some(models) = self.models() else { return };
+        let pipe = self.pipeline.get_or_insert_with(|| MattePipeline::new(models));
+        self.next_id += 1;
+        pipe.submit(Job { id: self.next_id, frame, input: key.3.clone(), geometry: key.2, needs: key.4 });
+        self.in_flight = Some((self.next_id, key));
+    }
+
+    /// Take a finished job; start the queued one.
+    fn poll(&mut self) {
+        let Some(pipe) = &mut self.pipeline else { return };
+        while let Some((id, r)) = pipe.try_recv() {
+            if let Some((_, key)) = self.in_flight.take_if(|(want, _)| *want == id) {
+                match r {
+                    Ok(m) => self.cache = Some((key, Arc::new(m))),
+                    Err(e) => eprintln!("smart masks: {e}"),
+                }
+            }
+        }
+        if self.in_flight.is_none() {
+            if let Some((key, frame)) = self.queued.take() {
+                if !matches!(&self.cache, Some((k, _)) if *k == key) {
+                    self.submit(key, frame);
+                }
+            }
+        }
     }
 }
 
-pub fn compute(models: &Models, frame: &Frame, input: &InputStage, geometry: Option<&ClipGeometry>) -> Result<Mattes, String> {
-    models.lock().unwrap().frame_mattes(frame, input, geometry).map_err(|e| e.to_string())
+pub fn compute(models: &Models, frame: &Frame, input: &InputStage, geometry: Option<&ClipGeometry>, needs: [bool; facet_core::matte::LAYERS]) -> Result<Mattes, String> {
+    models.lock().unwrap().frame_mattes_for(frame, input, geometry, needs).map_err(|e| e.to_string())
 }

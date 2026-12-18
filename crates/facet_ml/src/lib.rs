@@ -23,6 +23,8 @@ use ort::value::Tensor;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+pub mod onnx_patch;
+pub mod pipeline;
 pub mod testutil;
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +88,19 @@ pub fn model_dirs() -> Vec<PathBuf> {
     v
 }
 
+/// How a model runs, from its manifest. Measured per model: some run
+/// fastest on the Neural Engine, some on the CPU.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Accel {
+    /// macOS CoreML compute units: "all", "ane" (CPU + Neural Engine),
+    /// "gpu" (CPU + GPU). Absent: the CPU.
+    #[serde(default)]
+    pub coreml: Option<String>,
+    /// "mlprogram" (default) or "neuralnetwork".
+    #[serde(default)]
+    pub coreml_format: Option<String>,
+}
+
 /// A loaded ONNX Runtime.
 pub struct Runtime {
     env: ort::environment::Environment,
@@ -102,6 +117,50 @@ impl Runtime {
         }
     }
 
+    /// Open a model file as an ONNX Runtime session on the CPU (full graph
+    /// optimisation).
+    pub fn session(&self, model: &Path) -> Result<Session, MlError> {
+        self.session_on(model, &Accel::default())
+    }
+
+    /// Open a model file with the acceleration its manifest asks for: on
+    /// macOS, CoreML (compiled models cached) with the CPU for anything
+    /// CoreML cannot run. `FACET_ML_CPU` forces the CPU.
+    pub fn session_on(&self, model: &Path, accel: &Accel) -> Result<Session, MlError> {
+        self.session_with(model, None, accel)
+    }
+
+    /// As [`Runtime::session_on`], from `bytes` (the model, modified) when given.
+    pub fn session_with(&self, model: &Path, bytes: Option<&[u8]>, accel: &Accel) -> Result<Session, MlError> {
+        let bad = |e: String| MlError::Model { path: model.to_path_buf(), msg: e };
+        let mut b = Session::builder(&self.env).map_err(ort_err)?;
+        b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| bad(e.to_string()))?;
+        #[cfg(target_os = "macos")]
+        if accel.coreml.is_some() && std::env::var_os("FACET_ML_CPU").is_none() {
+            use ort::ep::coreml::{ComputeUnits, CoreML, ModelFormat};
+            let units = match accel.coreml.as_deref() {
+                Some("ane") => ComputeUnits::CPUAndNeuralEngine,
+                Some("gpu") => ComputeUnits::CPUAndGPU,
+                _ => ComputeUnits::All,
+            };
+            let format = if accel.coreml_format.as_deref() == Some("neuralnetwork") { ModelFormat::NeuralNetwork } else { ModelFormat::MLProgram };
+            let mut ep = CoreML::default().with_model_format(format).with_compute_units(units);
+            if let Some(cache) = std::env::var_os("HOME").map(|h| Path::new(&h).join("Library/Caches/Facet/coreml")) {
+                if std::fs::create_dir_all(&cache).is_ok() {
+                    ep = ep.with_model_cache_dir(cache.display());
+                }
+            }
+            b = b.with_execution_providers([ep.build()]).map_err(|e| bad(e.to_string()))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = accel;
+        match bytes {
+            Some(bytes) => b.commit_from_memory(bytes),
+            None => b.commit_from_file(model),
+        }
+        .map_err(|e| bad(e.to_string()))
+    }
+
     fn load() -> Result<Runtime, MlError> {
         let candidates = runtime_candidates();
         let Some(path) = candidates.iter().find(|p| p.exists()) else {
@@ -116,6 +175,20 @@ impl Runtime {
 pub struct Manifest {
     /// Model file, relative to the manifest.
     pub model: PathBuf,
+    /// "segmentation" (default): the output is the matte. "yunet": a YuNet
+    /// face detector; each face becomes a soft ellipse.
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    /// Feed channels as B, G, R.
+    #[serde(default)]
+    pub bgr: bool,
+    /// Run the model at `width` x `height` though it was exported with
+    /// another fixed size (fully convolutional models only).
+    #[serde(default)]
+    pub set_input_size: bool,
+    /// Detector: minimum face score (0..1).
+    #[serde(default = "face_score")]
+    pub score_threshold: f32,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -129,7 +202,8 @@ pub struct Manifest {
     pub mean: [f32; 3],
     #[serde(default = "one3")]
     pub std: [f32; 3],
-    /// Input scale before mean/std: 1 for 0..1, 255 for 0..255.
+    /// Input scale before mean/std (which are in scaled units): 1 for 0..1,
+    /// 255 for 0..255.
     #[serde(default = "one")]
     pub scale: f32,
     #[serde(default)]
@@ -140,6 +214,12 @@ pub struct Manifest {
     /// Stretch the output to 0..1 by its own minimum and maximum.
     #[serde(default)]
     pub normalize: bool,
+    #[serde(flatten)]
+    pub accel: Accel,
+}
+
+fn face_score() -> f32 {
+    0.6
 }
 
 fn zero3() -> [f32; 3] {
@@ -171,6 +251,76 @@ pub fn resize_plane(src: &[f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32>
     out
 }
 
+/// A detected face, in image pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    pub cx: f32,
+    pub cy: f32,
+    pub w: f32,
+    pub h: f32,
+    pub score: f32,
+}
+
+/// Decode one stride of YuNet (2023mar) outputs, as OpenCV's FaceDetectorYN:
+/// per grid cell a score sqrt(cls * obj), a centre offset and log size.
+pub fn yunet_decode(cls: &[f32], obj: &[f32], bbox: &[f32], stride: u32, input_w: u32, threshold: f32) -> Vec<Face> {
+    let cols = (input_w / stride) as usize;
+    let mut out = Vec::new();
+    for i in 0..cls.len().min(obj.len()) {
+        let score = (cls[i].clamp(0.0, 1.0) * obj[i].clamp(0.0, 1.0)).sqrt();
+        if score < threshold || bbox.len() < (i + 1) * 4 {
+            continue;
+        }
+        let (r, c) = ((i / cols) as f32, (i % cols) as f32);
+        let s = stride as f32;
+        let b = &bbox[i * 4..i * 4 + 4];
+        out.push(Face { cx: (c + b[0]) * s, cy: (r + b[1]) * s, w: b[2].exp() * s, h: b[3].exp() * s, score });
+    }
+    out
+}
+
+fn iou(a: &Face, b: &Face) -> f32 {
+    let (ax0, ay0, ax1, ay1) = (a.cx - a.w / 2.0, a.cy - a.h / 2.0, a.cx + a.w / 2.0, a.cy + a.h / 2.0);
+    let (bx0, by0, bx1, by1) = (b.cx - b.w / 2.0, b.cy - b.h / 2.0, b.cx + b.w / 2.0, b.cy + b.h / 2.0);
+    let iw = (ax1.min(bx1) - ax0.max(bx0)).max(0.0);
+    let ih = (ay1.min(by1) - ay0.max(by0)).max(0.0);
+    let inter = iw * ih;
+    inter / (a.w * a.h + b.w * b.h - inter).max(1e-6)
+}
+
+/// Non-maximum suppression: keep the best of overlapping detections.
+pub fn nms(mut faces: Vec<Face>, max_iou: f32) -> Vec<Face> {
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut keep: Vec<Face> = Vec::new();
+    for f in faces {
+        if keep.iter().all(|k| iou(k, &f) <= max_iou) {
+            keep.push(f);
+        }
+    }
+    keep
+}
+
+/// A soft ellipse per face over a (width x height) image, drawn at
+/// (ow x oh). The detector's box runs from the brows to the chin, so the
+/// ellipse reaches up for the forehead and out to the ears.
+pub fn face_matte(faces: &[Face], width: u32, height: u32, ow: u32, oh: u32) -> Vec<f32> {
+    let mut out = vec![0.0f32; (ow * oh) as usize];
+    for y in 0..oh {
+        for x in 0..ow {
+            let (px, py) = ((x as f32 + 0.5) / ow as f32 * width as f32, (y as f32 + 0.5) / oh as f32 * height as f32);
+            let mut v = 0.0f32;
+            for f in faces {
+                let (cx, cy, rx, ry) = (f.cx, f.cy - 0.08 * f.h, 0.6 * f.w, 0.72 * f.h);
+                let d = (((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2)).sqrt();
+                let t = ((1.0 - d) / 0.25).clamp(0.0, 1.0);
+                v = v.max(t * t * (3.0 - 2.0 * t));
+            }
+            out[(y * ow + x) as usize] = v;
+        }
+    }
+    out
+}
+
 /// A segmentation model: image in, one matte out.
 pub struct Segmenter {
     pub manifest: Manifest,
@@ -186,7 +336,13 @@ impl Segmenter {
             return Err(bad("width and height must be set".into()));
         }
         let model = manifest_path.parent().unwrap_or(Path::new(".")).join(&manifest.model);
-        let session = Session::builder(&rt.env).map_err(ort_err)?.commit_from_file(&model).map_err(|e| bad(format!("{}: {e}", model.display())))?;
+        let session = if manifest.set_input_size {
+            let bytes = std::fs::read(&model).map_err(|e| bad(format!("{}: {e}", model.display())))?;
+            let patched = onnx_patch::set_input_size(&bytes, manifest.height, manifest.width).ok_or_else(|| bad(format!("{}: no 4-D image input to resize", model.display())))?;
+            rt.session_with(&model, Some(&patched), &manifest.accel)?
+        } else {
+            rt.session_on(&model, &manifest.accel)?
+        };
         if session.inputs().len() != 1 {
             return Err(bad(format!("expected one input, the model has {}", session.inputs().len())));
         }
@@ -200,8 +356,9 @@ impl Segmenter {
         let (mw, mh) = (m.width, m.height);
         let planes: Vec<Vec<f32>> = (0..3)
             .map(|c| {
-                let plane: Vec<f32> = rgb.chunks_exact(3).map(|p| p[c]).collect();
-                resize_plane(&plane, width, height, mw, mh).into_iter().map(|v| (v * m.scale - m.mean[c] * m.scale) / (m.std[c] * m.scale)).collect()
+                let src = if m.bgr { 2 - c } else { c };
+                let plane: Vec<f32> = rgb.chunks_exact(3).map(|p| p[src]).collect();
+                resize_plane(&plane, width, height, mw, mh).into_iter().map(|v| (v * m.scale - m.mean[c]) / m.std[c]).collect()
             })
             .collect();
         let n = (mw * mh) as usize;
@@ -215,7 +372,29 @@ impl Segmenter {
             (vec![1i64, 3, mh as i64, mw as i64], planes.concat())
         };
         let input = Tensor::from_array((shape, data)).map_err(ort_err)?;
+        let t = std::time::Instant::now();
         let outputs = self.session.run(ort::inputs![input]).map_err(ort_err)?;
+        if std::env::var_os("FACET_ML_TRACE").is_some() {
+            eprintln!("    session {:?}", t.elapsed());
+        }
+        if m.kind == "yunet" {
+            let get = |name: &str| -> Result<Vec<f32>, MlError> {
+                let v = outputs.get(name).ok_or_else(|| MlError::Model { path: m.model.clone(), msg: format!("no output {name}") })?;
+                Ok(v.try_extract_tensor::<f32>().map_err(ort_err)?.1.to_vec())
+            };
+            let mut faces = Vec::new();
+            for stride in [8u32, 16, 32] {
+                let (cls, obj, bbox) = (get(&format!("cls_{stride}"))?, get(&format!("obj_{stride}"))?, get(&format!("bbox_{stride}"))?);
+                faces.extend(yunet_decode(&cls, &obj, &bbox, stride, mw, m.score_threshold));
+            }
+            let faces = nms(faces, 0.3);
+            // Back to the image's own proportions (the input was stretched).
+            let (sx, sy) = (width as f32 / mw as f32, height as f32 / mh as f32);
+            let faces: Vec<Face> = faces.into_iter().map(|f| Face { cx: f.cx * sx, cy: f.cy * sy, w: f.w * sx, h: f.h * sy, score: f.score }).collect();
+            let k = 256.0 / width.max(height) as f32;
+            let (ow, oh) = (((width as f32 * k).round() as u32).max(1), ((height as f32 * k).round() as u32).max(1));
+            return Ok((ow, oh, face_matte(&faces, width, height, ow, oh)));
+        }
         let (shape, values) = outputs[0].try_extract_tensor::<f32>().map_err(ort_err)?;
         let dims: Vec<i64> = shape.iter().copied().collect();
         // [1, C, H, W] (or [1, H, W, C] for "nhwc"), [1, H, W] or [H, W].
@@ -286,7 +465,8 @@ pub fn model_input(frame: &facet_core::frame::Frame, input: &facet_colour::Input
     let (w, h) = (frame.width as usize, frame.height as usize);
     let mut rgb = vec![0.0f32; w * h * 3];
     // Rows in parallel: this runs for every frame of playback and export.
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+    // A few threads: the models run alongside (their CPU parts need the cores).
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4);
     let rows_per = h.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (chunk, out) in rgb.chunks_mut(rows_per * w * 3).enumerate() {
@@ -369,21 +549,52 @@ impl SmartModels {
     /// Mattes for a decoded frame: its ungraded image after geometry, run
     /// through every available model.
     pub fn frame_mattes(&mut self, frame: &facet_core::frame::Frame, input: &facet_colour::InputStage, geometry: Option<&FrameGeometry>) -> Result<Mattes, MlError> {
+        self.frame_mattes_for(frame, input, geometry, [true; LAYERS])
+    }
+
+    /// [`SmartModels::frame_mattes`] for only the layers a grade reads
+    /// (`facet_core::Grade::smart_needs`): models cost tens of ms each.
+    pub fn frame_mattes_for(&mut self, frame: &facet_core::frame::Frame, input: &facet_colour::InputStage, geometry: Option<&FrameGeometry>, needs: [bool; LAYERS]) -> Result<Mattes, MlError> {
         let (w, h, rgb) = model_input(frame, input, geometry);
-        self.mattes(&rgb, w, h)
+        self.mattes_for(&rgb, w, h, needs)
     }
 
     /// Run every available model on an sRGB frame (`rgb`: width * height * 3,
     /// display encoded 0..1) and return its mattes.
     pub fn mattes(&mut self, rgb: &[f32], width: u32, height: u32) -> Result<Mattes, MlError> {
+        self.mattes_for(rgb, width, height, [true; LAYERS])
+    }
+
+    pub fn mattes_for(&mut self, rgb: &[f32], width: u32, height: u32, needs: [bool; LAYERS]) -> Result<Mattes, MlError> {
         let k = MATTE_LONG_SIDE as f32 / width.max(height) as f32;
         let (w, h) = (((width as f32 * k).round() as u32).max(1), ((height as f32 * k).round() as u32).max(1));
         let mut out = Mattes::new(w, h);
-        for (layer, m) in self.models.iter_mut().enumerate() {
-            if let Some(m) = m {
-                let (ow, oh, plane) = m.run(rgb, width, height)?;
-                out.set(layer as u32, &resize_plane(&plane, ow, oh, w, h));
-            }
+        // The models are independent sessions: run them at once (the
+        // Neural Engine, GPU and CPU work side by side).
+        let trace = std::env::var_os("FACET_ML_TRACE").is_some();
+        let results: Vec<(usize, Result<(u32, u32, Vec<f32>), MlError>)> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = self
+                .models
+                .iter_mut()
+                .enumerate()
+                .filter(|(layer, m)| needs[*layer] && m.is_some())
+                .map(|(layer, m)| {
+                    let m = m.as_mut().unwrap();
+                    scope.spawn(move || {
+                        let t = std::time::Instant::now();
+                        let r = m.run(rgb, width, height);
+                        if trace {
+                            eprintln!("  {} {:?}", m.manifest.name, t.elapsed());
+                        }
+                        (layer, r)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().expect("model thread")).collect()
+        });
+        for (layer, r) in results {
+            let (ow, oh, plane) = r?;
+            out.set(layer as u32, &resize_plane(&plane, ow, oh, w, h));
         }
         Ok(out)
     }

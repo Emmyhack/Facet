@@ -176,6 +176,8 @@ pub struct FacetApp {
     smart: crate::smart::SmartState,
     /// Whether the engines hold mattes (so they are cleared once when not needed).
     mattes_bound: Option<Arc<facet_core::matte::Mattes>>,
+    /// Smart masks are being computed: update again soon to pick them up.
+    wake_for_mattes: bool,
 }
 
 /// A window being tracked.
@@ -305,6 +307,7 @@ impl FacetApp {
             look_label: String::new(),
             smart: crate::smart::SmartState::start(),
             mattes_bound: None,
+            wake_for_mattes: false,
         };
         if let Some(p) = open {
             if facet_project::link::TimelineFile::is_timeline(&p) {
@@ -1780,13 +1783,17 @@ impl FacetApp {
             match frame {
                 Some(f) => {
                     let input = self.input_stage(clip);
-                    self.smart.mattes(clip_id, index, &f, &input, geometry.as_ref())
+                    let needs = self.last_program.as_ref().map(|k| k.1.smart_needs()).unwrap_or_default();
+                    self.smart.mattes(clip_id, index, &f, &input, geometry.as_ref(), needs)
                 }
                 None => self.mattes_bound.clone(),
             }
         } else {
             None
         };
+        if self.smart.busy() {
+            self.wake_for_mattes = true;
+        }
         if wanted.as_ref().map(Arc::as_ptr) != self.mattes_bound.as_ref().map(Arc::as_ptr) {
             self.engine.set_mattes(wanted.as_deref());
             if let Some(p) = &mut self.preview {
@@ -2781,6 +2788,9 @@ impl FacetApp {
         self.update_render(pointer_down);
         if self.full_dirty {
             ui.ctx().request_repaint_after(REFINE_AFTER);
+        }
+        if std::mem::take(&mut self.wake_for_mattes) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(15));
         }
         let resp = ui.allocate_rect(avail, Sense::click_and_drag());
         let Some(tex) = self.viewer_texture() else {

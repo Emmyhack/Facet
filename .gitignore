@@ -2,3 +2,4 @@ target/
 *.swp
 .DS_Store
 /test_media/out/
+models/*.onnx

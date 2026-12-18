@@ -22,7 +22,20 @@ impl Grade {
     /// Whether any active mask reads a smart mask matte (the frame then
     /// needs its mattes from the models).
     pub fn uses_smart(&self) -> bool {
-        self.layers.iter().any(|l| l.enabled && l.mask.is_active() && l.mask.components.iter().any(|c| c.enabled && matches!(c.source, MaskSource::Smart(_))))
+        self.smart_needs().iter().any(|n| *n)
+    }
+
+    /// Which matte layers (subject, face, sky) the active smart masks read.
+    pub fn smart_needs(&self) -> [bool; crate::matte::LAYERS] {
+        let mut needs = [false; crate::matte::LAYERS];
+        for l in self.layers.iter().filter(|l| l.enabled && l.mask.is_active()) {
+            for c in l.mask.components.iter().filter(|c| c.enabled) {
+                if let MaskSource::Smart(s) = &c.source {
+                    needs[s.kind.layer() as usize] = true;
+                }
+            }
+        }
+        needs
     }
 
     pub fn is_neutral(&self) -> bool {
