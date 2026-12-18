@@ -408,7 +408,7 @@ impl GradeEngine {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING | extra,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | extra,
                 view_formats: &[],
             });
             let v = t.create_view(&Default::default());
@@ -658,12 +658,52 @@ impl GradeEngine {
         Ok(bytemuck::pod_collect_to_vec(&bytes))
     }
 
+    /// Replace the rendered output and display (RGBA f32, the targets'
+    /// size) with pictures processed on the CPU, such as the graded output
+    /// through effects that run after the grade. Display values are
+    /// clamped to 0..1 as the shader does.
+    pub fn write_targets(&self, output: &[f32], display: &[f32]) -> Result<(), GpuError> {
+        let t = self.targets.as_ref().ok_or_else(|| GpuError::Readback("nothing rendered".into()))?;
+        let (w, h) = (t.output.width(), t.output.height());
+        let n = (w * h * 4) as usize;
+        if output.len() != n || display.len() != n {
+            return Err(GpuError::Readback(format!("expected {w}x{h} RGBA")));
+        }
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        self.ctx.queue.write_texture(t.output.as_image_copy(), bytemuck::cast_slice(output), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 16), rows_per_image: Some(h) }, size);
+        let halves: Vec<u16> = display.iter().map(|v| f32_to_f16(v.clamp(0.0, 1.0))).collect();
+        self.ctx.queue.write_texture(t.display.as_image_copy(), bytemuck::cast_slice(&halves), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) }, size);
+        Ok(())
+    }
+
     /// Read the viewer's display texture (RGBA f16) back as f32. Blocking.
     pub fn read_display(&self) -> Result<Vec<f32>, GpuError> {
         let t = self.targets.as_ref().ok_or_else(|| GpuError::Readback("nothing rendered".into()))?;
         let bytes = read_texture(&self.ctx, &t.display, 8)?;
         Ok(bytes.chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
     }
+}
+
+/// f32 in 0..1 (or NaN) to f16, rounded to nearest.
+fn f32_to_f16(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7e00;
+    }
+    let v = v.clamp(0.0, 65504.0);
+    if v < 6.103_515_6e-5 {
+        // Subnormal: units of 2^-24.
+        return (v * 16_777_216.0).round() as u16;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let man = bits & 0x7f_ffff;
+    // Round the 23 bit mantissa to 10 bits (ties to even); a carry bumps the exponent.
+    let mut h = ((exp as u32) << 10) | (man >> 13);
+    let rest = man & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    h as u16
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -674,5 +714,24 @@ fn f16_to_f32(h: u16) -> f32 {
         0 => sign * man * (2.0f32).powi(-24),
         31 => if man == 0.0 { sign * f32::INFINITY } else { f32::NAN },
         e => sign * (1.0 + man / 1024.0) * (2.0f32).powi(e - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_round_trips() {
+        for i in 0..=0x3c00u16 {
+            // Every f16 in 0..1 converts back to itself.
+            assert_eq!(f32_to_f16(f16_to_f32(i)), i, "{i:#x}");
+        }
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-0.5), 0);
+        // Between two f16s, the nearer wins.
+        let (a, b) = (f16_to_f32(0x3800), f16_to_f32(0x3801));
+        assert_eq!(f32_to_f16(a + (b - a) * 0.3), 0x3800);
+        assert_eq!(f32_to_f16(a + (b - a) * 0.7), 0x3801);
     }
 }

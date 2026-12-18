@@ -69,7 +69,7 @@ fn clip_effects_render_as_in_facet() {
     let media = dir.join("shot.mov");
     let mut params = std::collections::BTreeMap::new();
     params.insert("gain".to_string(), facet_project::EffectParam::Numbers(vec![0.5]));
-    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle, label: "Gain".into(), enabled: true, params };
+    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle, label: "Gain".into(), enabled: true, params, after: false };
     let path = dir.join("p.facet");
     project(&media, effect).save(&path).unwrap();
 
@@ -112,6 +112,17 @@ fn clip_effects_render_as_in_facet() {
     let worst = got.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(worst <= 1e-3, "GPU vs CPU reference {worst}");
 
+    // After the grade: the rendered output through the effect (gain 0.5).
+    let mut after = settings.clone();
+    after.effects[0].after = true;
+    let (_, _, graded) = prism.render(&frame, &plain, 3).unwrap();
+    let (_, _, got) = prism.render(&frame, &after, 3).unwrap();
+    let worst = graded.chunks_exact(4).zip(got.chunks_exact(4)).map(|(g, o)| (0..3).map(|c| (o[c] - g[c] * 0.5).abs()).fold(0.0, f32::max)).fold(0.0, f32::max);
+    assert!(worst < 1e-6, "after the grade differs by {worst}");
+    let (w, h, cpu) = render_cpu(&frame, &after, 3);
+    let cpu_after = facet_render::apply_effects_after(&mut fx, &after, &cpu, w, h, 3).unwrap().unwrap();
+    assert!(cpu_after.chunks_exact(4).zip(cpu.chunks_exact(4)).all(|(o, g)| (0..3).all(|c| (o[c] - g[c] * 0.5).abs() < 1e-6)));
+
     // A missing plugin is an error, not a silently different picture.
     let mut gone = settings.clone();
     gone.effects[0].plugin = "org.nowhere".into();
@@ -124,7 +135,7 @@ fn clip_effects_render_as_in_facet() {
 fn clip_effects_need_the_ofx_feature() {
     let dir = scratch("noofx");
     let media = dir.join("shot.mov");
-    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle: dir.join("none"), label: "Gain".into(), enabled: true, params: Default::default() };
+    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle: dir.join("none"), label: "Gain".into(), enabled: true, params: Default::default(), after: false };
     let path = dir.join("p.facet");
     project(&media, effect).save(&path).unwrap();
     let lib = GradeLibrary::open(&path).unwrap();

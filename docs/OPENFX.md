@@ -1,9 +1,17 @@
 # OpenFX in Facet
 
 Facet hosts OpenFX image effect plugins (`.ofx.bundle`) as clip effects.
-They run on the source picture before the grade, in the clip's own signal
-(after decoding, before the input transform). They suit effects such as
-denoise, sharpening, blur, lens and repair work.
+Each effect runs in one of two places:
+
+- **Before the grade** (the default): on the source picture, in the clip's
+  own signal (after decoding, before the input transform). For denoise,
+  sharpening, lens and repair work.
+- **After the grade:** on the graded picture, display encoded in the
+  project's output transform, before it is shown or written. For film
+  emulation, glow, halation and other finishing effects. In the viewer the
+  graded frame is read back from the GPU, run through the effects and
+  written back, so scopes show the result.
+
 
 ## Where plugins come from
 
@@ -44,9 +52,8 @@ bundle loads, and the reason is shown under the Effects panel.
   the viewer and in exports.
 
 In Prism: `facet_render` runs a clip's effects when built with the `ofx`
-feature (`Renderer` does it before upload; call `apply_effects` before
-`render_cpu`). Built without it, `Renderer` refuses a clip with enabled
+feature (`Renderer` runs them before upload and after readback; around
+`render_cpu`, call `apply_effects` and `apply_effects_after`). Built without it, `Renderer` refuses a clip with enabled
 effects (`RenderError::NeedsOfx`) rather than render a different picture.
 
-TODOs: animated parameters, effects after the grade (needs a GPU
-readback), GPU render suites.
+TODOs: animated parameters, GPU render suites.

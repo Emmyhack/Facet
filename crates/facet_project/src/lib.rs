@@ -76,8 +76,9 @@ pub struct Clip {
     /// Host timeline clips (Prism) that use this source.
     #[serde(default)]
     pub host_clips: Vec<link::HostClip>,
-    /// OpenFX effects on the source picture, before the grade, in order
-    /// (facet_render runs them with its `ofx` feature).
+    /// OpenFX effects, in order: on the source picture before the grade,
+    /// or on the graded picture (`after`). facet_render runs them with its
+    /// `ofx` feature.
     #[serde(default)]
     pub effects: Vec<EffectSpec>,
 }
@@ -95,6 +96,9 @@ pub struct EffectSpec {
     pub enabled: bool,
     #[serde(default)]
     pub params: std::collections::BTreeMap<String, EffectParam>,
+    /// Run on the graded, display encoded picture instead of the source.
+    #[serde(default)]
+    pub after: bool,
 }
 
 fn yes() -> bool {

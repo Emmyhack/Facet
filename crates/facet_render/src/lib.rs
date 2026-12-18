@@ -85,8 +85,8 @@ pub struct ClipRender {
     pub grade: Grade,
     pub output: OutputTransform,
     pub geometry: Option<ClipGeometry>,
-    /// The clip's OpenFX effects, run on the decoded source before
-    /// everything else (feature `ofx`).
+    /// The clip's OpenFX effects (feature `ofx`): on the decoded source
+    /// before everything else, or on the rendered output (`after`).
     pub effects: Vec<EffectSpec>,
 }
 
@@ -110,8 +110,8 @@ impl ClipRender {
     }
 
     /// Whether the clip has enabled OpenFX effects. [`Renderer`] runs them
-    /// with the `ofx` feature (and refuses the clip without it); before
-    /// [`render_cpu`], run them with [`apply_effects`].
+    /// with the `ofx` feature (and refuses the clip without it); around
+    /// [`render_cpu`], run them with [`apply_effects`] and [`apply_effects_after`].
     pub fn uses_effects(&self) -> bool {
         self.effects.iter().any(|e| e.enabled)
     }
@@ -215,6 +215,13 @@ pub fn apply_effects(fx: &mut facet_ofx::effects::Effects, settings: &ClipRender
     fx.apply(settings.clip, &settings.effects, frame, frame_no as f64).transpose().map_err(RenderError::Effect)
 }
 
+/// Run a rendered output (display encoded RGBA) through the clip's effects
+/// that come after the grade: None when it has none enabled.
+#[cfg(feature = "ofx")]
+pub fn apply_effects_after(fx: &mut facet_ofx::effects::Effects, settings: &ClipRender, rgba: &[f32], width: u32, height: u32, frame_no: u32) -> Result<Option<Vec<f32>>, RenderError> {
+    fx.apply_after(settings.clip, &settings.effects, rgba, width, height, frame_no as f64).transpose().map_err(RenderError::Effect)
+}
+
 /// Renders frames on the GPU with Facet's engine.
 pub struct Renderer {
     engine: GradeEngine,
@@ -264,6 +271,10 @@ impl Renderer {
         let (w, h) = self.engine.output_size(frame.width, frame.height);
         let out = self.engine.read_output()?;
         self.source = Some(src);
+        #[cfg(feature = "ofx")]
+        if let Some(after) = apply_effects_after(&mut self.effects, settings, &out, w, h, frame_no)? {
+            return Ok((w, h, after));
+        }
         Ok((w, h, out))
     }
 }

@@ -57,7 +57,8 @@ pub struct ExportRequest {
     /// Smart mask models, for grades that use smart masks (mattes are made
     /// per frame, as in the viewer). None: smart masks select nothing.
     pub smart: Option<crate::smart::Models>,
-    /// The clip's OpenFX effects, run on each frame before the grade.
+    /// The clip's OpenFX effects, run on each frame before the grade or
+    /// on its graded output (`after`).
     pub effects: Vec<facet_project::EffectSpec>,
 }
 
@@ -140,7 +141,8 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
             let (w, h) = engine.output_size(still.frame.width, still.frame.height);
             bind_mattes(engine, &req, &still.frame);
-            let fx = with_effects(&mut crate::effects::Effects::default(), &req, &still.frame, 0)?;
+            let mut effects = crate::effects::Effects::default();
+            let fx = with_effects(&mut effects, &req, &still.frame, 0)?;
             let src = engine.upload(fx.as_ref().unwrap_or(&still.frame), None);
             drop(fx);
             let info = still.info;
@@ -148,6 +150,9 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             engine.render(&src, &ViewOptions::default());
             drop(src);
             let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
+            if let Some(after) = effects.apply_after(0, &req.effects, &rgba, w, h, 0.0) {
+                rgba = after?;
+            }
             let (nw, nh) = req.resize.size(w, h);
             if (nw, nh) != (w, h) {
                 rgba = facet_image::resize_rgba(&rgba, w, h, nw, nh);
@@ -205,6 +210,9 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
         engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
         let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
         source = Some(src);
+        if let Some(after) = effects.apply_after(0, &req.effects, &rgba, full_w, full_h, index as f64) {
+            rgba = after?;
+        }
         if (out_w, out_h) != (full_w, full_h) {
             rgba = facet_image::resize_rgba(&rgba, full_w, full_h, out_w, out_h);
         }
@@ -219,12 +227,12 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
     Ok(Vec::new())
 }
 
-/// The frame's smart mask mattes, when the grade uses them.
-/// The frame through the clip's OpenFX effects; None without any.
+/// The frame through the clip's OpenFX effects before the grade; None without any.
 fn with_effects(fx: &mut crate::effects::Effects, req: &ExportRequest, frame: &facet_core::frame::Frame, index: u64) -> Result<Option<facet_core::frame::Frame>, String> {
     fx.apply(0, &req.effects, frame, index as f64).transpose()
 }
 
+/// The frame's smart mask mattes, when the grade uses them.
 fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame) {
     let mattes = match &req.smart {
         Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref(), req.grade.smart_needs()).ok(),

@@ -886,7 +886,7 @@ impl FacetApp {
     fn effects_ui(&mut self, ui: &mut egui::Ui, clip_id: ClipId) {
         use facet_ofx::{ParamKind, ParamValue};
         egui::CollapsingHeader::new("Effects (OpenFX)").id_salt("ofx").show(ui, |ui| {
-            ui.label(egui::RichText::new("Plugins run on the source picture, before the grade.").small().weak());
+            ui.label(egui::RichText::new("Plugins run on the source picture before the grade, or on the graded picture after it.").small().weak());
             let mut add = None;
             ui.horizontal(|ui| {
                 if !self.effects.scanned {
@@ -937,6 +937,10 @@ impl FacetApp {
                     if ui.small_button("✕").on_hover_text("Remove").clicked() {
                         action = Some((i, 0));
                     }
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut spec.after, false, "Before grade").on_hover_text("On the source picture");
+                    ui.selectable_value(&mut spec.after, true, "After grade").on_hover_text("On the graded, display encoded picture");
                 });
                 let Some(plugin) = self.effects.plugin(spec) else {
                     ui.label(egui::RichText::new(format!("Plugin {} is not installed", spec.plugin)).small().weak());
@@ -2275,6 +2279,10 @@ impl FacetApp {
             self.needs_render = true;
         }
         self.scopes.matrix = facet_scopes::matrix_for(self.project.output_transform.is_hdr());
+        // OpenFX effects after the grade run on the CPU between render and display.
+        let effects = self.project.clip(clip_id).map(|c| c.effects.clone()).unwrap_or_default();
+        let after_fx = crate::effects::Effects::any_after(&effects);
+        let out_stage = self.project.output_transform.prepare();
         // A change: render the preview now if there is one, the full frame otherwise.
         let full = if self.needs_render {
             self.needs_render = false;
@@ -2282,7 +2290,15 @@ impl FacetApp {
                 Some(p) => {
                     let mut enc = self.gpu.device.create_command_encoder(&Default::default());
                     let (pw, ph) = p.engine.output_size(p.source.width(), p.source.height());
-                    p.engine.encode(&mut enc, &p.source, &view_for(pw));
+                    let pview = view_for(pw);
+                    p.engine.encode(&mut enc, &p.source, &pview);
+                    if after_fx {
+                        self.gpu.queue.submit([enc.finish()]);
+                        if let Err(e) = Self::effects_after(&p.engine, &mut self.effects, clip_id, &effects, index, &pview, &out_stage) {
+                            self.status = e;
+                        }
+                        enc = self.gpu.device.create_command_encoder(&Default::default());
+                    }
                     let t = p.engine.targets().unwrap();
                     self.scopes.encode(&mut enc, &t.output_view, pw, ph);
                     self.gpu.queue.submit([enc.finish()]);
@@ -2301,6 +2317,13 @@ impl FacetApp {
         if full {
             let mut enc = self.gpu.device.create_command_encoder(&Default::default());
             self.engine.encode(&mut enc, src, &view);
+            if after_fx {
+                self.gpu.queue.submit([enc.finish()]);
+                if let Err(e) = Self::effects_after(&self.engine, &mut self.effects, clip_id, &effects, index, &view, &out_stage) {
+                    self.status = e;
+                }
+                enc = self.gpu.device.create_command_encoder(&Default::default());
+            }
             let t = self.engine.targets().unwrap();
             self.scopes.encode(&mut enc, &t.output_view, ow, oh);
             self.gpu.queue.submit([enc.finish()]);
@@ -2310,7 +2333,31 @@ impl FacetApp {
         }
     }
 
-    /// The texture the viewer shows.
+    /// Run an engine's rendered output through the effects that come after the
+/// grade and put the result in its output and display textures, as the
+/// shader would have shown it: the before view and matte view are left
+/// alone, and wiped columns keep the ungraded source.
+fn effects_after(engine: &GradeEngine, fx: &mut crate::effects::Effects, owner: ClipId, specs: &[facet_project::EffectSpec], index: u64, view: &ViewOptions, out: &facet_colour::OutputStage) -> Result<(), String> {
+    if view.before || view.matte.is_some() {
+        return Ok(());
+    }
+    let Some(t) = engine.targets() else { return Ok(()) };
+    let (w, h) = (t.output.width(), t.output.height());
+    let graded = engine.read_output().map_err(|e| e.to_string())?;
+    let Some(after) = fx.apply_after(owner, specs, &graded, w, h, index as f64) else { return Ok(()) };
+    let after = after?;
+    let wipe = view.wipe_x.unwrap_or(0) as usize;
+    let mut display = if wipe > 0 { engine.read_display().map_err(|e| e.to_string())? } else { vec![0.0; after.len()] };
+    for (i, (d, a)) in display.chunks_exact_mut(4).zip(after.chunks_exact(4)).enumerate() {
+        if i % w as usize >= wipe {
+            let p = out.preview([a[0], a[1], a[2]]);
+            d.copy_from_slice(&[p[0], p[1], p[2], 1.0]);
+        }
+    }
+    engine.write_targets(&after, &display).map_err(|e| e.to_string())
+}
+
+/// The texture the viewer shows.
     fn viewer_texture(&self) -> Option<egui::TextureId> {
         match (&self.preview, self.show_preview) {
             (Some(p), true) => p.tex.as_ref().map(|t| t.0),
@@ -3745,5 +3792,63 @@ mod tests {
         assert!((at(&hlg, "203").unwrap() - 0.75).abs() < 1e-4);
         assert!(at(&hlg, "1000").is_none(), "beyond HLG's 1.0 signal");
         assert_eq!(waveform_graticule(OutputTransform::Rec709).len(), 5);
+    }
+
+    /// The viewer's after-grade path: output and display become the graded
+    /// frame through the effect; wiped columns and the before view keep
+    /// what the shader drew.
+    #[cfg(not(windows))]
+    #[test]
+    fn effects_after_the_grade_reach_the_viewer() {
+        let dir = std::env::temp_dir().join(format!("facet_app_after_{}", std::process::id()));
+        let ofx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../facet_ofx");
+        let bin = dir.join("TestGain.ofx.bundle/Contents").join(if cfg!(target_os = "macos") { "MacOS" } else if cfg!(target_arch = "aarch64") { "Linux-aarch64" } else { "Linux-x86-64" });
+        std::fs::create_dir_all(&bin).unwrap();
+        let built = std::process::Command::new("cc").args(["-shared", "-fPIC", "-O1", "-I"]).arg(ofx.join("openfx/include")).arg(ofx.join("tests/plugin/gain.c")).arg("-o").arg(bin.join("TestGain.ofx")).status();
+        if !built.is_ok_and(|s| s.success()) {
+            eprintln!("SKIPPING: no C compiler");
+            return;
+        }
+        let Ok(ctx) = facet_gpu::GpuContext::headless() else {
+            eprintln!("SKIPPING: no GPU");
+            return;
+        };
+        let mut fx = crate::effects::Effects::default();
+        fx.load_bundle(&dir.join("TestGain.ofx.bundle"));
+        let mut spec = crate::effects::Effects::spec(fx.plugins.get("org.facet.test.Gain").expect("loaded"));
+        spec.after = true;
+        spec.params.insert("gain".into(), facet_project::EffectParam::Numbers(vec![0.5]));
+        let specs = vec![spec];
+
+        let (w, h) = (16u32, 8u32);
+        let frame = facet_core::frame::Frame::from_rgba_f32(w, h, (0..w * h).flat_map(|i| [(i % w) as f32 / w as f32, 0.6, 0.3, 1.0]).collect());
+        let out_stage = OutputTransform::Rec709.prepare();
+        let cpu = Pipeline::with_input(InputTransform::Rec709.prepare(), &Grade::default(), OutputTransform::Rec709);
+        let mut engine = GradeEngine::new(ctx);
+        engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+        let src = engine.upload(&frame, None);
+        let render = |engine: &mut GradeEngine, view: &ViewOptions| {
+            engine.render(&src, view);
+            (engine.read_output().unwrap(), engine.read_display().unwrap())
+        };
+
+        let view = ViewOptions { wipe_x: Some(4), ..Default::default() };
+        let (graded, shown) = render(&mut engine, &view);
+        FacetApp::effects_after(&engine, &mut fx, 1, &specs, 0, &view, &out_stage).unwrap();
+        let (out, disp) = (engine.read_output().unwrap(), engine.read_display().unwrap());
+        for (i, ((o, g), (d, s))) in out.chunks_exact(4).zip(graded.chunks_exact(4)).zip(disp.chunks_exact(4).zip(shown.chunks_exact(4))).enumerate() {
+            for c in 0..3 {
+                assert!((o[c] - g[c] * 0.5).abs() < 1e-6, "output at {i}");
+                let want = if i % w as usize >= 4 { g[c] * 0.5 } else { s[c] };
+                assert!((d[c] - want).abs() < 2e-3, "display at {i}: {} vs {want}", d[c]);
+            }
+        }
+        // The before view is left as the shader drew it.
+        let before = ViewOptions { before: true, ..Default::default() };
+        let (graded, shown) = render(&mut engine, &before);
+        FacetApp::effects_after(&engine, &mut fx, 1, &specs, 0, &before, &out_stage).unwrap();
+        assert_eq!(engine.read_output().unwrap(), graded);
+        assert_eq!(engine.read_display().unwrap(), shown);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

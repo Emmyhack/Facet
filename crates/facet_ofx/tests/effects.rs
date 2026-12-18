@@ -63,7 +63,16 @@ fn frames_run_through_a_clips_effects() {
     spec.enabled = false;
     assert!(fx.apply(1, std::slice::from_ref(&spec), &frame, 0.0).is_none());
     // A missing plugin is an error that names the effect.
-    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default() };
+    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false };
     assert!(fx.apply(2, &[missing], &frame, 0.0).unwrap().unwrap_err().contains("Gone"));
+    // After the grade: skipped by `apply`, run by `apply_after` on RGBA.
+    let mut after = Effects::spec(&plugin);
+    after.after = true;
+    let both = vec![spec.clone(), after];
+    assert!(fx.apply(3, &both, &frame, 0.0).is_none(), "the before effect is off, the other runs after");
+    let graded: Vec<f32> = (0..w * h).flat_map(|i| [i as f32 / 20.0, 0.25, 0.5, 1.0]).collect();
+    let out = fx.apply_after(3, &both, &graded, w, h, 0.0).unwrap().unwrap();
+    assert!(out.chunks_exact(4).zip(graded.chunks_exact(4)).all(|(o, g)| (0..3).all(|c| (o[c] - g[c] * 2.0).abs() < 1e-6)));
+    assert!(fx.apply_after(3, &both[..1], &graded, w, h, 0.0).is_none());
     std::fs::remove_dir_all(dir).ok();
 }

@@ -77,7 +77,7 @@ impl Effects {
 
     /// A new spec for a plugin, at its defaults.
     pub fn spec(p: &Plugin) -> EffectSpec {
-        EffectSpec { plugin: p.id.clone(), bundle: p.bundle.clone(), label: p.label.clone(), enabled: true, params: Default::default() }
+        EffectSpec { plugin: p.id.clone(), bundle: p.bundle.clone(), label: p.label.clone(), enabled: true, params: Default::default(), after: false }
     }
 
     /// Forget an owner's instances (effects removed or reordered).
@@ -85,10 +85,10 @@ impl Effects {
         self.instances.retain(|(o, _), _| *o != owner);
     }
 
-    /// Run `frame` through the enabled effects. None when there are none
-    /// to run; errors name the effect.
+    /// Run `frame` through the enabled effects that come before the grade.
+    /// None when there are none to run; errors name the effect.
     pub fn apply(&mut self, owner: u64, effects: &[EffectSpec], frame: &Frame, time: f64) -> Option<Result<Frame, String>> {
-        if !effects.iter().any(|e| e.enabled) {
+        if !effects.iter().any(|e| e.enabled && !e.after) {
             return None;
         }
         let (w, h) = (frame.width, frame.height);
@@ -99,25 +99,38 @@ impl Effects {
                 rgba.extend_from_slice(&[s[0], s[1], s[2], 1.0]);
             }
         }
-        for (i, spec) in effects.iter().enumerate().filter(|(_, e)| e.enabled) {
-            let r = (|| {
-                let plugin = self.plugin(spec).ok_or_else(|| format!("{}: plugin {} not found", spec.label, spec.plugin))?;
-                let key = (owner, i);
-                if self.instances.get(&key).is_none_or(|inst| inst.plugin().id != spec.plugin) {
-                    self.instances.insert(key, Instance::new(plugin.clone())?);
-                }
-                let inst = self.instances.get_mut(&key).unwrap();
-                for info in &plugin.params {
-                    let v = spec.params.get(&info.name).map(to_ofx).unwrap_or_else(|| info.default.clone());
-                    inst.set(&info.name, &v).map_err(|e| format!("{}: {e}", spec.label))?;
-                }
-                inst.render(&rgba, w, h, time)
-            })();
-            match r {
-                Ok(out) => rgba = out,
-                Err(e) => return Some(Err(e)),
-            }
+        Some(self.run(owner, effects, false, rgba, w, h, time).map(|rgba| Frame { width: w, height: h, data: PixelData::F32(rgba), decode: SignalDecode::FLOAT_RGB }))
+    }
+
+    /// Run a graded picture (display encoded RGBA, rows top down) through
+    /// the enabled effects that come after the grade. None when there are none.
+    pub fn apply_after(&mut self, owner: u64, effects: &[EffectSpec], rgba: &[f32], w: u32, h: u32, time: f64) -> Option<Result<Vec<f32>, String>> {
+        if !Self::any_after(effects) {
+            return None;
         }
-        Some(Ok(Frame { width: w, height: h, data: PixelData::F32(rgba), decode: SignalDecode::FLOAT_RGB }))
+        Some(self.run(owner, effects, true, rgba.to_vec(), w, h, time))
+    }
+
+    /// Whether any enabled effect runs after the grade.
+    pub fn any_after(effects: &[EffectSpec]) -> bool {
+        effects.iter().any(|e| e.enabled && e.after)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(&mut self, owner: u64, effects: &[EffectSpec], after: bool, mut rgba: Vec<f32>, w: u32, h: u32, time: f64) -> Result<Vec<f32>, String> {
+        for (i, spec) in effects.iter().enumerate().filter(|(_, e)| e.enabled && e.after == after) {
+            let plugin = self.plugin(spec).ok_or_else(|| format!("{}: plugin {} not found", spec.label, spec.plugin))?;
+            let key = (owner, i);
+            if self.instances.get(&key).is_none_or(|inst| inst.plugin().id != spec.plugin) {
+                self.instances.insert(key, Instance::new(plugin.clone())?);
+            }
+            let inst = self.instances.get_mut(&key).unwrap();
+            for info in &plugin.params {
+                let v = spec.params.get(&info.name).map(to_ofx).unwrap_or_else(|| info.default.clone());
+                inst.set(&info.name, &v).map_err(|e| format!("{}: {e}", spec.label))?;
+            }
+            rgba = inst.render(&rgba, w, h, time)?;
+        }
+        Ok(rgba)
     }
 }

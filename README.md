@@ -57,8 +57,8 @@ picture; click it to add it as layers.
 **Control panels** (File > Control panels…): generic MIDI controllers
 with learnable controls, and Tangent panels through Tangent Hub.
 
-**OpenFX:** OFX image effect plugins run as clip effects, before the
-grade, in the viewer and in exports. See [docs/OPENFX.md](docs/OPENFX.md).
+**OpenFX:** OFX image effect plugins run as clip effects, before or
+after the grade, in the viewer and in exports. See [docs/OPENFX.md](docs/OPENFX.md).
 
 **Prism round trip:** "Open in Facet" from Prism, and a live link. Prism
 renders saved grades with the `facet_render` crate. See
@@ -174,8 +174,8 @@ All five planned versions (v0.1 to v0.5) are built. Known gaps:
 - Tangent support has been tested against a mock hub only, not real
   panels. OpenFX has been tested with Facet's own test plugin, not
   commercial plugins.
-- OpenFX effects run before the grade only. Their parameters can't be
-  animated, and GPU-only plugins aren't supported.
+- OpenFX effect parameters can't be animated, and GPU-only plugins
+  aren't supported.
 
 Open items are marked `TODO` in the code.
 
