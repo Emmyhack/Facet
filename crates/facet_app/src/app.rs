@@ -170,6 +170,8 @@ pub struct FacetApp {
     ocio: OcioState,
     tracking: Option<Tracking>,
     track_mode: facet_core::tracker::Mode,
+    /// Text typed into the Look menu's style box.
+    look_label: String,
 }
 
 /// A window being tracked.
@@ -296,6 +298,7 @@ impl FacetApp {
             ocio: Default::default(),
             tracking: None,
             track_mode: facet_core::tracker::Mode::Planar,
+            look_label: String::new(),
         };
         if let Some(p) = open {
             if facet_project::link::TimelineFile::is_timeline(&p) {
@@ -1152,6 +1155,50 @@ impl FacetApp {
         self.edit_group = false;
         self.needs_render = true;
         self.status = format!("Scene match: {} scene(s), {matched} shot(s) matched to their scene's hero. Each match is an editable layer.", scenes.len());
+    }
+
+    /// Append suggested look layers to the current clip's grade.
+    fn add_look(&mut self, mut layers: Vec<facet_core::Layer>, from: &str) {
+        let Some(clip_id) = self.clip else { return };
+        let n = layers.len();
+        let mut last = None;
+        for l in &mut layers {
+            l.id = self.project.alloc_id();
+            last = Some(l.id);
+        }
+        self.project.grade_mut(clip_id).layers.extend(layers);
+        self.edit_group = false;
+        self.selected_layer = last;
+        self.status = format!("Look from {from}: {n} layer(s) added, each editable like any other");
+    }
+
+    fn look_from_image(&mut self, path: &Path) {
+        let (Some(clip_id), Some(reader)) = (self.clip, &self.reader) else { return };
+        let index = self.current_frame();
+        let Some(frame) = reader.get(index) else {
+            self.status = "The current frame is not decoded yet".into();
+            return;
+        };
+        let small = |f: facet_core::frame::Frame| {
+            let k = f.width.div_ceil(320).max(1);
+            if k > 1 { f.downscale(k) } else { f }
+        };
+        let reference = match facet_image::load(path) {
+            Ok(still) => {
+                let input = if still.info.float { InputTransform::LinearRec709.prepare() } else { InputTransform::IccProfile.prepare_with(still.info.icc_input.as_ref()) };
+                crate::clip_strip::working_pixels(&small(still.frame), &input, &Grade::default(), None)
+            }
+            Err(e) => {
+                self.status = format!("Could not open {}: {e}", path.display());
+                return;
+            }
+        };
+        let Some(clip) = self.project.clip(clip_id).cloned() else { return };
+        let input = self.input_stage(&clip);
+        let grade = self.project.effective_grade(clip_id, index);
+        let target = crate::clip_strip::working_pixels(&small((*frame).clone()), &input, &grade, self.clip_geometry(&clip).as_ref());
+        let layers = facet_core::looks::from_reference(&target, &reference);
+        self.add_look(layers, &path.file_name().unwrap_or_default().to_string_lossy());
     }
 
     fn import_lut(&mut self) {
@@ -2304,6 +2351,39 @@ impl FacetApp {
                         }
                     }
                 });
+                let mut look_image = None;
+                let mut look_label = None;
+                ui.menu_button("Look", |ui| {
+                    ui.label(egui::RichText::new("Suggests a stack of editable layers").small().weak());
+                    if ui.button("From image…").clicked() {
+                        ui.close();
+                        look_image = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png", "tif", "tiff", "heic", "webp", "exr"]).pick_file();
+                    }
+                    ui.separator();
+                    ui.label("From a style:");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.look_label).hint_text("e.g. warm faded film").desired_width(180.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.look_label.trim().is_empty() {
+                        look_label = Some(self.look_label.clone());
+                        ui.close();
+                    }
+                    egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        for name in facet_core::looks::style_names() {
+                            if ui.button(name).clicked() {
+                                look_label = Some(name.to_string());
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if let Some(p) = look_image {
+                    self.look_from_image(&p);
+                }
+                if let Some(label) = look_label {
+                    match facet_core::looks::from_label(&label) {
+                        Some(layers) => self.add_look(layers, &format!("\"{label}\"")),
+                        None => self.status = format!("No style in \"{label}\". Known styles: {}", facet_core::looks::style_names().join(", ")),
+                    }
+                }
                 if let Some(c) = chosen {
                     self.match_to(c);
                 }

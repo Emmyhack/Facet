@@ -10,6 +10,7 @@ pub mod frame;
 pub mod gamut;
 pub mod geometry;
 pub mod grade;
+pub mod looks;
 pub mod lut;
 pub mod mask;
 pub mod matching;
