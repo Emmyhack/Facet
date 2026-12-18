@@ -1,9 +1,14 @@
 # Facet
 
-Facet is a colour grading application written in Rust: a professional
-grading tool for video and stills, and the companion to the
-[Prism](https://github.com/Emmyhack/prism) editor. Prism cuts, Facet
-grades, and a Facet grade renders the same in both.
+[![CI](https://github.com/Emmyhack/Facet/actions/workflows/ci.yml/badge.svg)](https://github.com/Emmyhack/Facet/actions/workflows/ci.yml)
+![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
+![Licence: Proprietary](https://img.shields.io/badge/licence-proprietary-red)
+
+Facet is a colour grading application for video and stills, written in
+Rust. It is the companion to the [Prism](https://github.com/Emmyhack/prism)
+editor: Prism cuts, Facet grades, and a Facet grade renders the same in
+both.
 
 - **32-bit float throughout.** Every grade runs in ACEScct on the GPU
   (wgpu: Metal, Vulkan, DirectX 12). Each operation also has a CPU
@@ -14,9 +19,25 @@ grades, and a Facet grade renders the same in both.
   learning features run local ONNX models. Without a model, its feature is
   hidden and the rest of the app works.
 
+## Contents
+
+- [Features](#features)
+- [Platform support](#platform-support)
+- [Getting started](#getting-started)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Troubleshooting](#troubleshooting)
+- [Project status](#project-status)
+- [Contributing](#contributing)
+- [Licence](#licence)
+
 ## Features
 
-**Grading**
+### Grading
+
 - Layers with opacity, blend modes (Add, Multiply, Screen, Lighten,
   Darken, Color, Luminosity), masks and keyframes.
 - Primaries: exposure, temperature and tint, lift, gamma, gain and offset
@@ -28,79 +49,101 @@ grades, and a Facet grade renders the same in both.
 - Skin Fidelity, Skin Protect, auto balance and shot matching.
 - Clip groups that share a look, gallery stills, and before/after and wipe
   comparison.
-- A node view of the grade (View > Node view). It edits the same layers as
-  the layer list.
+- A node view of the grade (**View > Node view**) that edits the same
+  layers as the layer list.
 
-**Colour management**
-- Input transforms: Rec.709, sRGB, linear Rec.709, ACEScg, S-Log3
+### Colour management
+
+- **Input transforms:** Rec.709, sRGB, linear Rec.709, ACEScg, S-Log3
   (S-Gamut3 and S-Gamut3.Cine), V-Log, Canon Log 3, LogC3, LogC4, BMD Film
   Gen 5, Apple Log, Rec.2020 PQ and HLG, and embedded ICC profiles for
   stills.
-- Output transforms: Rec.709, sRGB, Display P3, Rec.2020 PQ (1000 nits)
-  and Rec.2020 HLG.
+- **Output transforms:** Rec.709, sRGB, Display P3, Rec.2020 PQ
+  (1000 nits) and Rec.2020 HLG.
 - OpenColorIO configs, baked to LUTs.
 - Lens correction from the bundled lensfun database.
 
-**Media**
+### Media
+
 - Video through FFmpeg. Export to ProRes 422 HQ, H.264 or H.265.
-- Stills: JPEG, PNG, TIFF, WebP, EXR, HEIC and camera RAW (LibRaw), with
-  ICC profiles and EXIF, IPTC and XMP metadata kept on export.
+- Stills: JPEG, PNG, TIFF, WebP, EXR, HEIC and camera RAW (LibRaw). ICC
+  profiles and EXIF, IPTC and XMP metadata are kept on export.
 - A media browser with ratings, proxies, an export queue and naming
   templates.
 
-**Scopes:** waveform, RGB parade, vectorscope and histogram, computed on
-the GPU.
+### Scopes, looks and integrations
 
-**Looks and LUT packs:** import a folder, zip or loose files. Search,
-favourite, rename and delete them. Hover an item to preview it on the
-picture; click it to add it as layers.
+- **Scopes:** waveform, RGB parade, vectorscope and histogram, computed on
+  the GPU.
+- **Looks and LUT packs:** import a folder, a zip or loose files. Search,
+  favourite, rename and delete them. Hover over an item to preview it on
+  the picture, and click it to add it as layers.
+- **Control panels** (**File > Control panels…**): generic MIDI
+  controllers with learnable controls, and Tangent panels through Tangent
+  Hub.
+- **OpenFX:** OFX image effect plugins run as clip effects, before or
+  after the grade, in the viewer and in exports, with keyframed numeric
+  parameters. See [docs/OPENFX.md](docs/OPENFX.md).
+- **Prism round trip:** "Open in Facet" from Prism, and a live link. Prism
+  renders saved grades with the `facet_render` crate. See
+  [docs/PRISM.md](docs/PRISM.md).
 
-**Control panels** (File > Control panels…): generic MIDI controllers
-with learnable controls, and Tangent panels through Tangent Hub.
+## Platform support
 
-**OpenFX:** OFX image effect plugins run as clip effects, before or
-after the grade, in the viewer and in exports, with keyframed numeric
-parameters. See [docs/OPENFX.md](docs/OPENFX.md).
+| Platform | GPU backend | Status |
+|---|---|---|
+| macOS (Apple silicon) | Metal | Primary development platform. Built and tested in CI |
+| Linux (Ubuntu 24.04) | Vulkan | Built and tested in CI |
+| Windows (x64) | DirectX 12 / Vulkan | Built and tested in CI |
 
-**Prism round trip:** "Open in Facet" from Prism, and a live link. Prism
-renders saved grades with the `facet_render` crate. See
-[docs/PRISM.md](docs/PRISM.md).
+## Getting started
 
-## Building
+### Prerequisites
 
-You need Rust 1.80 or newer and these native libraries: FFmpeg, libheif,
-Little CMS 2, LibRaw and OpenColorIO.
+- Rust 1.80 or newer ([rustup](https://rustup.rs))
+- Native libraries: FFmpeg, libheif, Little CMS 2, LibRaw and OpenColorIO
+
+**macOS (Homebrew)**
 
 ```sh
-# macOS
 brew install pkg-config ffmpeg libheif little-cms2 libraw opencolorio
+```
 
-# Ubuntu 24.04
+**Ubuntu 24.04**
+
+```sh
 sudo apt-get install pkg-config clang \
   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev libavdevice-dev \
   libheif-dev libheif-plugin-libde265 libheif-plugin-x265 liblcms2-dev libraw-dev libopencolorio-dev
+```
 
-# Windows (vcpkg; set VCPKG_ROOT and FFMPEG_DIR, as in .github/workflows/ci.yml)
+**Windows (vcpkg)**
+
+```powershell
 vcpkg install ffmpeg[avcodec,avformat,swscale,x264,x265]:x64-windows libheif:x64-windows lcms:x64-windows libraw:x64-windows opencolorio:x64-windows
 ```
 
-Then build and run:
+Then set `VCPKG_ROOT` to your vcpkg folder and `FFMPEG_DIR` to
+`%VCPKG_ROOT%\installed\x64-windows`, and add that folder's `bin` to
+`PATH`, as [the CI workflow](.github/workflows/ci.yml) does.
+
+### Build and run
 
 ```sh
-cargo run --release -p facet_app          # the app (binary: facet)
-cargo run --release -p facet_app -- path/to/Interview.facet-timeline.json
+git clone https://github.com/Emmyhack/Facet.git
+cd Facet
+cargo run --release -p facet_app
 ```
 
-Development happens on macOS on Apple silicon. CI builds and tests on
-macOS, Ubuntu and Windows.
+The binary is named `facet` and is written to `target/release/facet`.
 
 ### Smart masks (optional)
 
 Smart masks need ONNX Runtime and the models.
 
-1. Install ONNX Runtime (`brew install onnxruntime` on macOS). Facet
-   loads it at run time. It looks at `FACET_ORT_DYLIB` first, then beside
-   the executable, then the usual system folders.
+1. Install ONNX Runtime (`brew install onnxruntime` on macOS). Facet loads
+   it at run time: it looks at `FACET_ORT_DYLIB` first, then beside the
+   executable, then the usual system folders.
 2. Download the models:
 
    ```sh
@@ -111,10 +154,54 @@ Smart masks need ONNX Runtime and the models.
    The script checks each file's SHA-256. Licences and sources are listed
    in [models/README.md](models/README.md).
 
-On macOS the models run through Core ML. Set `FACET_ML_CPU=1` to force
-the CPU, or `FACET_ML_TRACE=1` to print timings.
+On macOS the models run through Core ML.
 
-## Keyboard
+## Usage
+
+Start Facet empty, or pass one file to open:
+
+```sh
+facet                                    # empty project
+facet MyGrade.facet                      # a Facet project
+facet path/to/Interview.facet-timeline.json  # a timeline sent from Prism
+facet path/to/clip.mov                   # import a clip or still
+```
+
+A typical session:
+
+1. Import clips or stills, or open the media browser (⌘L).
+2. Set each clip's input transform and the project's output transform.
+3. Build the grade as a stack of layers, using the scopes to check it.
+   Use B for before/after and W for a wipe.
+4. Save the project (⌘S) as a `.facet` file. Grab stills (G) to compare
+   and reuse looks.
+5. Export from the export dialog or the export queue.
+
+## Configuration
+
+Facet has no settings file to edit by hand. These environment variables
+change how it runs:
+
+| Variable | Effect |
+|---|---|
+| `FACET_MODELS` | Extra folder to search for smart mask models |
+| `FACET_ORT_DYLIB` | Path to the ONNX Runtime library |
+| `FACET_ML_CPU=1` | Run models on the CPU instead of Core ML |
+| `FACET_ML_TRACE=1` | Print model timings |
+| `OFX_PLUGIN_PATH` | Extra folders to search for OpenFX plugins (path list) |
+
+### Where Facet looks for files
+
+| What | macOS | Linux | Windows |
+|---|---|---|---|
+| Presets | `~/Library/Application Support/Facet/presets` | `$XDG_CONFIG_HOME/facet/presets` (default `~/.config/facet/presets`) | `%APPDATA%\Facet\presets` |
+| Models | `~/Library/Application Support/Facet/models` | `~/.local/share/facet/models` | `models` beside `facet.exe` |
+| OpenFX plugins | `/Library/OFX/Plugins` | `/usr/OFX/Plugins` | `C:\Program Files\Common Files\OFX\Plugins` |
+
+Facet also looks for models in a `models` folder beside the executable
+(and in `../Resources/models` inside a macOS app bundle).
+
+## Keyboard shortcuts
 
 | Key | Action |
 |---|---|
@@ -133,7 +220,10 @@ the CPU, or `FACET_ML_TRACE=1` to print timings.
 
 On Windows and Linux, use Ctrl in place of ⌘.
 
-## Workspace
+## Architecture
+
+Facet is a Cargo workspace. `facet_core` and `facet_gpu` contain no UI
+code.
 
 | Crate | What it holds |
 |---|---|
@@ -153,19 +243,59 @@ On Windows and Linux, use Ctrl in place of ⌘.
 | `facet_app` | The application (egui) |
 | `facet_bench` | Performance and accuracy benchmarks, and `facet_blind`, a blind test tool |
 
-`facet_core` and `facet_gpu` contain no UI code.
+Other folders:
 
-## Testing
+- `docs/`: integration guides ([OpenFX](docs/OPENFX.md),
+  [Prism](docs/PRISM.md)).
+- `models/`: smart mask model manifests and their licences.
+- `scripts/`: helper scripts, such as `fetch_models.sh`.
+
+## Development
+
+### Tests
 
 ```sh
 cargo test --workspace --release
+```
+
+- GPU tests use the machine's GPU, or a software adapter where one is
+  installed, and skip with a message when there is none.
+- The OpenFX tests build a small test plugin with the system C compiler
+  (`cc`, or the one named in `CC`).
+- GPU golden images are regenerated with
+  `FACET_BLESS=1 cargo test --release -p facet_gpu --test golden`.
+- Some still and RAW tests use your own files. Set `FACET_TEST_PHOTO` or
+  `FACET_RAW_SAMPLES` and run with `-- --ignored`. See the comments in
+  `crates/facet_image/tests`.
+
+### Benchmarks
+
+```sh
 cargo run --release -p facet_bench        # benchmarks against the release targets
 ```
 
-GPU tests skip with a message when no GPU is available. The OpenFX tests
-build a small test plugin with the system C compiler.
+### Continuous integration
 
-## Status
+[GitHub Actions](.github/workflows/ci.yml) builds every target and runs
+the full test suite on macOS, Ubuntu 24.04 and Windows for each push to
+`main` and each pull request.
+
+## Troubleshooting
+
+- **The build fails to find FFmpeg, libheif or another library.** Install
+  the [prerequisites](#prerequisites), including `pkg-config`. On Windows,
+  check `VCPKG_ROOT` and `FFMPEG_DIR`.
+- **Smart masks are missing from the app.** ONNX Runtime or the models
+  could not be found. Install ONNX Runtime, run `scripts/fetch_models.sh`,
+  and set `FACET_ORT_DYLIB` or `FACET_MODELS` if they live somewhere
+  unusual.
+- **An OpenFX plugin doesn't appear.** Install it in the standard OFX
+  folder for your platform or add its folder to `OFX_PLUGIN_PATH`.
+  GPU-only plugins aren't supported.
+- **The app reports that it needs the wgpu renderer.** No suitable GPU
+  adapter was found. Update your graphics drivers.
+
+## Project status
 
 All five planned versions (v0.1 to v0.5) are built. Known gaps:
 
@@ -181,9 +311,33 @@ All five planned versions (v0.1 to v0.5) are built. Known gaps:
 
 Open items are marked `TODO` in the code.
 
+## Contributing
+
+Bug reports and suggestions are welcome as
+[GitHub issues](https://github.com/Emmyhack/Facet/issues). Facet is
+proprietary software, so please open an issue to discuss a change before
+sending a pull request.
+
+Before submitting code:
+
+```sh
+cargo build --workspace --release --all-targets
+cargo test --workspace --release
+```
+
+Every GPU operation needs a CPU reference in `facet_core` and a test that
+holds the two together.
+
+## Related projects
+
+- [Prism](https://github.com/Emmyhack/prism), the editor Facet grades for.
+
 ## Licence
 
-Proprietary (see `Cargo.toml`). Third-party components keep their own
-licences: the OpenFX headers (BSD-3-Clause, `crates/facet_ofx/openfx`),
-the lensfun database (CC BY-SA 3.0, `crates/facet_lens/data`), and the smart mask models (see
-[models/README.md](models/README.md)).
+Facet is proprietary software (see `Cargo.toml`). All rights reserved.
+
+Third-party components keep their own licences:
+
+- OpenFX headers: BSD-3-Clause (`crates/facet_ofx/openfx`)
+- lensfun database: CC BY-SA 3.0 (`crates/facet_lens/data`)
+- Smart mask models: see [models/README.md](models/README.md)
