@@ -1100,6 +1100,60 @@ impl FacetApp {
         );
     }
 
+    /// Scene match across the whole sequence: split the clips (in order)
+    /// into scenes, then match every shot to its scene's hero. The current
+    /// clip is the hero of its scene; other scenes use their most typical
+    /// shot. Each match is an editable layer; running it again replaces them.
+    fn scene_match(&mut self) {
+        const PREFIX: &str = "Scene match: ";
+        let clips: Vec<facet_project::Clip> = self.project.clips.clone();
+        if clips.len() < 2 {
+            self.status = "Scene match needs at least two clips".into();
+            return;
+        }
+        let mut px = Vec::new();
+        for clip in &clips {
+            let Some(f) = crate::clip_strip::decode_thumbnail(&clip.path, clip.metadata.frame_count) else {
+                self.status = format!("Scene match: could not decode {}", clip.path.display());
+                return;
+            };
+            let k = f.width.div_ceil(320).max(1);
+            let f = if k > 1 { f.downscale(k) } else { f };
+            let info = self.still_info(clip);
+            let input = input_stage_for(&self.project, clip, info.as_ref());
+            let mut grade = self.project.effective_grade(clip.id, clip.metadata.frame_count / 2);
+            grade.layers.retain(|l| !l.name.starts_with(PREFIX));
+            px.push(crate::clip_strip::working_pixels(&f, &input, &grade, self.clip_geometry(clip).as_ref()));
+        }
+        let feats: Vec<_> = px.iter().map(|p| facet_core::scenes::features(p)).collect();
+        let scenes = facet_core::scenes::detect_scenes(&feats, facet_core::scenes::SCENE_THRESHOLD);
+        let current = self.clip.and_then(|id| clips.iter().position(|c| c.id == id));
+        let mut matched = 0;
+        for scene in &scenes {
+            let hero = match current {
+                Some(c) if scene.contains(&c) => c,
+                _ => facet_core::scenes::hero(&feats, scene.clone()),
+            };
+            let reference = facet_core::matching::stats(&px[hero]);
+            let hero_name = clips[hero].path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            for i in scene.clone() {
+                let layers = &mut self.project.grade_mut(clips[i].id).layers;
+                layers.retain(|l| !l.name.starts_with(PREFIX));
+                if i == hero {
+                    continue;
+                }
+                let mut layer = facet_core::matching::match_layer(&px[i], &reference);
+                layer.name = format!("{PREFIX}{hero_name}");
+                layer.id = self.project.alloc_id();
+                self.project.grade_mut(clips[i].id).layers.push(layer);
+                matched += 1;
+            }
+        }
+        self.edit_group = false;
+        self.needs_render = true;
+        self.status = format!("Scene match: {} scene(s), {matched} shot(s) matched to their scene's hero. Each match is an editable layer.", scenes.len());
+    }
+
     fn import_lut(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("Cube LUT", &["cube"]).pick_file() else { return };
         let lut = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Lut::parse_cube(&t).map_err(|e| e.to_string())) {
@@ -2225,6 +2279,7 @@ impl FacetApp {
                     self.auto_balance();
                 }
                 let mut chosen = None;
+                let mut scene_all = false;
                 ui.menu_button("Match", |ui| {
                     ui.label(egui::RichText::new("Adds an editable layer matching exposure, balance, contrast, saturation and skin").small().weak());
                     ui.menu_button("To clip", |ui| {
@@ -2238,6 +2293,10 @@ impl FacetApp {
                             }
                         }
                     });
+                    if ui.button("Scene match (all clips)").on_hover_text("Finds the scenes in the clip order and matches every shot to its scene's hero (this clip for its own scene)").clicked() {
+                        ui.close();
+                        scene_all = true;
+                    }
                     if ui.button("To image…").clicked() {
                         ui.close();
                         if let Some(p) = rfd::FileDialog::new().add_filter("Image", &["jpg", "jpeg", "png", "tif", "tiff", "heic", "webp", "exr", "dng", "cr3", "nef", "arw", "raf"]).pick_file() {
@@ -2247,6 +2306,9 @@ impl FacetApp {
                 });
                 if let Some(c) = chosen {
                     self.match_to(c);
+                }
+                if scene_all {
+                    self.scene_match();
                 }
             });
             if let Some(g) = self.current_clip().and_then(|c| c.group).and_then(|g| self.project.group(g)).map(|g| g.name.clone()) {

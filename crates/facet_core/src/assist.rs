@@ -114,42 +114,50 @@ fn vote(usable: &[Rgb], w: Rgb) -> Rgb {
     [at[0].exp2(), 1.0, at[1].exp2()]
 }
 
-/// Estimate a neutral starting point for an image (working ACEScct pixels).
-pub fn analyse(px: &[Rgb]) -> Balance {
+fn gains_of(e: Rgb) -> Rgb {
+    let y = dot(e, gamut::ap1_luma()).max(1e-6);
+    e.map(|v| (y / v.max(1e-6)).clamp(MAX_WB_STOPS.exp2().recip(), MAX_WB_STOPS.exp2()))
+}
+
+/// Linear pixels (all, and those worth measuring: not near black, not clipped).
+fn linear_and_usable(px: &[Rgb]) -> (Vec<Rgb>, Vec<Rgb>) {
     let w = gamut::ap1_luma();
-    let (to_lms, _) = ok_matrices();
     let lin: Vec<Rgb> = px.iter().map(|p| p.map(acescct_decode)).filter(|p| p.iter().all(|v| v.is_finite())).collect();
     let mut luma: Vec<f32> = lin.iter().map(|p| dot(*p, w)).collect();
     luma.sort_by(|a, b| a.total_cmp(b));
-    // Usable: not near black (noise, flare) and not clipped highlights.
     let (lo, hi) = (percentile(&luma, 0.02).max(1e-4), percentile(&luma, 0.995));
-    let usable: Vec<Rgb> = lin.iter().copied().filter(|p| {
+    let usable = lin.iter().copied().filter(|p| {
         let y = dot(*p, w);
         y > lo && y < hi && p.iter().all(|v| *v > 0.0)
     }).collect();
-    if usable.len() < 16 {
-        return Balance { gains: [1.0; 3], exposure: 0.0, contrast: 1.0, from_neutrals: false };
-    }
+    (lin, usable)
+}
 
-    // White balance, in two steps.
-    // 1. A vote: every usable pixel votes for the illuminant that would make
-    //    it grey, in a histogram of log2(r/g), log2(b/g). Grey and white
-    //    surfaces all vote for the same bin, so they form a sharp peak even
-    //    when they are a few percent of the frame; gradients (sky) and
-    //    textured colour spread their votes. A prior favours illuminants
-    //    near the Planckian locus (daylight to tungsten).
-    let mut illum = vote(&usable, w);
-    // 2. Refine on the pixels that look neutral once balanced, tightening
-    //    the neutral threshold each pass.
+/// The scene illuminant (linear AP1 ratios) and whether neutral surfaces
+/// confirmed it. None for too few usable pixels.
+pub fn illuminant(px: &[Rgb]) -> Option<(Rgb, bool)> {
+    let (_, usable) = linear_and_usable(px);
+    (usable.len() >= 16).then(|| estimate(&usable))
+}
+
+/// White balance, in two steps.
+/// 1. A vote: every usable pixel votes for the illuminant that would make
+///    it grey, in a histogram of log2(r/g), log2(b/g). Grey and white
+///    surfaces all vote for the same bin, so they form a sharp peak even
+///    when they are a few percent of the frame; gradients (sky) and
+///    textured colour spread their votes. A prior favours illuminants near
+///    the Planckian locus (daylight to tungsten).
+/// 2. Refine on the pixels that look neutral once balanced, tightening the
+///    neutral threshold each pass.
+fn estimate(usable: &[Rgb]) -> (Rgb, bool) {
+    let w = gamut::ap1_luma();
+    let (to_lms, _) = ok_matrices();
+    let mut illum = vote(usable, w);
     let mut from_neutrals = false;
-    let gains_of = |e: Rgb| {
-        let y = dot(e, w).max(1e-6);
-        e.map(|v| (y / v.max(1e-6)).clamp(MAX_WB_STOPS.exp2().recip(), MAX_WB_STOPS.exp2()))
-    };
     for limit in NEUTRAL_CHROMA {
         let g = gains_of(illum);
         let (mut sum, mut n) = ([0.0f64; 3], 0usize);
-        for p in &usable {
+        for p in usable {
             let b = [p[0] * g[0], p[1] * g[1], p[2] * g[2]];
             let lab = cct_to_lab(b.map(acescct_encode), &to_lms);
             if (lab[1] * lab[1] + lab[2] * lab[2]).sqrt() < limit * lab[0].max(0.2) / 0.6 {
@@ -166,6 +174,17 @@ pub fn analyse(px: &[Rgb]) -> Balance {
         illum = sum.map(|v| (v / n as f64) as f32);
         from_neutrals = true;
     }
+    (illum, from_neutrals)
+}
+
+/// Estimate a neutral starting point for an image (working ACEScct pixels).
+pub fn analyse(px: &[Rgb]) -> Balance {
+    let w = gamut::ap1_luma();
+    let (lin, usable) = linear_and_usable(px);
+    if usable.len() < 16 {
+        return Balance { gains: [1.0; 3], exposure: 0.0, contrast: 1.0, from_neutrals: false };
+    }
+    let (illum, from_neutrals) = estimate(&usable);
     let gains = gains_of(illum);
 
     // Exposure: the log average of the balanced image onto the key, pulled

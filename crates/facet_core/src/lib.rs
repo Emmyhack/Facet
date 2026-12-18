@@ -15,6 +15,7 @@ pub mod mask;
 pub mod matching;
 pub mod photo;
 pub mod pyramid;
+pub mod scenes;
 pub mod skin;
 pub mod skin_bench;
 pub mod tracker;
