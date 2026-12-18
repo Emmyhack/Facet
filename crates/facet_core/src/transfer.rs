@@ -13,8 +13,8 @@
 use crate::fmath as fm;
 use serde::{Deserialize, Serialize};
 
-const LOG2_10: f32 = 3.321_928_1;
-const LOG10_2: f32 = 0.301_029_99;
+const LOG2_10: f32 = std::f32::consts::LOG2_10;
+const LOG10_2: f32 = std::f32::consts::LOG10_2;
 const LN_2: f32 = std::f32::consts::LN_2;
 const LOG2_E: f32 = std::f32::consts::LOG2_E;
 

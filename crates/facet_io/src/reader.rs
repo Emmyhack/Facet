@@ -7,6 +7,7 @@ use crate::{IoError, MediaInfo};
 use facet_core::frame::Frame;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -33,6 +34,8 @@ pub struct ClipReader {
     handle: Option<JoinHandle<()>>,
     error: Arc<Mutex<Option<String>>>,
     still: bool,
+    /// Set when the reader goes away, so a still still decoding is dropped.
+    closed: Arc<AtomicBool>,
 }
 
 impl ClipReader {
@@ -45,12 +48,34 @@ impl ClipReader {
     pub fn open_with(path: &Path, source: u64, cache: Arc<Mutex<FrameCache>>, raw: &facet_image::RawOptions) -> Result<ClipReader, IoError> {
         let (tx, rx) = channel();
         let error = Arc::new(Mutex::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
         if crate::is_still(path) {
-            // TODO: decode large stills off the UI thread (a 36 MP JPEG takes ~0.15 s, a RAW ~1 s).
-            let still = facet_image::load_with(path, raw)?;
-            let info = crate::still_media_info(&still.info);
-            cache.lock().unwrap().insert((source, 0), Arc::new(still.frame));
-            return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true });
+            // The header now (cheap, and it reports unreadable files); the
+            // pixels on a thread, as a 36 MP JPEG takes ~0.15 s and a RAW ~1 s.
+            // `get` returns None until they arrive. The thread is not joined:
+            // a reader dropped mid-decode just discards the result.
+            let info = crate::still_media_info(&facet_image::probe(path)?);
+            if cache.lock().unwrap().contains((source, 0)) {
+                return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true, closed });
+            }
+            let (wcache, werror, wclosed, wpath, raw) = (cache.clone(), error.clone(), closed.clone(), path.to_path_buf(), raw.clone());
+            std::thread::Builder::new()
+                .name("facet-still".into())
+                .spawn(move || {
+                    let loaded = facet_image::load_with(&wpath, &raw);
+                    // Checked under the cache lock, which Drop takes after
+                    // setting `closed`: no frame lands after the reader is gone.
+                    let mut cache = wcache.lock().unwrap();
+                    if wclosed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match loaded {
+                        Ok(still) => cache.insert((source, 0), Arc::new(still.frame)),
+                        Err(e) => *werror.lock().unwrap() = Some(format!("Could not read {}: {e}", wpath.display())),
+                    }
+                })
+                .map_err(|e| IoError::Other(e.to_string()))?;
+            return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true, closed });
         }
         // FFmpeg contexts are not Send, so the decoder is created on its thread
         // and reports back the clip info (or the open error).
@@ -69,7 +94,7 @@ impl ClipReader {
             })
             .map_err(|e| IoError::Other(e.to_string()))?;
         let info = info_rx.recv().map_err(|e| IoError::Other(e.to_string()))??;
-        Ok(ClipReader { source, info, cache, tx, handle: Some(handle), error, still: false })
+        Ok(ClipReader { source, info, cache, tx, handle: Some(handle), error, still: false, closed })
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -113,6 +138,7 @@ impl ClipReader {
 
 impl Drop for ClipReader {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Msg::Quit);
         if let Some(h) = self.handle.take() {
             let _ = h.join();

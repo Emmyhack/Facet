@@ -69,3 +69,35 @@ fn export_matches_viewer_within_delta_e_1() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Stills open at once (header only) and decode on their own thread; a
+/// reader dropped while decoding leaves nothing in the cache.
+#[test]
+fn stills_decode_off_the_opening_thread() {
+    let dir = std::env::temp_dir().join(format!("facet_io_still_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.jpg");
+    let (w, h) = (3000u32, 2000u32);
+    let rgba: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5, 1.0]).collect();
+    facet_image::save(&path, &rgba, w, h, facet_colour::OutputTransform::Rec709, &Default::default(), &Default::default()).unwrap();
+
+    let cache = Arc::new(Mutex::new(FrameCache::new(1 << 30)));
+    let reader = ClipReader::open(&path, 7, cache.clone()).unwrap();
+    assert_eq!((reader.info().width, reader.info().height, reader.info().frame_count), (w, h, 1));
+    let f = reader.wait(0).unwrap();
+    assert_eq!((f.width, f.height), (w, h));
+    assert!(reader.get(5).is_some(), "every index is the still");
+    drop(reader);
+
+    // Dropped straight after opening: the late frame is discarded.
+    let reader = ClipReader::open(&path, 8, cache.clone()).unwrap();
+    drop(reader);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(!cache.lock().unwrap().contains((8, 0)));
+
+    // An unreadable file still fails at open.
+    let bad = dir.join("bad.jpg");
+    std::fs::write(&bad, b"not a jpeg").unwrap();
+    assert!(ClipReader::open(&bad, 9, cache).is_err());
+    std::fs::remove_dir_all(dir).ok();
+}
