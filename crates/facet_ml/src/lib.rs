@@ -566,9 +566,25 @@ impl SmartModels {
     }
 
     pub fn mattes_for(&mut self, rgb: &[f32], width: u32, height: u32, needs: [bool; LAYERS]) -> Result<Mattes, MlError> {
+        self.mattes_reusing(rgb, width, height, needs, None)
+    }
+
+    /// [`SmartModels::mattes_for`], taking the layers marked in `reuse` from
+    /// `prev` (an earlier frame's mattes of the same size) instead of running
+    /// their models. Playback uses it to run slow models on fewer frames.
+    pub fn mattes_reusing(&mut self, rgb: &[f32], width: u32, height: u32, needs: [bool; LAYERS], reuse: Option<(&Mattes, [bool; LAYERS])>) -> Result<Mattes, MlError> {
         let k = MATTE_LONG_SIDE as f32 / width.max(height) as f32;
         let (w, h) = (((width as f32 * k).round() as u32).max(1), ((height as f32 * k).round() as u32).max(1));
         let mut out = Mattes::new(w, h);
+        let mut needs = needs;
+        if let Some((prev, layers)) = reuse.filter(|(p, _)| p.width == w && p.height == h) {
+            for layer in 0..LAYERS {
+                if needs[layer] && layers[layer] && prev.present[layer] {
+                    out.set(layer as u32, prev.plane(layer as u32));
+                    needs[layer] = false;
+                }
+            }
+        }
         // The models are independent sessions: run them at once (the
         // Neural Engine, GPU and CPU work side by side).
         let trace = std::env::var_os("FACET_ML_TRACE").is_some();

@@ -121,3 +121,38 @@ fn yunet_outputs_become_face_ellipses() {
     // Soft edge: somewhere between.
     assert!((1..64).any(|k| (0.1..0.9).contains(&at(336.0 + k as f32 * 2.0, 170.0))));
 }
+
+#[test]
+fn playback_reuses_sky_from_the_previous_frame() {
+    use facet_core::frame::Frame;
+    use facet_core::matte::LAYERS;
+    use facet_ml::pipeline::{Job, MattePipeline, PLAYBACK_REUSE};
+    use std::sync::{Arc, Mutex};
+    let Some(rt) = runtime() else { return };
+    let dir = scratch("reuse");
+    // Subject: red minus blue; sky: blue minus red.
+    install_test_model(&dir, "subject", 64, [10.0, 0.0, -10.0], 0.0).unwrap();
+    install_test_model(&dir, "sky", 64, [-10.0, 0.0, 10.0], 0.0).unwrap();
+    let models = SmartModels::load(rt, &[dir.clone()]);
+    assert!(models.available(SmartKind::Subject) && models.available(SmartKind::Sky), "{:?}", models.errors);
+    let (w, h) = (96u32, 64u32);
+    let rgba = |rgb: Vec<f32>| Arc::new(Frame::from_rgba_f32(w, h, rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 1.0]).collect()));
+    let a = rgba(disc(w, h));
+    let b = rgba((0..w * h).flat_map(|_| [0.1f32, 0.2, 0.8]).collect());
+    let input = facet_colour::InputTransform::Srgb.prepare();
+    let needs = [true, false, true];
+    let mut pipe = MattePipeline::new(Arc::new(Mutex::new(models)));
+    let job = |id, frame: &Arc<Frame>, reuse| Job { id, frame: frame.clone(), input: input.clone(), geometry: None, needs, reuse };
+    pipe.submit(job(0, &a, [false; LAYERS]));
+    pipe.submit(job(1, &b, PLAYBACK_REUSE));
+    pipe.submit(job(2, &b, [false; LAYERS]));
+    let first = pipe.recv().unwrap().1.unwrap();
+    let reused = pipe.recv().unwrap().1.unwrap();
+    let exact = pipe.recv().unwrap().1.unwrap();
+    let (subject, sky) = (SmartKind::Subject.layer(), SmartKind::Sky.layer());
+    // The reusing frame has its own subject and the previous frame's sky.
+    assert_eq!(reused.plane(subject), exact.plane(subject));
+    assert_eq!(reused.plane(sky), first.plane(sky));
+    assert_ne!(exact.plane(sky), first.plane(sky), "the frames' skies differ");
+    std::fs::remove_dir_all(dir).ok();
+}

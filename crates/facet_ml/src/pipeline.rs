@@ -17,7 +17,16 @@ pub struct Job {
     pub input: InputStage,
     pub geometry: Option<FrameGeometry>,
     pub needs: [bool; LAYERS],
+    /// Layers that may be taken from the previous job's mattes instead of
+    /// running their models (see [`PLAYBACK_REUSE`]). The caller makes sure
+    /// the previous job was a neighbouring frame of the same picture.
+    pub reuse: [bool; LAYERS],
 }
+
+/// The layers playback refreshes on every other frame: sky, whose model is
+/// the slowest and whose matte changes least from frame to frame. Exports
+/// and still frames always compute every layer.
+pub const PLAYBACK_REUSE: [bool; LAYERS] = [false, false, true];
 
 pub struct MattePipeline {
     jobs: Option<Sender<Job>>,
@@ -30,7 +39,7 @@ impl MattePipeline {
     pub fn new(models: Arc<Mutex<SmartModels>>) -> MattePipeline {
         let (jobs, job_rx) = channel::<Job>();
         // Prepared inputs: a small buffer so preparation runs one frame ahead.
-        let (prep_tx, prep_rx) = sync_channel::<(u64, u32, u32, Vec<f32>, [bool; LAYERS])>(1);
+        let (prep_tx, prep_rx) = sync_channel::<(u64, u32, u32, Vec<f32>, [bool; LAYERS], [bool; LAYERS])>(1);
         let (done_tx, done) = channel();
         std::thread::spawn(move || {
             let trace = std::env::var_os("FACET_ML_TRACE").is_some();
@@ -40,16 +49,20 @@ impl MattePipeline {
                 if trace {
                     eprintln!("prep {} {:?}", j.id, t.elapsed());
                 }
-                if prep_tx.send((j.id, w, h, rgb, j.needs)).is_err() {
+                if prep_tx.send((j.id, w, h, rgb, j.needs, j.reuse)).is_err() {
                     break;
                 }
             }
         });
         std::thread::spawn(move || {
             let trace = std::env::var_os("FACET_ML_TRACE").is_some();
-            for (id, w, h, rgb, needs) in prep_rx {
+            // The previous job's mattes, for layers a job may reuse.
+            let mut last: Option<Mattes> = None;
+            for (id, w, h, rgb, needs, reuse) in prep_rx {
                 let t = std::time::Instant::now();
-                let r = models.lock().map_err(|e| e.to_string()).and_then(|mut m| m.mattes_for(&rgb, w, h, needs).map_err(|e| e.to_string()));
+                let prev = last.as_ref().filter(|_| reuse.iter().any(|r| *r)).map(|m| (m, reuse));
+                let r = models.lock().map_err(|e| e.to_string()).and_then(|mut m| m.mattes_reusing(&rgb, w, h, needs, prev).map_err(|e| e.to_string()));
+                last = r.as_ref().ok().cloned();
                 if trace {
                     eprintln!("models {id} {:?}", t.elapsed());
                 }

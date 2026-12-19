@@ -2264,7 +2264,7 @@ impl FacetApp {
                 Some(f) => {
                     let input = self.input_stage(clip);
                     let needs = self.last_program.as_ref().map(|k| k.1.smart_needs()).unwrap_or_default();
-                    self.smart.mattes(clip_id, index, &f, &input, geometry.as_ref(), needs)
+                    self.smart.mattes(clip_id, index, &f, &input, geometry.as_ref(), needs, self.transport.speed != 0)
                 }
                 None => self.mattes_bound.clone(),
             }

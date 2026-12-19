@@ -68,6 +68,12 @@ impl Mattes {
         self.present[layer as usize] = true;
     }
 
+    /// One layer's plane (width * height values).
+    pub fn plane(&self, layer: u32) -> &[f32] {
+        let n = (self.width * self.height) as usize;
+        &self.data[layer as usize * n..(layer as usize + 1) * n]
+    }
+
     /// Bilinear sample at a normalised position (pixel centres at
     /// (i + 0.5) / size), clamped at the edges. Mirrored in grade.wgsl.
     pub fn sample(&self, layer: u32, pos: [f32; 2]) -> f32 {
