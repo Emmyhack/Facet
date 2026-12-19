@@ -82,8 +82,9 @@ both.
   controllers with learnable controls, and Tangent panels through Tangent
   Hub.
 - **OpenFX:** OFX image effect plugins run as clip effects, before or
-  after the grade, in the viewer and in exports, with keyframed numeric
-  parameters. See [docs/OPENFX.md](docs/OPENFX.md).
+  after the grade, in the viewer and in exports. Every parameter can be
+  keyframed. GPU-only plugins that render through Metal run on macOS. See
+  [docs/OPENFX.md](docs/OPENFX.md).
 - **Prism round trip:** "Open in Facet" from Prism, and a live link. Prism
   renders saved grades with the `facet_render` crate. See
   [docs/PRISM.md](docs/PRISM.md).
@@ -154,7 +155,9 @@ Smart masks need ONNX Runtime and the models.
    The script checks each file's SHA-256. Licences and sources are listed
    in [models/README.md](models/README.md).
 
-On macOS the models run through Core ML.
+On macOS the models run through Core ML. During playback the sky matte
+is refreshed on every other frame. Exports and the frame you stop on
+always compute every mask.
 
 ## Usage
 
@@ -290,8 +293,10 @@ the full test suite on macOS, Ubuntu 24.04 and Windows for each push to
   and set `FACET_ORT_DYLIB` or `FACET_MODELS` if they live somewhere
   unusual.
 - **An OpenFX plugin doesn't appear.** Install it in the standard OFX
-  folder for your platform or add its folder to `OFX_PLUGIN_PATH`.
-  GPU-only plugins aren't supported.
+  folder for your platform or add its folder to `OFX_PLUGIN_PATH`. The
+  Effects panel lists the reason a plugin was skipped. Plugins that render
+  only through OpenGL, CUDA or OpenCL aren't supported, nor GPU-only
+  plugins outside macOS.
 - **The app reports that it needs the wgpu renderer.** No suitable GPU
   adapter was found. Update your graphics drivers.
 
@@ -301,13 +306,11 @@ All five planned versions (v0.1 to v0.5) are built. Known gaps:
 
 - The auto balance acceptance test needs colourists. `facet_blind make`
   builds the image pairs and `facet_blind score` scores the answers.
-- With subject, face and sky masks all in one grade, 1080p playback
-  reaches about 9 fps. Each mask on its own runs faster than 10 fps.
 - Tangent support has been tested against a mock hub only, not real
-  panels. OpenFX has been tested with Facet's own test plugin, not
-  commercial plugins.
-- OpenFX: only numeric effect parameters can be keyframed, and GPU-only
-  plugins aren't supported.
+  panels. OpenFX has been tested with Facet's own test plugins (CPU and
+  Metal), not commercial plugins.
+- OpenFX GPU rendering covers Metal buffers on macOS only. OpenGL, CUDA
+  and OpenCL plugins, and Metal textures, are not supported.
 
 Open items are marked `TODO` in the code.
 

@@ -344,6 +344,9 @@ pub struct Buffer {
     pub width: u32,
     pub height: u32,
     pub data: Vec<f32>,
+    /// When Metal renders: the id<MTLBuffer> holding the pixels, handed to
+    /// the plugin in place of `data`.
+    pub gpu: usize,
 }
 
 pub struct Clip {
@@ -582,7 +585,7 @@ pub unsafe extern "C" fn facet_clipGetImage(c: *mut c_void, _t: f64, _region: *c
     p.set_str("OfxImageEffectPropPreMultiplication", &["OfxImageOpaque"]);
     p.set_dbl("OfxImageEffectPropRenderScale", &[1.0, 1.0]);
     p.set_dbl("OfxImagePropPixelAspectRatio", &[1.0]);
-    p.set_ptr("OfxImagePropData", &[b.data.as_mut_ptr() as usize]);
+    p.set_ptr("OfxImagePropData", &[if b.gpu != 0 { b.gpu } else { b.data.as_mut_ptr() as usize }]);
     p.set_int("OfxImagePropBounds", &[0, 0, w, h]);
     p.set_int("OfxImagePropRegionOfDefinition", &[0, 0, w, h]);
     p.set_int("OfxImagePropRowBytes", &[w * 16]);
