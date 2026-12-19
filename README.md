@@ -309,8 +309,8 @@ All five planned versions (v0.1 to v0.5) are built. Known gaps:
 - Tangent support has been tested against a mock hub only, not real
   panels. OpenFX has been tested with Facet's own test plugins (CPU and
   Metal), not commercial plugins.
-- OpenFX GPU rendering covers Metal buffers on macOS only. OpenGL, CUDA
-  and OpenCL plugins, and Metal textures, are not supported.
+- OpenFX GPU rendering covers Metal (buffers and textures) on macOS only.
+  OpenGL, CUDA and OpenCL plugins are not supported.
 
 Open items are marked `TODO` in the code.
 

@@ -344,9 +344,10 @@ pub struct Buffer {
     pub width: u32,
     pub height: u32,
     pub data: Vec<f32>,
-    /// When Metal renders: the id<MTLBuffer> holding the pixels, handed to
-    /// the plugin in place of `data`.
+    /// When Metal renders: the id<MTLBuffer> (or id<MTLTexture>, with
+    /// `texture`) holding the pixels, handed to the plugin in place of `data`.
     pub gpu: usize,
+    pub texture: bool,
 }
 
 pub struct Clip {
@@ -588,7 +589,8 @@ pub unsafe extern "C" fn facet_clipGetImage(c: *mut c_void, _t: f64, _region: *c
     p.set_ptr("OfxImagePropData", &[if b.gpu != 0 { b.gpu } else { b.data.as_mut_ptr() as usize }]);
     p.set_int("OfxImagePropBounds", &[0, 0, w, h]);
     p.set_int("OfxImagePropRegionOfDefinition", &[0, 0, w, h]);
-    p.set_int("OfxImagePropRowBytes", &[w * 16]);
+    // Row bytes mean nothing for a texture: 0, as the standard says.
+    p.set_int("OfxImagePropRowBytes", &[if b.texture { 0 } else { w * 16 }]);
     p.set_str("OfxImagePropField", &["OfxImageFieldNone"]);
     p.set_str("OfxImagePropUniqueIdentifier", &[&format!("facet-{}-{}", c.name, images.len())]);
     let boxed = Box::new(p);

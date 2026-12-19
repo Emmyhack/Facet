@@ -10,13 +10,14 @@
 //!   with one value (no animation). Other types are listed but not shown.
 //! - Property, image effect, parameter, memory, multithread and message
 //!   suites.
-//! - Metal buffer rendering (OpenFX 1.5) on macOS, for plugins that cannot
-//!   render on the CPU ([`metal`]). No interacts, OpenGL, CUDA or OpenCL.
+//! - Metal rendering (OpenFX 1.5: buffers or textures) on macOS, for
+//!   plugins that cannot render on the CPU ([`metal`]). No interacts,
+//!   OpenGL, CUDA or OpenCL.
 //!
 //! Facet animates parameters itself: each render sets the values at its
 //! frame.
 //!
-//! TODO: tiles, OpenGL and CUDA render suites, Metal textures, overlays.
+//! TODO: tiles, OpenGL, CUDA and OpenCL render suites, overlays.
 //!
 //! The suite tables are C (src/shim.c, laid out by the official OpenFX
 //! headers in openfx/include); their functions are Rust (host.rs).
@@ -90,7 +91,9 @@ fn host() -> *mut OfxHost {
         p.set_int("OfxImageEffectInstancePropSequentialRender", &[0]);
         p.set_str("OfxImageEffectPropOpenGLRenderSupported", &["false"]);
         p.set_str("OfxImageEffectPropCPURenderSupported", &["true"]);
-        p.set_str("OfxImageEffectPropMetalRenderSupported", &[if metal::available() { "true" } else { "false" }]);
+        let metal = if metal::available() { "true" } else { "false" };
+        p.set_str("OfxImageEffectPropMetalRenderSupported", &[metal]);
+        p.set_str("OfxImageEffectPropMetalTextureSupported", &[metal]);
         p.set_int("OfxImageEffectPropRenderQualityDraft", &[0]);
         p.set_str("OfxImageEffectHostPropNativeOrigin", &["OfxImageEffectHostPropNativeOriginBottomLeft"]);
         p.set_ptr("OfxPropHostOSHandle", &[0]);
@@ -201,7 +204,7 @@ pub struct Plugin {
     pub bundle: PathBuf,
     pub context: String,
     pub params: Vec<ParamInfo>,
-    /// The plugin renders only through Metal buffers (it cannot use the CPU).
+    /// The plugin renders only through Metal (it cannot use the CPU).
     pub metal_only: bool,
     raw: *const OfxPlugin,
     descriptor: Box<Effect>,
@@ -370,7 +373,7 @@ fn describe(raw: *const OfxPlugin, bundle: &Path, lib: Arc<libloading::Library>)
         return fail(format!("{id}: needs clips other than Source and Output"));
     }
     let metal_only = !cpu_supported(&ctx.props);
-    if metal_only && !(metal_supported(&ctx.props) && metal::available()) {
+    if metal_only && !((metal_buffers(&ctx.props) || metal_textures(&ctx.props)) && metal::available()) {
         let mut apis: Vec<&str> = [("OfxImageEffectPropOpenGLRenderSupported", "OpenGL"), ("OfxImageEffectPropCudaRenderSupported", "CUDA"), ("OfxImageEffectPropOpenCLRenderSupported", "OpenCL"), ("OfxImageEffectPropMetalRenderSupported", "Metal")]
             .into_iter()
             .filter(|(k, _)| matches!(ctx.props.str(k).as_deref(), Some("true" | "needed")))
@@ -379,7 +382,7 @@ fn describe(raw: *const OfxPlugin, bundle: &Path, lib: Arc<libloading::Library>)
         if apis.is_empty() {
             apis.push("a GPU");
         }
-        let hosted = if cfg!(target_os = "macos") { "Facet hosts Metal buffer rendering only" } else { "Facet renders plugins on the CPU only on this platform" };
+        let hosted = if cfg!(target_os = "macos") { "Facet hosts Metal rendering only" } else { "Facet renders plugins on the CPU only on this platform" };
         return fail(format!("{id}: renders only through {}; {hosted}", apis.join(" or ")));
     }
     let params = ctx.params.params.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|p| info(p)).collect();
@@ -406,8 +409,19 @@ fn cpu_supported(p: &PropSet) -> bool {
 
 /// Whether a descriptor or instance can render through Metal buffers
 /// ("needed" counts as "true", as the standard says).
-fn metal_supported(p: &PropSet) -> bool {
+fn metal_buffers(p: &PropSet) -> bool {
     matches!(p.str("OfxImageEffectPropMetalRenderSupported").as_deref(), Some("true" | "needed"))
+}
+
+/// Whether a descriptor or instance can render through Metal textures.
+fn metal_textures(p: &PropSet) -> bool {
+    matches!(p.str("OfxImageEffectPropMetalTextureSupported").as_deref(), Some("true" | "needed"))
+}
+
+/// The GPU images of a Metal render, kept alive until its work is done.
+enum MetalImages {
+    Buffers(metal::Buffer, metal::Buffer),
+    Textures(metal::Texture, metal::Texture),
 }
 
 /// A plugin instance: parameters set, frames rendered.
@@ -527,20 +541,34 @@ impl Instance {
         let (src, out) = unsafe { (&*src, &*out) };
         let args = PropSet::default();
         // A plugin that cannot render on the CPU (on the instance, which may
-        // override its descriptor) gets Metal buffers and Facet's queue.
-        let gpu = if !cpu_supported(&self.effect.props) && metal_supported(&self.effect.props) {
+        // override its descriptor) gets Metal images and Facet's queue:
+        // buffers when it takes them, otherwise textures.
+        let p = &self.effect.props;
+        let gpu = if !cpu_supported(p) && (metal_buffers(p) || metal_textures(p)) {
             let queue = metal::queue().ok_or_else(|| format!("{}: needs Metal, and there is no Metal device", self.plugin.label))?;
-            let fail = |_| format!("{}: could not allocate Metal buffers", self.plugin.label);
+            let fail = |_| format!("{}: could not allocate Metal images", self.plugin.label);
             let pixels = flip(rgba);
-            let (s, o) = (metal::Buffer::with(&pixels).map_err(fail)?, metal::Buffer::zeroed(n).map_err(fail)?);
-            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: s.ptr() });
-            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: o.ptr() });
-            args.set_int("OfxImageEffectPropMetalEnabled", &[1]);
+            let (images, s, o, texture) = if metal_buffers(p) {
+                let (s, o) = (metal::Buffer::with(&pixels).map_err(fail)?, metal::Buffer::zeroed(n).map_err(fail)?);
+                args.set_int("OfxImageEffectPropMetalEnabled", &[1]);
+                args.set_int("OfxImageEffectPropMetalTextureEnabled", &[0]);
+                let (sp, op) = (s.ptr(), o.ptr());
+                (MetalImages::Buffers(s, o), sp, op, false)
+            } else {
+                let zeros = vec![0.0; n];
+                let (s, o) = (metal::Texture::new(Some(&pixels), width, height).map_err(fail)?, metal::Texture::new(Some(&zeros), width, height).map_err(fail)?);
+                args.set_int("OfxImageEffectPropMetalEnabled", &[0]);
+                args.set_int("OfxImageEffectPropMetalTextureEnabled", &[1]);
+                let (sp, op) = (s.ptr(), o.ptr());
+                (MetalImages::Textures(s, o), sp, op, true)
+            };
+            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: s, texture });
+            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: o, texture });
             args.set_ptr("OfxImageEffectPropMetalCommandQueue", &[queue]);
-            Some((s, o))
+            Some(images)
         } else {
-            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: flip(rgba), gpu: 0 });
-            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: vec![0.0; n], gpu: 0 });
+            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: flip(rgba), gpu: 0, texture: false });
+            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: vec![0.0; n], gpu: 0, texture: false });
             None
         };
         args.set_dbl("OfxPropTime", &[time]);
@@ -556,12 +584,14 @@ impl Instance {
         src.buffer.lock().unwrap().take();
         let result = out.buffer.lock().unwrap().take().map(|b| b.data);
         // The plugin queued its Metal work without waiting for it: wait,
-        // then read the shared buffer (the source buffer stays alive until then).
+        // then read the output (the source stays alive until then).
+        let failed = |e: String| format!("{}: Metal render failed ({e})", self.plugin.label);
         let result = match gpu {
-            Some((_src, o)) => {
-                metal::finish().map_err(|e| format!("{}: Metal render failed ({e})", self.plugin.label))?;
+            Some(MetalImages::Buffers(_src, o)) => {
+                metal::finish().map_err(failed)?;
                 Some(o.read(n))
             }
+            Some(MetalImages::Textures(_src, o)) => Some(o.read().map_err(failed)?),
             None => result,
         };
         if !ok(st) {

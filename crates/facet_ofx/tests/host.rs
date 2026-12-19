@@ -126,30 +126,33 @@ fn hosts_a_metal_only_plugin() {
         assert!(plugins.is_empty(), "a Metal only plugin needs a Metal device");
         return;
     }
-    assert_eq!(plugins.len(), 1, "{skipped:?}");
-    let p = &plugins[0];
-    assert!(p.metal_only && p.id == "org.facet.test.MetalGain");
-    let mut inst = Instance::new(p.clone()).unwrap();
-    // 5 x 4, top row first: green comes back as the row's height measured
-    // from the bottom (OFX coordinates), so the top row is near 1.
-    let (w, h) = (5u32, 4u32);
-    let frame: Vec<f32> = (0..w * h).flat_map(|i| [0.01 * i as f32, 0.0, 0.3, 0.75]).collect();
-    for (gain, t) in [(2.0f32, 0.0), (0.5, 1.0)] {
-        inst.set("gain", &ParamValue::Numbers(vec![f64::from(gain)])).unwrap();
-        let out = inst.render(&frame, w, h, t).unwrap();
-        for (i, (a, b)) in frame.chunks(4).zip(out.chunks(4)).enumerate() {
-            let row = i as u32 / w;
-            let up = (f32::from((h - 1 - row) as u16) + 0.5) / h as f32;
-            assert!((b[0] - a[0] * gain).abs() < 1e-6 && (b[2] - a[2] * gain).abs() < 1e-6, "gain {gain}: {a:?} {b:?}");
-            assert!((b[1] - up).abs() < 1e-6 && b[3] == a[3], "row {row}: {b:?}");
+    assert_eq!(plugins.len(), 2, "{skipped:?}");
+    let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["org.facet.test.MetalGain", "org.facet.test.MetalTexture"]);
+    // The same picture through Metal buffers and through Metal textures.
+    for p in &plugins {
+        assert!(p.metal_only);
+        let mut inst = Instance::new(p.clone()).unwrap();
+        // 5 x 4, top row first: green comes back as the row's height
+        // measured from the bottom (OFX coordinates), so the top row is near 1.
+        let (w, h) = (5u32, 4u32);
+        let frame: Vec<f32> = (0..w * h).flat_map(|i| [0.01 * i as f32, 0.0, 0.3, 0.75]).collect();
+        for (gain, t) in [(2.0f32, 0.0), (0.5, 1.0)] {
+            inst.set("gain", &ParamValue::Numbers(vec![f64::from(gain)])).unwrap();
+            let out = inst.render(&frame, w, h, t).unwrap_or_else(|e| panic!("{}: {e}", p.id));
+            for (i, (a, b)) in frame.chunks(4).zip(out.chunks(4)).enumerate() {
+                let row = i as u32 / w;
+                let up = ((h - 1 - row) as f32 + 0.5) / h as f32;
+                assert!((b[0] - a[0] * gain).abs() < 1e-6 && (b[2] - a[2] * gain).abs() < 1e-6, "{} gain {gain}: {a:?} {b:?}", p.id);
+                assert!((b[1] - up).abs() < 1e-6 && b[3] == a[3], "{} row {row}: {b:?}", p.id);
+            }
+        }
+        // Many frames back to back: each waits for its own GPU work.
+        let big: Vec<f32> = (0..256 * 128 * 4).map(|i| (i % 89) as f32 / 89.0).collect();
+        for _ in 0..8 {
+            let out = inst.render(&big, 256, 128, 0.0).unwrap();
+            assert!(big.chunks(4).zip(out.chunks(4)).all(|(a, b)| (b[0] - a[0] * 0.5).abs() < 1e-6), "{}", p.id);
         }
     }
-    // Many frames back to back: each waits for its own GPU work.
-    let big: Vec<f32> = (0..256 * 128 * 4).map(|i| (i % 89) as f32 / 89.0).collect();
-    for _ in 0..8 {
-        let out = inst.render(&big, 256, 128, 0.0).unwrap();
-        assert!(big.chunks(4).zip(out.chunks(4)).all(|(a, b)| (b[0] - a[0] * 0.5).abs() < 1e-6));
-    }
-    drop(inst);
     std::fs::remove_dir_all(dir).ok();
 }

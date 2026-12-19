@@ -32,8 +32,8 @@ that plugin's bundle when the clip is shown.
 | Pixels | RGBA, 32-bit float, full frames, render scale 1, opaque |
 | Parameters | Double (1–3D), RGB, RGBA, Integer (1–3D), Boolean, Choice, String. Groups, pages and buttons are accepted but not shown. All shown parameters can be keyframed |
 | Suites | Property, Image Effect, Parameter, Memory, Multithread, Message (v1, v2) |
-| GPU rendering | Metal buffers (OpenFX 1.5) on macOS, for plugins that cannot render on the CPU |
-| Not supported | Interacts and overlays, tiles, multi-resolution, OpenGL, CUDA and OpenCL rendering, Metal textures, temporal access, parametric parameters |
+| GPU rendering | Metal buffers and Metal textures (OpenFX 1.5) on macOS, for plugins that cannot render on the CPU |
+| Not supported | Interacts and overlays, tiles, multi-resolution, OpenGL, CUDA and OpenCL rendering, temporal access, parametric parameters |
 
 A plugin that needs anything outside this list is skipped when its
 bundle loads, and the reason is shown under the Effects panel.
@@ -41,17 +41,21 @@ bundle loads, and the reason is shown under the Effects panel.
 ## GPU-only plugins (Metal)
 
 A plugin that sets `OfxImageEffectPropCPURenderSupported` to `"false"` and
-`OfxImageEffectPropMetalRenderSupported` to `"true"` (or `"needed"`)
-renders through Metal on macOS. Facet advertises Metal buffer support on
-its host descriptor and, for each render:
+supports Metal buffers (`OfxImageEffectPropMetalRenderSupported`) or Metal
+textures (`OfxImageEffectPropMetalTextureSupported`) renders through Metal
+on macOS. Facet advertises both on its host descriptor and, for each
+render:
 
-1. copies the frame into a shared-storage `MTLBuffer` (rows bottom up, as
-   OFX expects) and allocates the output buffer;
-2. sets `OfxImageEffectPropMetalEnabled` to 1 and passes its
-   `id<MTLCommandQueue>` in `OfxImageEffectPropMetalCommandQueue`;
-3. after the render action returns, commits an empty command buffer on the
-   queue and waits for it, so all the work the plugin queued has finished,
-   then reads the output.
+1. copies the frame into a shared-storage `MTLBuffer` when the plugin takes
+   buffers, otherwise into an `RGBA32Float` `MTLTexture` (rows bottom up,
+   as OFX expects, in both), and allocates the output;
+2. sets `OfxImageEffectPropMetalEnabled` (buffers) or
+   `OfxImageEffectPropMetalTextureEnabled` (textures) to 1, the other to 0,
+   and passes its `id<MTLCommandQueue>` in
+   `OfxImageEffectPropMetalCommandQueue`; a texture image's row bytes are 0;
+3. after the render action returns, commits a command buffer on the queue
+   and waits for it, so all the work the plugin queued has finished, then
+   reads the output.
 
 Plugins that can render on the CPU keep rendering on the CPU. A plugin
 that renders only through OpenGL, CUDA or OpenCL (or through Metal with no
@@ -71,9 +75,9 @@ with the reason.
     queue and shared buffers.
 - `tests/plugin/gain.c` is a test plugin written only against the official
   headers. The tests compile and host it.
-- `tests/plugin/metal_gain.m` holds a Metal-only test plugin (a compute
-  kernel queued without waiting, as the standard asks) and an OpenGL-only
-  one that must be skipped.
+- `tests/plugin/metal_gain.m` holds Metal-only test plugins, one taking
+  buffers and one taking textures (compute kernels queued without waiting,
+  as the standard asks), and an OpenGL-only one that must be skipped.
 - Effects are stored per clip (`facet_project::EffectSpec`) and applied in
   the viewer and in exports.
 
@@ -90,5 +94,5 @@ and text parameters hold each key's value until the next key (they step).
 Values are held before the first key and after the last.
 
 TODOs: easing for effect keys; OpenGL, CUDA and OpenCL render suites;
-Metal textures; handing the plugin wgpu's own Metal buffers instead of
+handing the plugin wgpu's own Metal buffers instead of
 copying through shared memory.
