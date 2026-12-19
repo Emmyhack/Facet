@@ -998,7 +998,7 @@ impl FacetApp {
                         if ui.small_button("↺").on_hover_text("Default").clicked() {
                             next = info.default.clone();
                         }
-                        if let ParamValue::Numbers(_) = current {
+                        {
                             let keyed = spec.is_keyed(&info.name);
                             let here = spec.has_key(&info.name, frame);
                             let glyph = egui::RichText::new(if here { "◆" } else { "◇" }).color(if keyed { ui.visuals().selection.bg_fill } else { ui.visuals().weak_text_color() });
@@ -1012,11 +1012,11 @@ impl FacetApp {
                         }
                     });
                     match (key, &next) {
-                        (Some(true), ParamValue::Numbers(v)) => spec.set_key(&info.name, v, frame),
+                        (Some(true), v) => spec.set_key(&info.name, &crate::effects::from_ofx(v), frame),
                         (Some(false), _) => spec.remove_key(&info.name, frame),
                         _ if next == current => {}
                         // An animated parameter (or any, with Auto key) keys its edits.
-                        (_, ParamValue::Numbers(v)) if spec.is_keyed(&info.name) || auto_key => spec.set_key(&info.name, v, frame),
+                        (_, v) if spec.is_keyed(&info.name) || auto_key => spec.set_key(&info.name, &crate::effects::from_ofx(v), frame),
                         _ => {
                             spec.params.insert(info.name.clone(), crate::effects::from_ofx(&next));
                         }

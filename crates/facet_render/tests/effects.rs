@@ -69,7 +69,7 @@ fn clip_effects_render_as_in_facet() {
     let media = dir.join("shot.mov");
     let mut params = std::collections::BTreeMap::new();
     params.insert("gain".to_string(), facet_project::EffectParam::Numbers(vec![0.5]));
-    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle, label: "Gain".into(), enabled: true, params, after: false, tracks: Vec::new() };
+    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle, label: "Gain".into(), enabled: true, params, after: false, tracks: Vec::new(), holds: Vec::new() };
     let path = dir.join("p.facet");
     project(&media, effect).save(&path).unwrap();
 
@@ -135,7 +135,7 @@ fn clip_effects_render_as_in_facet() {
 fn clip_effects_need_the_ofx_feature() {
     let dir = scratch("noofx");
     let media = dir.join("shot.mov");
-    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle: dir.join("none"), label: "Gain".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new() };
+    let effect = EffectSpec { plugin: "org.facet.test.Gain".into(), bundle: dir.join("none"), label: "Gain".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new(), holds: Vec::new() };
     let path = dir.join("p.facet");
     project(&media, effect).save(&path).unwrap();
     let lib = GradeLibrary::open(&path).unwrap();

@@ -102,11 +102,14 @@ pub struct EffectSpec {
     /// Keyframes of numeric parameters (one track per component).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<EffectTrack>,
+    /// Keyframes of integer, boolean, choice and text parameters: each key
+    /// holds its value until the next one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<EffectHold>,
 }
 
-/// Keyframes of one component of a numeric effect parameter. Choice,
-/// boolean, integer and text parameters do not animate.
-/// TODO: hold keys for integer and choice parameters.
+/// Keyframes of one component of a numeric effect parameter. They ease
+/// between keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EffectTrack {
     pub param: String,
@@ -116,25 +119,54 @@ pub struct EffectTrack {
     pub keys: Vec<facet_core::grade::Key>,
 }
 
+/// Keyframes of an effect parameter that cannot be blended (integer,
+/// boolean, choice or text): the whole value steps at each key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectHold {
+    pub param: String,
+    /// Sorted by frame.
+    pub keys: Vec<HoldKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoldKey {
+    pub frame: u64,
+    pub value: EffectParam,
+}
+
+impl EffectHold {
+    /// The value at `frame`: the last key at or before it, or the first key
+    /// before the first.
+    pub fn value(&self, frame: u64) -> Option<&EffectParam> {
+        self.keys.iter().rev().find(|k| k.frame <= frame).or(self.keys.first()).map(|k| &k.value)
+    }
+}
+
 impl EffectSpec {
     /// Whether any parameter changes over the clip.
     pub fn is_animated(&self) -> bool {
-        self.tracks.iter().any(|t| t.keys.len() > 1)
+        self.tracks.iter().any(|t| t.keys.len() > 1) || self.holds.iter().any(|h| h.keys.windows(2).any(|w| w[0].value != w[1].value))
+    }
+
+    /// Whether any parameter has keyframes.
+    pub fn has_keys(&self) -> bool {
+        !self.tracks.is_empty() || !self.holds.is_empty()
     }
 
     /// Whether `param` has keyframes.
     pub fn is_keyed(&self, param: &str) -> bool {
-        self.tracks.iter().any(|t| t.param == param && !t.keys.is_empty())
+        self.tracks.iter().any(|t| t.param == param && !t.keys.is_empty()) || self.holds.iter().any(|h| h.param == param && !h.keys.is_empty())
     }
 
     /// Whether `param` has a key at `frame`.
     pub fn has_key(&self, param: &str, frame: u64) -> bool {
         self.tracks.iter().any(|t| t.param == param && t.keys.iter().any(|k| k.frame == frame))
+            || self.holds.iter().any(|h| h.param == param && h.keys.iter().any(|k| k.frame == frame))
     }
 
-    /// The spec with keyframed parameters resolved at `frame` (no tracks).
+    /// The spec with keyframed parameters resolved at `frame` (no keys).
     pub fn at(&self, frame: u64) -> EffectSpec {
-        let mut out = EffectSpec { tracks: Vec::new(), ..self.clone() };
+        let mut out = EffectSpec { tracks: Vec::new(), holds: Vec::new(), ..self.clone() };
         for t in &self.tracks {
             if let (Some(v), Some(EffectParam::Numbers(n))) = (facet_core::anim::track_value(&t.keys, frame), out.params.get_mut(&t.param)) {
                 if let Some(slot) = n.get_mut(t.component) {
@@ -142,14 +174,35 @@ impl EffectSpec {
                 }
             }
         }
+        for h in &self.holds {
+            if let Some(v) = h.value(frame) {
+                out.params.insert(h.param.clone(), v.clone());
+            }
+        }
         out
     }
 
-    /// Key every component of a numeric parameter at `frame` with `value`
-    /// (the parameter's static value becomes it too, so it is always set).
-    pub fn set_key(&mut self, param: &str, value: &[f64], frame: u64) {
-        self.params.insert(param.to_string(), EffectParam::Numbers(value.to_vec()));
-        for (component, v) in value.iter().enumerate() {
+    /// Key `param` at `frame` with `value` (the parameter's static value
+    /// becomes it too, so it is always set). Numbers key each component and
+    /// ease between keys; other values hold until the next key.
+    pub fn set_key(&mut self, param: &str, value: &EffectParam, frame: u64) {
+        self.params.insert(param.to_string(), value.clone());
+        let EffectParam::Numbers(numbers) = value else {
+            let i = match self.holds.iter().position(|h| h.param == param) {
+                Some(i) => i,
+                None => {
+                    self.holds.push(EffectHold { param: param.to_string(), keys: Vec::new() });
+                    self.holds.len() - 1
+                }
+            };
+            let keys = &mut self.holds[i].keys;
+            match keys.binary_search_by_key(&frame, |k| k.frame) {
+                Ok(j) => keys[j].value = value.clone(),
+                Err(j) => keys.insert(j, HoldKey { frame, value: value.clone() }),
+            }
+            return;
+        };
+        for (component, v) in numbers.iter().enumerate() {
             let i = match self.tracks.iter().position(|t| t.param == param && t.component == component) {
                 Some(i) => i,
                 None => {
@@ -167,6 +220,10 @@ impl EffectSpec {
             t.keys.retain(|k| k.frame != frame);
         }
         self.tracks.retain(|t| !t.keys.is_empty());
+        for h in self.holds.iter_mut().filter(|h| h.param == param) {
+            h.keys.retain(|k| k.frame != frame);
+        }
+        self.holds.retain(|h| !h.keys.is_empty());
     }
 
     /// Forget `param`'s keyframes, keeping its value at `frame`.
@@ -175,6 +232,7 @@ impl EffectSpec {
             self.params.insert(param.to_string(), v);
         }
         self.tracks.retain(|t| t.param != param);
+        self.holds.retain(|h| h.param != param);
     }
 }
 
@@ -545,11 +603,11 @@ mod tests {
 
     #[test]
     fn effect_parameters_animate() {
-        let mut e = EffectSpec { plugin: "p".into(), bundle: PathBuf::new(), label: "Glow".into(), enabled: true, params: BTreeMap::new(), after: true, tracks: Vec::new() };
+        let mut e = EffectSpec { plugin: "p".into(), bundle: PathBuf::new(), label: "Glow".into(), enabled: true, params: BTreeMap::new(), after: true, tracks: Vec::new(), holds: Vec::new() };
         e.params.insert("mode".into(), EffectParam::Ints(vec![2]));
         assert!(!e.is_keyed("tint") && e.at(5) == e);
-        e.set_key("tint", &[0.0, 1.0, 0.5], 10);
-        e.set_key("tint", &[1.0, 1.0, 0.5], 20);
+        e.set_key("tint", &EffectParam::Numbers(vec![0.0, 1.0, 0.5]), 10);
+        e.set_key("tint", &EffectParam::Numbers(vec![1.0, 1.0, 0.5]), 20);
         assert!(e.is_animated() && e.is_keyed("tint") && e.has_key("tint", 20) && !e.has_key("tint", 15));
         let num = |e: &EffectSpec, f: u64| match e.at(f).params.get("tint") {
             Some(EffectParam::Numbers(n)) => n.clone(),
@@ -561,23 +619,60 @@ mod tests {
         assert_eq!(num(&e, 99), vec![1.0, 1.0, 0.5]);
         assert!(e.at(15).tracks.is_empty() && e.at(15).params["mode"] == EffectParam::Ints(vec![2]));
         // Re-keying a frame replaces it; removing keys drops empty tracks.
-        e.set_key("tint", &[0.4, 1.0, 0.5], 20);
+        e.set_key("tint", &EffectParam::Numbers(vec![0.4, 1.0, 0.5]), 20);
         assert_eq!(num(&e, 20)[0], 0.4f32 as f64);
         e.remove_key("tint", 10);
         assert!(!e.is_animated() && e.is_keyed("tint"));
         e.remove_key("tint", 20);
         assert!(e.tracks.is_empty());
         // Clearing keeps the value at the frame.
-        e.set_key("tint", &[0.0, 0.0, 0.0], 0);
-        e.set_key("tint", &[1.0, 1.0, 1.0], 10);
+        e.set_key("tint", &EffectParam::Numbers(vec![0.0, 0.0, 0.0]), 0);
+        e.set_key("tint", &EffectParam::Numbers(vec![1.0, 1.0, 1.0]), 10);
         e.clear_keys("tint", 5);
         assert!(e.tracks.is_empty() && e.params["tint"] == EffectParam::Numbers(vec![0.5, 0.5, 0.5]));
         // Saved projects round trip, and old ones (no tracks) load.
-        e.set_key("tint", &[0.2, 0.2, 0.2], 3);
+        e.set_key("tint", &EffectParam::Numbers(vec![0.2, 0.2, 0.2]), 3);
         let json = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<EffectSpec>(&json).unwrap(), e);
         let old: EffectSpec = serde_json::from_str(r#"{"plugin":"p","bundle":"","label":"x"}"#).unwrap();
-        assert!(old.tracks.is_empty() && old.enabled && !old.after);
+        assert!(old.tracks.is_empty() && old.holds.is_empty() && old.enabled && !old.after);
+    }
+
+    #[test]
+    fn effect_choices_and_text_hold_between_keys() {
+        let mut e = EffectSpec { plugin: "p".into(), bundle: PathBuf::new(), label: "Look".into(), enabled: true, params: BTreeMap::new(), after: false, tracks: Vec::new(), holds: Vec::new() };
+        let ints = |e: &EffectSpec, f: u64| e.at(f).params.get("mode").cloned();
+        e.set_key("mode", &EffectParam::Ints(vec![1]), 10);
+        assert!(e.is_keyed("mode") && e.has_keys() && !e.is_animated(), "one key is a constant");
+        e.set_key("mode", &EffectParam::Ints(vec![3]), 20);
+        e.set_key("title", &EffectParam::Text("A".into()), 0);
+        e.set_key("title", &EffectParam::Text("B".into()), 15);
+        assert!(e.is_animated() && e.has_key("mode", 20) && !e.has_key("mode", 15));
+        // Held before the first key, stepping at each key, held after the last.
+        for (f, m) in [(0, 1), (10, 1), (19, 1), (20, 3), (500, 3)] {
+            assert_eq!(ints(&e, f), Some(EffectParam::Ints(vec![m])), "frame {f}");
+        }
+        assert_eq!(e.at(14).params["title"], EffectParam::Text("A".into()));
+        assert_eq!(e.at(15).params["title"], EffectParam::Text("B".into()));
+        assert!(e.at(15).holds.is_empty());
+        // Keys stay sorted, and re-keying a frame replaces it.
+        e.set_key("mode", &EffectParam::Ints(vec![2]), 5);
+        e.set_key("mode", &EffectParam::Ints(vec![7]), 20);
+        assert_eq!(e.holds[0].keys.iter().map(|k| k.frame).collect::<Vec<_>>(), vec![5, 10, 20]);
+        assert_eq!(ints(&e, 30), Some(EffectParam::Ints(vec![7])));
+        // Integers above f32 precision stay exact.
+        e.set_key("seed", &EffectParam::Ints(vec![16_777_217]), 0);
+        assert_eq!(e.at(0).params["seed"], EffectParam::Ints(vec![16_777_217]));
+        // Removing and clearing.
+        e.remove_key("mode", 5);
+        e.remove_key("mode", 10);
+        e.remove_key("mode", 20);
+        assert!(!e.is_keyed("mode"));
+        e.clear_keys("title", 20);
+        assert!(!e.is_keyed("title") && e.params["title"] == EffectParam::Text("B".into()));
+        // Round trip.
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<EffectSpec>(&json).unwrap(), e);
     }
 
     #[test]

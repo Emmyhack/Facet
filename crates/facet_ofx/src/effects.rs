@@ -77,7 +77,7 @@ impl Effects {
 
     /// A new spec for a plugin, at its defaults.
     pub fn spec(p: &Plugin) -> EffectSpec {
-        EffectSpec { plugin: p.id.clone(), bundle: p.bundle.clone(), label: p.label.clone(), enabled: true, params: Default::default(), after: false, tracks: Vec::new() }
+        EffectSpec { plugin: p.id.clone(), bundle: p.bundle.clone(), label: p.label.clone(), enabled: true, params: Default::default(), after: false, tracks: Vec::new(), holds: Vec::new() }
     }
 
     /// Forget an owner's instances (effects removed or reordered).
@@ -127,7 +127,7 @@ impl Effects {
             let inst = self.instances.get_mut(&key).unwrap();
             // Keyframed parameters at this frame (time is the clip frame).
             let resolved;
-            let spec = if spec.tracks.is_empty() {
+            let spec = if !spec.has_keys() {
                 spec
             } else {
                 resolved = spec.at(time.max(0.0).round() as u64);

@@ -63,7 +63,7 @@ fn frames_run_through_a_clips_effects() {
     spec.enabled = false;
     assert!(fx.apply(1, std::slice::from_ref(&spec), &frame, 0.0).is_none());
     // A missing plugin is an error that names the effect.
-    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new() };
+    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new(), holds: Vec::new() };
     assert!(fx.apply(2, &[missing], &frame, 0.0).unwrap().unwrap_err().contains("Gone"));
     // After the grade: skipped by `apply`, run by `apply_after` on RGBA.
     let mut after = Effects::spec(&plugin);
@@ -76,12 +76,21 @@ fn frames_run_through_a_clips_effects() {
     assert!(fx.apply_after(3, &both[..1], &graded, w, h, 0.0).is_none());
     // Keyframed gain: 1 at frame 0, 3 at frame 10; time is the clip frame.
     let mut anim = Effects::spec(&plugin);
-    anim.set_key("gain", &[1.0], 0);
-    anim.set_key("gain", &[3.0], 10);
+    anim.set_key("gain", &EffectParam::Numbers(vec![1.0]), 0);
+    anim.set_key("gain", &EffectParam::Numbers(vec![3.0]), 10);
     for (t, g) in [(0.0, 1.0f32), (5.0, 2.0), (10.0, 3.0), (40.0, 3.0)] {
         let out = fx.apply(4, std::slice::from_ref(&anim), &frame, t).unwrap().unwrap();
         let (a, b) = (frame.signal_at(1, 1), out.signal_at(1, 1));
         assert!((b[0] - a[0] * g).abs() < 1e-5, "frame {t}: {a:?} {b:?}");
+    }
+    // Keyframed choice: Red until frame 10, then Blue (gain 2 on that channel only).
+    let mut step = Effects::spec(&plugin);
+    step.set_key("channel", &EffectParam::Ints(vec![1]), 0);
+    step.set_key("channel", &EffectParam::Ints(vec![3]), 10);
+    for (t, red, blue) in [(0.0, 2.0f32, 1.0f32), (9.0, 2.0, 1.0), (10.0, 1.0, 2.0), (40.0, 1.0, 2.0)] {
+        let out = fx.apply(5, std::slice::from_ref(&step), &frame, t).unwrap().unwrap();
+        let (a, b) = (frame.signal_at(3, 2), out.signal_at(3, 2));
+        assert!((b[0] - a[0] * red).abs() < 1e-5 && (b[2] - a[2] * blue).abs() < 1e-5 && (b[1] - a[1]).abs() < 1e-6, "frame {t}: {a:?} {b:?}");
     }
     std::fs::remove_dir_all(dir).ok();
 }
