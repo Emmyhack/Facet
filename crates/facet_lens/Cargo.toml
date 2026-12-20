@@ -9,3 +9,6 @@ description = "Lens correction profiles from the bundled lensfun database"
 [dependencies]
 facet_core.workspace = true
 roxmltree = "0.20"
+
+[lints]
+workspace = true

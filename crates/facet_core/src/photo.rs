@@ -54,6 +54,7 @@ impl PreparedPhoto {
     /// the full size grain does when it is scaled down, so the strength
     /// drops with their area's square root (their width).
     pub fn set_pixel_scale(&mut self, scale: f32) {
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // rejects NaN as well
         if !(scale > 0.0) || scale == 1.0 {
             return;
         }
@@ -264,7 +265,7 @@ mod tests {
         // Low contrast stripes on a hazy (bright dark channel) field.
         // Tall enough that the texture radius (0.25% of the height) spans pixels.
         let (w, h) = (256u32, 1024u32);
-        let src = |x: u32, _y: u32| if (x / 4) % 2 == 0 { [0.50; 3] } else { [0.46; 3] };
+        let src = |x: u32, _y: u32| if (x / 4).is_multiple_of(2) { [0.50; 3] } else { [0.46; 3] };
         let p = Pyramid::build(w, h, src);
         let contrast = |c: PhotoControls| {
             let pc = PreparedPhoto::new(&c);

@@ -188,6 +188,7 @@ impl Thumbnails {
 
     /// The thumbnail texture, regraded when `grade` changed (unless `defer`,
     /// used while a control is being dragged).
+    #[allow(clippy::too_many_arguments)]
     pub fn texture(&mut self, ctx: &egui::Context, id: ClipId, input: &InputStage, grade: &Grade, output: OutputTransform, geometry: Option<ClipGeometry>, defer: bool) -> Option<egui::TextureId> {
         while let Ok((cid, f)) = self.rx.try_recv() {
             if let Some(e) = self.entries.get_mut(&cid) {

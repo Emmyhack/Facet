@@ -3,6 +3,7 @@ name = "facet_gpu"
 description = "Facet wgpu pipeline: WGSL implementation of every grade operation, matching facet_core."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -16,3 +17,6 @@ thiserror.workspace = true
 [dev-dependencies]
 bytemuck = "1"
 exr = "1.74"
+
+[lints]
+workspace = true

@@ -224,7 +224,7 @@ fn every_format_writes_and_reads_back() {
         assert_eq!((back.frame.width, back.frame.height), (w, h), "{format:?}");
         assert_eq!(back.info.icc.as_deref(), Some(profile.as_slice()), "{format:?} ICC");
         assert!(back.info.icc_input.is_some(), "{format:?}");
-        assert_eq!(back.info.metadata.exif.as_deref(), Some(m.exif.as_slice()).filter(|_| format != StillFormat::Tiff16).or(back.info.metadata.exif.as_deref()), "{format:?} EXIF");
+        assert_eq!(back.info.metadata.exif.as_deref(), (format != StillFormat::Tiff16).then_some(m.exif.as_slice()).or(back.info.metadata.exif.as_deref()), "{format:?} EXIF");
         assert!(back.info.metadata.exif.is_some(), "{format:?} EXIF missing");
         assert_eq!(back.info.metadata.xmp.as_deref(), Some(m.xmp.as_slice()), "{format:?} XMP");
         let iptc_supported = matches!(format, StillFormat::Jpeg { .. } | StillFormat::Png { .. } | StillFormat::Tiff16);

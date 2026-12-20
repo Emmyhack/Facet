@@ -12,11 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+/// What an export or batch ends with: the files written, or why it failed.
+pub type Outcome = Result<Vec<String>, String>;
+
 pub struct ExportJob {
     pub total: u64,
     pub done: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
-    pub result: Arc<Mutex<Option<Result<Vec<String>, String>>>>,
+    pub result: Arc<Mutex<Option<Outcome>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -26,7 +29,7 @@ impl ExportJob {
     }
 
     /// Ok holds warnings (metadata a format could not carry).
-    pub fn finished(&self) -> Option<Result<Vec<String>, String>> {
+    pub fn finished(&self) -> Option<Outcome> {
         self.result.lock().unwrap().clone()
     }
 }
@@ -533,7 +536,7 @@ mod tests {
             }
             // Keep the disk small: finished outputs can go.
             let done = job.done.load(Ordering::Relaxed) as usize;
-            if done > 0 && done % 25 == 0 && samples.last().map(|s| s.0) != Some(done) {
+            if done > 0 && done.is_multiple_of(25) && samples.last().map(|s| s.0) != Some(done) {
                 samples.push((done, memory().0));
             }
             while removed + 1 < done {

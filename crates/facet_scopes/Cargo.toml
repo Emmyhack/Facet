@@ -3,6 +3,7 @@ name = "facet_scopes"
 description = "Facet scopes: waveform, RGB parade, vectorscope and histogram (GPU compute with CPU reference)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -13,3 +14,6 @@ bytemuck = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 facet_colour.workspace = true
+
+[lints]
+workspace = true

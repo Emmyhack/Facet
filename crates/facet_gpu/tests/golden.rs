@@ -83,7 +83,7 @@ fn cases() -> Vec<(&'static str, InputTransform, Grade, OutputTransform)> {
     vec![
         ("neutral_rec709", InputTransform::Rec709, Grade::default(), OutputTransform::Rec709),
         ("neutral_slog3_srgb", InputTransform::SLog3SGamut3Cine, Grade::default(), OutputTransform::Srgb),
-        ("primaries", InputTransform::Rec709, one(Operation::Primaries(prim.clone())), OutputTransform::Rec709),
+        ("primaries", InputTransform::Rec709, one(Operation::Primaries(prim)), OutputTransform::Rec709),
         ("curves", InputTransform::Rec709, one(Operation::Curves(curves.clone())), OutputTransform::Rec709),
         ("hue_curves", InputTransform::Srgb, one(Operation::HueCurves(hue.clone())), OutputTransform::Srgb),
         ("lut_rec709", InputTransform::Rec709, one(lut_op.clone()), OutputTransform::Rec709),

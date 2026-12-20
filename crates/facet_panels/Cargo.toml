@@ -2,6 +2,7 @@
 name = "facet_panels"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Control panels for Facet: Tangent (through Tangent Hub) and generic MIDI"
 
@@ -15,3 +16,6 @@ facet_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 midir = { version = "0.10", optional = true }
+
+[lints]
+workspace = true

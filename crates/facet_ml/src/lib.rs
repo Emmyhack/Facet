@@ -584,7 +584,8 @@ impl SmartModels {
         // The models are independent sessions: run them at once (the
         // Neural Engine, GPU and CPU work side by side).
         let trace = std::env::var_os("FACET_ML_TRACE").is_some();
-        let results: Vec<(usize, Result<(u32, u32, Vec<f32>), MlError>)> = std::thread::scope(|scope| {
+        type Run = Result<(u32, u32, Vec<f32>), MlError>;
+        let results: Vec<(usize, Run)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = self
                 .models
                 .iter_mut()

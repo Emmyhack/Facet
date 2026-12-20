@@ -89,7 +89,7 @@ impl RenderQueue {
 
     /// Advance: collect a finished job, then start the next waiting one.
     /// Returns finished items (for status messages) and finished proxies.
-    pub fn tick(&mut self, gpu: &Arc<GpuContext>) -> (Vec<(String, Result<Vec<String>, String>)>, Vec<ProxyDone>) {
+    pub fn tick(&mut self, gpu: &Arc<GpuContext>) -> (Vec<(String, crate::export::Outcome)>, Vec<ProxyDone>) {
         let mut finished = Vec::new();
         let mut proxies = Vec::new();
         for item in &mut self.items {

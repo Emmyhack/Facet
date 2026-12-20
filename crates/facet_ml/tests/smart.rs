@@ -37,7 +37,7 @@ fn subject_model_makes_a_matte() {
     install_test_model(&dir, "subject", 64, [10.0, 0.0, -10.0], 0.0).unwrap();
     // A broken manifest for the face model: reported, not fatal.
     std::fs::write(dir.join("face.json"), "{ not json").unwrap();
-    let mut models = SmartModels::load(rt, &[dir.clone()]);
+    let mut models = SmartModels::load(rt, std::slice::from_ref(&dir));
     assert!(models.available(SmartKind::Subject) && models.available(SmartKind::Background));
     assert!(!models.available(SmartKind::Face) && !models.available(SmartKind::Sky));
     assert_eq!(models.errors.len(), 1, "{:?}", models.errors);
@@ -81,7 +81,7 @@ fn input_size_can_be_changed() {
     let m = std::fs::read_to_string(dir.join("subject.json")).unwrap();
     let m = m.replacen('{', "{\"set_input_size\": true,", 1).replace("\"width\": 64", "\"width\": 32").replace("\"height\": 64", "\"height\": 32");
     std::fs::write(dir.join("subject.json"), m).unwrap();
-    let mut models = SmartModels::load(rt, &[dir.clone()]);
+    let mut models = SmartModels::load(rt, std::slice::from_ref(&dir));
     assert!(models.errors.is_empty(), "{:?}", models.errors);
     let mattes = models.mattes(&disc(320, 180), 320, 180).unwrap();
     let (centre, corner) = (mattes.sample(0, [0.5, 0.5]), mattes.sample(0, [0.01, 0.01]));
@@ -133,7 +133,7 @@ fn playback_reuses_sky_from_the_previous_frame() {
     // Subject: red minus blue; sky: blue minus red.
     install_test_model(&dir, "subject", 64, [10.0, 0.0, -10.0], 0.0).unwrap();
     install_test_model(&dir, "sky", 64, [-10.0, 0.0, 10.0], 0.0).unwrap();
-    let models = SmartModels::load(rt, &[dir.clone()]);
+    let models = SmartModels::load(rt, std::slice::from_ref(&dir));
     assert!(models.available(SmartKind::Subject) && models.available(SmartKind::Sky), "{:?}", models.errors);
     let (w, h) = (96u32, 64u32);
     let rgba = |rgb: Vec<f32>| Arc::new(Frame::from_rgba_f32(w, h, rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 1.0]).collect()));

@@ -145,7 +145,7 @@ fn rows(path: &Path) -> Result<Vec<(u32, String)>, String> {
         .filter_map(|l| {
             let mut f = l.split(',');
             let pair = f.next()?.trim().parse().ok()?;
-            let side = f.last()?.trim().to_uppercase();
+            let side = f.next_back()?.trim().to_uppercase();
             Some((pair, side))
         })
         .collect())

@@ -31,6 +31,7 @@ impl Plane<'_> {
 
 /// Pack planar YUV into interleaved left aligned 16 bit [Y, Cb, Cr, A].
 /// `sub_x` / `sub_y` are log2 chroma subsampling (1 for 4:2:x).
+#[allow(clippy::too_many_arguments)]
 pub fn pack_yuv(width: usize, height: usize, bits: u32, sub_x: u32, sub_y: u32, y: Plane, u: Plane, v: Plane) -> Vec<u16> {
     let wide = bits > 8;
     let shift = 16 - bits;
@@ -68,7 +69,7 @@ pub fn pack_yuv(width: usize, height: usize, bits: u32, sub_x: u32, sub_y: u32, 
                     (chroma(&u, cx), chroma(&v, cx))
                 } else {
                     let nx = (cx + 1).min(cw - 1);
-                    ((chroma(&u, cx) + chroma(&u, nx) + 1) / 2, (chroma(&v, cx) + chroma(&v, nx) + 1) / 2)
+                    ((chroma(&u, cx) + chroma(&u, nx)).div_ceil(2), (chroma(&v, cx) + chroma(&v, nx)).div_ceil(2))
                 }
             };
             let o = &mut line[x * 4..x * 4 + 4];

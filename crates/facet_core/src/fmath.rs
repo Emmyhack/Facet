@@ -9,11 +9,12 @@
 //!
 //! Accuracy versus the exact function: about 1 ULP over the normal f32 range.
 
-const LN2_INV2: f32 = 2.885_390_08; // 2 / ln 2
+const LN2_INV2: f32 = 2.885_39; // 2 / ln 2
 
 /// log2 for x > 0. Returns -inf for 0 and NaN for negative input.
 #[inline]
 pub fn log2(x: f32) -> f32 {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN fails `x > 0.0` too
     if !(x > 0.0) {
         return if x == 0.0 { f32::NEG_INFINITY } else { f32::NAN };
     }

@@ -53,19 +53,19 @@ mod imp {
 
     impl Buffer {
         /// A buffer holding a copy of `values`.
-        pub fn with(values: &[f32]) -> Result<Buffer, ()> {
+        pub fn with(values: &[f32]) -> Result<Buffer, String> {
             Self::make(values.as_ptr().cast(), std::mem::size_of_val(values))
         }
 
         /// A buffer of `len` zeros.
-        pub fn zeroed(len: usize) -> Result<Buffer, ()> {
+        pub fn zeroed(len: usize) -> Result<Buffer, String> {
             Self::make(std::ptr::null(), len * 4)
         }
 
-        fn make(bytes: *const c_void, length: usize) -> Result<Buffer, ()> {
+        fn make(bytes: *const c_void, length: usize) -> Result<Buffer, String> {
             let ptr = unsafe { facet_metal_buffer(bytes, length as c_ulong) };
             if ptr.is_null() {
-                Err(())
+                Err(format!("could not allocate a {length} byte Metal buffer"))
             } else {
                 Ok(Buffer { ptr })
             }
@@ -100,14 +100,14 @@ mod imp {
     impl Texture {
         /// A width x height texture holding `pixels` (RGBA, rows in memory
         /// order), or zeros when None.
-        pub fn new(pixels: Option<&[f32]>, width: u32, height: u32) -> Result<Texture, ()> {
+        pub fn new(pixels: Option<&[f32]>, width: u32, height: u32) -> Result<Texture, String> {
             let len = (width * height * 4) as usize;
             if pixels.is_some_and(|p| p.len() != len) {
-                return Err(());
+                return Err("texture size does not match its pixels".into());
             }
             let ptr = unsafe { facet_metal_texture(pixels.map_or(std::ptr::null(), |p| p.as_ptr()), c_ulong::from(width), c_ulong::from(height)) };
             if ptr.is_null() {
-                Err(())
+                Err(format!("could not allocate a {width} x {height} Metal texture"))
             } else {
                 Ok(Texture { ptr, len })
             }
@@ -137,6 +137,8 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    const NO_METAL: &str = "Metal is not available on this platform";
+
     pub fn queue() -> Option<usize> {
         None
     }
@@ -149,11 +151,11 @@ mod imp {
     pub struct Buffer(());
 
     impl Buffer {
-        pub fn with(_values: &[f32]) -> Result<Buffer, ()> {
-            Err(())
+        pub fn with(_values: &[f32]) -> Result<Buffer, String> {
+            Err(NO_METAL.into())
         }
-        pub fn zeroed(_len: usize) -> Result<Buffer, ()> {
-            Err(())
+        pub fn zeroed(_len: usize) -> Result<Buffer, String> {
+            Err(NO_METAL.into())
         }
         pub fn ptr(&self) -> usize {
             0
@@ -167,14 +169,14 @@ mod imp {
     pub struct Texture(());
 
     impl Texture {
-        pub fn new(_pixels: Option<&[f32]>, _width: u32, _height: u32) -> Result<Texture, ()> {
-            Err(())
+        pub fn new(_pixels: Option<&[f32]>, _width: u32, _height: u32) -> Result<Texture, String> {
+            Err(NO_METAL.into())
         }
         pub fn ptr(&self) -> usize {
             0
         }
         pub fn read(&self) -> Result<Vec<f32>, String> {
-            Err("Metal is not available on this platform".into())
+            Err(NO_METAL.into())
         }
     }
 }

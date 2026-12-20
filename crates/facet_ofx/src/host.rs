@@ -2,7 +2,12 @@
 //! tables (shim.c) point at. Every handle is a pointer to one of the boxed
 //! structs here; they live as long as the descriptor or instance that owns
 //! them. Locks are taken briefly and never across a call into a plugin.
-
+//!
+//! The `unsafe extern "C"` functions are only called by plugins, through
+//! the suite tables. Their contract is the OpenFX standard's: handles are
+//! the pointers this host gave out (each is checked for null and its kind
+//! before use) and out-pointers are valid for writing.
+#![allow(clippy::missing_safety_doc)]
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
@@ -358,7 +363,9 @@ pub struct Clip {
     pub name: String,
     pub props: PropSet,
     pub buffer: Mutex<Option<Buffer>>,
-    /// Image property sets handed out during a render.
+    /// Image property sets handed out during a render. Boxed: plugins hold
+    /// pointers to them, which must not move when the list grows.
+    #[allow(clippy::vec_box)]
     images: Mutex<Vec<Box<PropSet>>>,
 }
 

@@ -1,6 +1,7 @@
 //! The host against a plugin built from the official OpenFX headers: a
 //! bundle is compiled with the system C compiler, loaded, described and
-//! rendered.
+//! rendered. Not on Windows: the test plugins build with a Unix C compiler.
+#![cfg(not(windows))]
 
 use facet_ofx::{load, Instance, ParamKind, ParamValue};
 use std::path::{Path, PathBuf};
@@ -38,11 +39,10 @@ fn build_bundle(dir: &Path) -> Option<PathBuf> {
 }
 
 #[test]
-#[cfg(not(windows))]
 fn hosts_a_plugin_built_from_the_official_headers() {
     let dir = std::env::temp_dir().join(format!("facet_ofx_{}", std::process::id()));
     let Some(bundle) = build_bundle(&dir) else { return };
-    assert_eq!(facet_ofx::find_bundles(&[dir.clone()]), [bundle.clone()]);
+    assert_eq!(facet_ofx::find_bundles(std::slice::from_ref(&dir)), std::slice::from_ref(&bundle));
 
     let (plugins, skipped) = load(&bundle).unwrap();
     assert_eq!(plugins.len(), 1);

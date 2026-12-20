@@ -62,7 +62,7 @@ fn transcode(source: &Path, output: &Path, divisor: u32, done: &AtomicU64, cance
     let rate = if stream.avg_frame_rate().numerator() > 0 { stream.avg_frame_rate() } else { stream.rate() };
     let (fps_num, fps_den) = (rate.numerator().max(1), rate.denominator().max(1));
     let mut ctx = ff::codec::context::Context::from_parameters(stream.parameters())?;
-    ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0, ..Default::default() });
+    ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
     let mut decoder = ctx.decoder().video()?;
     let (w, h) = proxy_size(decoder.width(), decoder.height(), divisor);
 

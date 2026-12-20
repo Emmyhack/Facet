@@ -234,7 +234,7 @@ impl Tangent {
         if *v == *p {
             return;
         }
-        *v = p.clone();
+        *v = *p;
         drop(v);
         if let Some(s) = self.stream.lock().unwrap().as_mut() {
             s.write_all(&Out::new(ALL_CHANGE).frame()).ok();

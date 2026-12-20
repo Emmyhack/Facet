@@ -9,6 +9,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Formatting, lints (warnings are errors) and the minimum Rust version.
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Install native libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev libavdevice-dev \
+            libheif-dev libheif-plugin-libde265 libheif-plugin-x265 liblcms2-dev libraw-dev libopencolorio-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo +stable fmt --all -- --check
+      - name: Clippy
+        run: cargo +stable clippy --workspace --all-targets -- -D warnings
+      - name: Minimum Rust version (rust-version in Cargo.toml)
+        run: cargo +1.95 check --workspace --all-targets
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

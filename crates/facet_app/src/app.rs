@@ -17,6 +17,9 @@ use facet_project::{ClipId, ClipMetadata, History, Project};
 use facet_scopes::gpu::{GpuScopes, ScopeKind};
 use facet_scopes::{ScopeLayout, HI, LO, SKIN_LINE_DEGREES};
 use std::collections::HashMap;
+
+/// A change to the looks library, run once the panel has been drawn.
+type LibraryAction = Box<dyn FnOnce(&mut crate::library::Library) -> Result<(), String>>;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -806,7 +809,7 @@ impl FacetApp {
             }
             let items: Vec<crate::library::Item> = lib.search(&lp.query, lp.pack.as_deref(), lp.favourites).into_iter().cloned().collect();
             let mut apply = None;
-            let mut action: Option<Box<dyn FnOnce(&mut crate::library::Library) -> Result<(), String>>> = None;
+            let mut action: Option<LibraryAction> = None;
             egui::ScrollArea::vertical().id_salt("library_items").max_height(240.0).show(ui, |ui| {
                 for item in &items {
                     ui.horizontal(|ui| {
@@ -1120,7 +1123,7 @@ impl FacetApp {
         let g = self.project.grade(self.clip?)?;
         let l = g.layers.iter().find(|l| Some(l.id) == self.selected_layer)?;
         l.operations.iter().find_map(|o| match o {
-            Operation::Primaries(p) => Some(p.clone()),
+            Operation::Primaries(p) => Some(*p),
             _ => None,
         })
     }
@@ -1787,10 +1790,8 @@ impl FacetApp {
             let (ow, oh) = g.oriented_size(sw, sh);
             // "Original" is the picture's own shape after any quarter turns.
             let aspect = crop_aspect.map(|a| if a == 0.0 { ow as f32 / oh as f32 } else { a });
-            if changed_aspect || straighten.changed() || g.rotate != before.rotate {
-                if aspect.is_some() || g.straighten != 0.0 {
-                    g.crop = g.constrained_crop(sw, sh, aspect);
-                }
+            if (changed_aspect || straighten.changed() || g.rotate != before.rotate) && (aspect.is_some() || g.straighten != 0.0) {
+                g.crop = g.constrained_crop(sw, sh, aspect);
             }
             ui.label(egui::RichText::new("Crop (fraction of the picture)").small().weak());
             let c = &mut g.crop;
@@ -2113,11 +2114,11 @@ impl FacetApp {
     }
 
     fn gallery_texture(&mut self, ctx: &egui::Context, still: &facet_project::GalleryStill) -> Option<egui::TextureId> {
-        if !self.gallery_tex.contains_key(&still.id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.gallery_tex.entry(still.id) {
             let img = image::open(&still.image).ok()?.to_rgb8();
             let (w, h) = img.dimensions();
             let ci = egui::ColorImage::from_rgb([w as usize, h as usize], img.as_raw());
-            self.gallery_tex.insert(still.id, ctx.load_texture(format!("still {}", still.id), ci, egui::TextureOptions::LINEAR));
+            slot.insert(ctx.load_texture(format!("still {}", still.id), ci, egui::TextureOptions::LINEAR));
         }
         self.gallery_tex.get(&still.id).map(|t| t.id())
     }

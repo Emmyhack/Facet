@@ -3,6 +3,7 @@ name = "facet_app"
 description = "Facet: colour grading application."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -41,3 +42,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [dev-dependencies]
 libc = "0.2"
 kamadak-exif = "0.6"
+
+[lints]
+workspace = true

@@ -118,7 +118,7 @@ impl Lut {
             (None, Some(n)) => (LutKind::ThreeD, n),
             (None, None) => return Err(CubeError::NoSize),
         };
-        if size < 2 || size > 256 {
+        if !(2..=256).contains(&size) {
             return Err(CubeError::Parse { line: 0, msg: format!("unsupported size {size}") });
         }
         let lut = Lut { kind, size, domain_min: dmin, domain_max: dmax, title, data };

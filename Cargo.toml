@@ -3,10 +3,17 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 license = "Proprietary"
-rust-version = "1.80"
+rust-version = "1.95"
+
+# Lints for every crate (each opts in with `[lints] workspace = true`).
+[workspace.lints.clippy]
+# Index loops read as the maths in colour and matrix code.
+needless_range_loop = "allow"
+# chunks_exact is the house style for pixel data; as_chunks reads worse.
+chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
 facet_core = { path = "crates/facet_core" }

@@ -180,7 +180,7 @@ fn info(p: &Param) -> Option<ParamInfo> {
         .map(|k| {
             let pick = |a: &[f64], b: &[f64]| a.get(k).copied().filter(|v| sane(*v)).or(b.get(k).copied().filter(|v| sane(*v)));
             let lo = pick(&lo, &min).unwrap_or(if matches!(kind, ParamKind::Colour(_)) { 0.0 } else { -1.0 });
-            let hi = pick(&hi, &max).unwrap_or(if matches!(kind, ParamKind::Colour(_)) { 1.0 } else { 1.0 });
+            let hi = pick(&hi, &max).unwrap_or(1.0);
             (lo, hi.max(lo))
         })
         .collect();
@@ -551,7 +551,7 @@ impl Instance {
         let p = &self.effect.props;
         let gpu = if !cpu_supported(p) && (metal_buffers(p) || metal_textures(p)) {
             let queue = metal::queue().ok_or_else(|| format!("{}: needs Metal, and there is no Metal device", self.plugin.label))?;
-            let fail = |_| format!("{}: could not allocate Metal images", self.plugin.label);
+            let fail = |e: String| format!("{}: {e}", self.plugin.label);
             let pixels = flip(rgba);
             let (images, s, o, texture) = if metal_buffers(p) {
                 let (s, o) = (metal::Buffer::with(&pixels).map_err(fail)?, metal::Buffer::zeroed(n).map_err(fail)?);

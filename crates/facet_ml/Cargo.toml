@@ -3,6 +3,7 @@ name = "facet_ml"
 description = "On-device models for Facet (smart masks) through ONNX Runtime, loaded at run time: without the runtime or a model, the features hide."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -19,3 +20,6 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["coreml"
 
 [dev-dependencies]
 facet_image.workspace = true
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@ name = "facet_io"
 description = "Facet media IO: FFmpeg decode/encode, still images, frame cache."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -14,3 +15,6 @@ rayon = "1"
 
 [dev-dependencies]
 facet_colour.workspace = true
+
+[lints]
+workspace = true

@@ -46,8 +46,7 @@ fn layer(id: u64, ops: Vec<Operation>) -> Layer {
 /// exposure, curves, hue curves, a qualifier and window mask, Skin Fidelity
 /// with Skin Protect, a blended layer, a group layer, and a crop.
 fn project(media: &Path) -> Project {
-    let mut p = Project::default();
-    p.output_transform = OutputTransform::Rec709;
+    let mut p = Project { output_transform: OutputTransform::Rec709, ..Default::default() };
     let meta = ClipMetadata { width: 96, height: 64, fps_num: 24000, fps_den: 1001, frame_count: 240, codec: "prores".into(), pixel_format: "yuv422p10le".into() };
     let id = p.add_clip(media.to_path_buf(), InputTransform::Rec709, meta);
     let mut prim = layer(
@@ -79,12 +78,7 @@ fn project(media: &Path) -> Project {
                 enabled: true,
                 combine: Combine::Add,
                 invert: false,
-                source: MaskSource::Window(Window {
-                    shape: Shape::Circle { center: [0.2, 0.8], size: [0.15, 0.1], rotation: 20.0 },
-                    feather_inside: 0.02,
-                    feather_outside: 0.05,
-                    ..Default::default()
-                }),
+                source: MaskSource::Window(Window { shape: Shape::Circle { center: [0.2, 0.8], size: [0.15, 0.1], rotation: 20.0 }, feather_inside: 0.02, feather_outside: 0.05 }),
             },
         ],
     };

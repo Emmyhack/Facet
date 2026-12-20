@@ -58,7 +58,7 @@ impl ClipReader {
             if cache.lock().unwrap().contains((source, 0)) {
                 return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true, closed });
             }
-            let (wcache, werror, wclosed, wpath, raw) = (cache.clone(), error.clone(), closed.clone(), path.to_path_buf(), raw.clone());
+            let (wcache, werror, wclosed, wpath, raw) = (cache.clone(), error.clone(), closed.clone(), path.to_path_buf(), *raw);
             std::thread::Builder::new()
                 .name("facet-still".into())
                 .spawn(move || {

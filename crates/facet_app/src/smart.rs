@@ -23,12 +23,15 @@ use std::sync::{Arc, Mutex};
 
 pub type Models = Arc<Mutex<SmartModels>>;
 
+/// The loaded models, and why there are none when the runtime is missing.
+type Loaded = (Models, Option<String>);
+
 type Key = (u64, u64, Option<ClipGeometry>, InputStage, [bool; facet_core::matte::LAYERS]);
 
 #[derive(Default)]
 pub struct SmartState {
     /// Set once the background load finishes.
-    loaded: Arc<Mutex<Option<(Models, Option<String>)>>>,
+    loaded: Arc<Mutex<Option<Loaded>>>,
     /// (clip, frame, geometry, input, needs) of the newest mattes, and
     /// whether they reused layers of an earlier frame.
     cache: Option<(Key, Arc<Mattes>, bool)>,

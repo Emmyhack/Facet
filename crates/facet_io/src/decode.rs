@@ -51,7 +51,7 @@ impl VideoDecoder {
         let stream = input.streams().best(ff::media::Type::Video).ok_or_else(|| IoError::Other("no video stream".into()))?;
         let stream_index = stream.index();
         let mut ctx = ff::codec::context::Context::from_parameters(stream.parameters())?;
-        ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0, ..Default::default() });
+        ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
         let decoder = ctx.decoder().video()?;
         let tb = stream.time_base();
         let rate = if stream.avg_frame_rate().numerator() > 0 { stream.avg_frame_rate() } else { stream.rate() };

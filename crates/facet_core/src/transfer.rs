@@ -165,10 +165,10 @@ pub fn srgb_encode(x: f32) -> f32 {
 
 // ---- ACEScct (S-2016-001) -----------------------------------------------
 
-const CCT_A: f32 = 10.540_237_741_654_5;
-const CCT_B: f32 = 0.072_905_534_195_835_5;
+const CCT_A: f32 = 10.540_237;
+const CCT_B: f32 = 0.072_905_53;
 const CCT_X_BRK: f32 = 0.007_812_5;
-const CCT_Y_BRK: f32 = 0.155_251_141_552_511;
+const CCT_Y_BRK: f32 = 0.155_251_15;
 
 pub fn acescct_encode(x: f32) -> f32 {
     if x <= CCT_X_BRK {
@@ -189,10 +189,10 @@ pub fn acescct_decode(y: f32) -> f32 {
 // ---- Sony S-Log3 (code value / 1023) --------------------------------------
 
 pub fn slog3_decode(x: f32) -> f32 {
-    if x >= 171.210_29 / 1023.0 {
+    if x >= 171.210_3 / 1023.0 {
         pow10((x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01
     } else {
-        (x * 1023.0 - 95.0) * 0.011_25 / (171.210_29 - 95.0)
+        (x * 1023.0 - 95.0) * 0.011_25 / (171.210_3 - 95.0)
     }
 }
 
@@ -200,7 +200,7 @@ pub fn slog3_encode(y: f32) -> f32 {
     if y >= 0.011_25 {
         (420.0 + log10((y + 0.01) / 0.19) * 261.5) / 1023.0
     } else {
-        (y * (171.210_29 - 95.0) / 0.011_25 + 95.0) / 1023.0
+        (y * (171.210_3 - 95.0) / 0.011_25 + 95.0) / 1023.0
     }
 }
 
@@ -229,7 +229,7 @@ pub fn vlog_encode(y: f32) -> f32 {
 // ---- Canon Log 3 (v1.2, IRE signal, scene reflection) ---------------------
 
 pub fn clog3_decode(x: f32) -> f32 {
-    let y = if x < 0.097_465_473 {
+    let y = if x < 0.097_465_47 {
         -(pow10((0.127_839_01 - x) / 0.367_268_45) - 1.0) / 14.983_25
     } else if x <= 0.152_778_91 {
         (x - 0.125_122_19) / 1.975_479_8
@@ -306,7 +306,7 @@ pub fn logc4_encode(y: f32) -> f32 {
 
 const BMD_A: f32 = 0.086_928_76;
 const BMD_B: f32 = 0.005_494_072;
-const BMD_C: f32 = 0.530_013_34;
+const BMD_C: f32 = 0.530_013_3;
 const BMD_D: f32 = 8.283_606;
 const BMD_E: f32 = 0.092_465_75;
 const BMD_LIN_CUT: f32 = 0.005;
@@ -391,7 +391,7 @@ pub fn pq_decode(v: f32) -> f32 {
 
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
-const HLG_C: f32 = 0.559_910_73;
+const HLG_C: f32 = 0.559_910_7;
 /// Scene light of reference white (signal 0.75, BT.2408).
 pub const HLG_REFERENCE: f32 = 0.264_962_56;
 

@@ -23,8 +23,7 @@ fn source(w: u32, h: u32) -> Frame {
 
 /// A project whose clip runs `effect` and then an exposure lift.
 fn project(media: &Path, effect: EffectSpec) -> Project {
-    let mut p = Project::default();
-    p.output_transform = OutputTransform::Rec709;
+    let mut p = Project { output_transform: OutputTransform::Rec709, ..Default::default() };
     let meta = ClipMetadata { width: 32, height: 16, fps_num: 24, fps_den: 1, frame_count: 10, codec: "prores".into(), pixel_format: "rgb48".into() };
     let id = p.add_clip(media.to_path_buf(), InputTransform::Rec709, meta);
     p.grade_mut(id).layers.push(Layer { id: 1, name: "prim".into(), operations: vec![Operation::Primaries(Primaries { exposure: 0.4, ..Default::default() })], ..Default::default() });

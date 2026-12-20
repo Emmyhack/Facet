@@ -137,7 +137,7 @@ pub fn match_layer(target: &[Rgb], reference: &ShotStats) -> Layer {
     // Exposure: line up the medians.
     let master = (reference.luma[4] - t0.luma[4] - dot(offset, w)).clamp(-0.5, 0.5);
     let mut prim = Primaries { offset: Wheel { rgb: offset, master }, ..Default::default() };
-    let mut layer = Layer { name: "Shot match".into(), operations: vec![Operation::Primaries(prim.clone())], ..Default::default() };
+    let mut layer = Layer { name: "Shot match".into(), operations: vec![Operation::Primaries(prim)], ..Default::default() };
 
     // 2. Tone: a straight line in ACEScct (contrast about the median)
     // fitted to the 2nd..98th luminance percentiles. A gamma in linear light
@@ -158,7 +158,7 @@ pub fn match_layer(target: &[Rgb], reference: &ShotStats) -> Layer {
         let t = stats(&apply(&layer, target));
         if t.chroma > 1e-4 && reference.chroma > 1e-4 {
             prim.saturation = (prim.saturation * reference.chroma / t.chroma).clamp(0.3, 2.5);
-            layer.operations[0] = Operation::Primaries(prim.clone());
+            layer.operations[0] = Operation::Primaries(prim);
         }
     }
 
