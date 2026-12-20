@@ -14,8 +14,20 @@ separately.
   timelines, EXIF, IPTC, XMP, ICC, lensfun, ONNX, MIDI, Tangent), on stable
   Rust as part of `cargo test`.
 - Every `unsafe` block documents why it is sound, enforced by clippy.
+- Real-world validation: a harness that runs camera RAW, video and stills
+  through import and export against ffmpeg and macOS references, scripts
+  for the sample media, and the results in `docs/VALIDATION.md`.
+- DNG BaselineExposure is applied (phone DNGs depend on it).
+- GoPro GPR files are recognised, with a clear message when LibRaw cannot
+  decode them.
+
+### Changed
+- Video export is about 5 times faster: the encoder uses every core, and
+  decoding, rendering and encoding run in parallel.
 
 ### Fixed
+- Portrait video from phones was shown and exported sideways; the stream's
+  display matrix is now applied, as players do.
 - A project with an embedded LUT shorter than its size crashed on load;
   LUTs are now checked when read.
 - Opening a damaged older project could crash during migration.

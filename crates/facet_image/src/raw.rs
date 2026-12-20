@@ -8,8 +8,8 @@ use std::ffi::{c_char, c_int, c_uint, CStr, CString};
 use std::path::Path;
 
 /// File extensions decoded with LibRaw.
-pub const RAW_EXTENSIONS: [&str; 26] =
-    ["dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw"];
+pub const RAW_EXTENSIONS: [&str; 27] =
+    ["dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw", "gpr"];
 
 pub fn is_raw(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).map(|e| RAW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
@@ -74,6 +74,7 @@ struct Info {
     focal_35: f32,
     timestamp: i64,
     filters: c_uint,
+    baseline_exposure: f32,
 }
 
 #[repr(C)]
@@ -187,7 +188,9 @@ fn details(i: &Info) -> RawDetails {
     let rgb_cam = if rgb_cam.iter().all(|r| r.iter().all(|v| *v == 0.0)) { [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] } else { rgb_cam };
     let fix = |m: [f32; 4]| if m[0] > 0.0 && m[1] > 0.0 && m[2] > 0.0 { [m[0], m[1], m[2]] } else { [1.0, 1.0, 1.0] };
     RawDetails {
-        colour: RawColour { cam_mul: fix(i.cam_mul), pre_mul: fix(i.pre_mul), rgb_cam },
+        // A DNG's BaselineExposure says how much to brighten (phones and
+        // some cameras set it); kept within reason against bad metadata.
+        colour: RawColour { cam_mul: fix(i.cam_mul), pre_mul: fix(i.pre_mul), rgb_cam, baseline_ev: if i.baseline_exposure.is_finite() { i.baseline_exposure.clamp(-4.0, 4.0) } else { 0.0 } },
         make: text(&i.make),
         model: text(&i.model),
         lens: text(&i.lens),
@@ -241,7 +244,16 @@ pub fn load_raw(path: &Path, opts: &RawOptions) -> Result<Still, ImageError> {
     // SAFETY: an open handle; `err` is writable for the length passed.
     let rc = unsafe { facet_raw_process(r.0, opts.half_size as c_int, opts.highlights.code(), opts.demosaic as c_int, err.as_mut_ptr(), err.len() as c_int) };
     if rc != 0 {
-        return Err(ImageError::Unsupported(format!("{}: {}", path.display(), err_string(&err))));
+        let why = err_string(&err);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let hint = match ext.as_str() {
+            // GoPro's GPR is a DNG compressed with VC-5, which LibRaw decodes
+            // only when built with GoPro's SDK.
+            "gpr" => "; convert it to DNG in GoPro Quik",
+            "nef" if why.contains("compression") => "; Nikon's High Efficiency NEF is not supported yet: shoot lossless compressed NEF, or convert to DNG with Adobe DNG Converter",
+            _ => "",
+        };
+        return Err(ImageError::Unsupported(format!("{}: {why}{hint}", path.display())));
     }
     let (mut w, mut h) = (0, 0);
     // SAFETY: an open handle; `w` and `h` are live locals.

@@ -231,7 +231,11 @@ impl VideoEncoder {
         let codec = ff::encoder::find_by_name(name).ok_or_else(|| IoError::Other(format!("encoder {name} not available in this FFmpeg build")))?;
         let mut stream = output.add_stream(codec)?;
         let stream_index = stream.index();
-        let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().video()?;
+        let mut ctx = ff::codec::context::Context::new_with_codec(codec);
+        // Every core, as the ffmpeg command line does: prores_ks is single
+        // threaded by default and was most of an export's time.
+        ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
+        let mut enc = ctx.encoder().video()?;
         let tb = ff::Rational(settings.fps_den as i32, settings.fps_num as i32);
         enc.set_width(settings.width);
         enc.set_height(settings.height);

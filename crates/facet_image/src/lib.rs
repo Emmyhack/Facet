@@ -80,9 +80,9 @@ impl Format {
 }
 
 /// File extensions opened as stills (RAW included).
-pub const EXTENSIONS: [&str; 37] = [
+pub const EXTENSIONS: [&str; 38] = [
     "jpg", "jpeg", "png", "webp", "tif", "tiff", "exr", "heic", "heif", "hif", "jpe", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff",
-    "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw",
+    "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw", "gpr",
 ];
 
 pub fn is_still(path: &Path) -> bool {

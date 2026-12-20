@@ -39,6 +39,9 @@ pub struct VideoDecoder {
     start_pts: i64,
     info: MediaInfo,
     scaler: Option<ff::software::scaling::Context>,
+    /// Clockwise quarter turns that make frames upright (phones record
+    /// portrait video as landscape frames plus a display matrix).
+    turns: u8,
     /// Index of the next frame `next_frame` will return, if known.
     position: Option<u64>,
     eof_sent: bool,
@@ -50,6 +53,7 @@ impl VideoDecoder {
         let input = ff::format::input(path)?;
         let stream = input.streams().best(ff::media::Type::Video).ok_or_else(|| IoError::Other("no video stream".into()))?;
         let stream_index = stream.index();
+        let turns = display_turns(&stream.parameters());
         let mut ctx = ff::codec::context::Context::from_parameters(stream.parameters())?;
         ctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
         let decoder = ctx.decoder().video()?;
@@ -63,9 +67,10 @@ impl VideoDecoder {
             frame_count = (dur * fps_num as f64 / fps_den as f64).round().max(0.0) as u64;
         }
         let start_pts = if stream.start_time() == i64::MIN { 0 } else { stream.start_time() };
+        let (width, height) = if turns % 2 == 1 { (decoder.height(), decoder.width()) } else { (decoder.width(), decoder.height()) };
         let info = MediaInfo {
-            width: decoder.width(),
-            height: decoder.height(),
+            width,
+            height,
             fps_num,
             fps_den,
             frame_count,
@@ -78,7 +83,7 @@ impl VideoDecoder {
                 _ => None,
             },
         };
-        Ok(VideoDecoder { input, decoder, stream_index, time_base, start_pts, info, scaler: None, position: Some(0), eof_sent: false })
+        Ok(VideoDecoder { input, decoder, stream_index, time_base, start_pts, info, scaler: None, turns, position: Some(0), eof_sent: false })
     }
 
     pub fn info(&self) -> &MediaInfo {
@@ -101,7 +106,7 @@ impl VideoDecoder {
                         None => self.position.unwrap_or(0),
                     };
                     self.position = Some(index + 1);
-                    let frame = self.convert(&decoded)?;
+                    let frame = self.convert(&decoded)?.rotated(self.turns);
                     return Ok(Some((index, frame)));
                 }
                 Err(ff::Error::Eof) => return Ok(None),
@@ -186,6 +191,27 @@ impl VideoDecoder {
         }
         Ok(Frame { width: w, height: h, data: PixelData::U16(data), decode: SignalDecode::full_rgb(16) })
     }
+}
+
+/// Clockwise quarter turns a stream's display matrix asks for (0 without
+/// one). Players honour it, so Facet shows the picture as they do.
+fn display_turns(par: &ff::codec::Parameters) -> u8 {
+    // SAFETY: `par` wraps the stream's live AVCodecParameters; its coded side
+    // data array has nb_coded_side_data entries, and a display matrix entry
+    // holds nine i32s when its size says so (checked).
+    let degrees = unsafe {
+        let p = &*par.as_ptr();
+        let sd = ff::ffi::av_packet_side_data_get(p.coded_side_data, p.nb_coded_side_data, ff::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX);
+        if sd.is_null() || (*sd).size < 9 * std::mem::size_of::<i32>() {
+            return 0;
+        }
+        ff::ffi::av_display_rotation_get((*sd).data as *const i32)
+    };
+    if !degrees.is_finite() {
+        return 0;
+    }
+    // FFmpeg's angle is counterclockwise.
+    ((-degrees / 90.0).round() as i64).rem_euclid(4) as u8
 }
 
 /// Probe a media file (video or still) without decoding frames.

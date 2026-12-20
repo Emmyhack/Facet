@@ -18,6 +18,7 @@ typedef struct {
     float focal_35;
     long long timestamp;
     unsigned filters;
+    float baseline_exposure;    /* DNG BaselineExposure in EV (0 when absent) */
 } facet_raw_info;
 
 typedef struct {
@@ -67,6 +68,8 @@ void facet_raw_info_get(facet_raw *h, facet_raw_info *o) {
     o->aperture = lr->other.aperture; o->focal = lr->other.focal_len;
     o->focal_35 = (float)lr->lens.FocalLengthIn35mmFormat;
     o->timestamp = (long long)lr->other.timestamp;
+    /* Only DNGs carry it; for other files LibRaw leaves a placeholder. */
+    o->baseline_exposure = lr->idata.dng_version ? lr->color.dng_levels.baseline_exposure : 0.0f;
 }
 
 /* highlight: LibRaw mode (0 clip, 1 unclip, 2 blend, 3..9 rebuild).
@@ -89,7 +92,7 @@ int facet_raw_process(facet_raw *h, int half_size, int highlight, int quality, c
     int r = libraw_unpack(lr);
     if (r == LIBRAW_FILE_UNSUPPORTED && camera[0] != ' ') {
         // A camera LibRaw knows, in a compression it cannot decode.
-        snprintf(err, errlen, "LibRaw %s cannot decode this %s file's compression (for example Nikon's High Efficiency NEF)", libraw_version(), camera);
+        snprintf(err, errlen, "LibRaw %s cannot decode this %s file's compression", libraw_version(), camera);
         return r;
     }
     if (r != LIBRAW_SUCCESS) { copy_str(err, libraw_strerror(r), errlen); return r; }

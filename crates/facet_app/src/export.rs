@@ -135,7 +135,7 @@ pub fn start_batch(ctx: Arc<GpuContext>, reqs: Vec<ExportRequest>) -> ExportJob 
     })
 }
 
-fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
+pub(crate) fn run(ctx: Arc<GpuContext>, req: ExportRequest, done: &AtomicU64, cancel: &AtomicBool) -> Result<Vec<String>, String> {
     run_on(&mut GradeEngine::new(ctx), req, done, 0, cancel)
 }
 
@@ -182,60 +182,107 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
         OutputTransform::Rec2020Pq => OutputTag::Pq,
         OutputTransform::Rec2020Hlg => OutputTag::Hlg,
     };
-    // A still exported as video becomes a one frame clip.
-    let (mut decoder, still_frame, info) = if facet_io::is_still(&req.source) {
-        let s = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
-        let info = facet_io::still_media_info(&s.info);
-        (None, Some(s.frame), info)
-    } else {
-        let d = VideoDecoder::open(&req.source).map_err(e)?;
-        let info = d.info().clone();
-        (Some(d), None, info)
-    };
-    // Even dimensions for 4:2:x codecs.
-    let (full_w, full_h) = engine.output_size(info.width, info.height);
-    let (out_w, out_h) = req.resize.size(full_w, full_h);
-    let settings = ExportSettings { codec, width: out_w & !1, height: out_h & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
-    let mut encoder = VideoEncoder::create(&req.output, settings.clone()).map_err(e)?;
-    let mut source = None;
-    let mut index = 0u64;
-    let mut effects = crate::effects::Effects::default();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let frame = match (&mut decoder, &still_frame) {
-            (Some(d), _) => match d.next_frame().map_err(e)? {
-                Some((_, f)) => f,
-                None => break,
-            },
-            (None, Some(f)) if index == 0 => f.clone(),
-            _ => break,
-        };
-        if animated && index > 0 {
-            let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(index), req.transform);
-            engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
-        }
-        bind_mattes(engine, &req, &frame);
-        let fx = with_effects(&mut effects, &req, &frame, index)?;
-        let src = engine.upload(fx.as_ref().unwrap_or(&frame), source.take());
-        engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
-        let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
-        source = Some(src);
-        if let Some(after) = effects.apply_after(0, &req.effects, &rgba, full_w, full_h, index as f64) {
-            rgba = after?;
-        }
-        if (out_w, out_h) != (full_w, full_h) {
-            rgba = facet_image::resize_rgba(&rgba, full_w, full_h, out_w, out_h);
-        }
-        if settings.width != out_w || settings.height != out_h {
-            rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
-        }
-        encoder.write(&rgba).map_err(e)?;
-        index += 1;
-        done.store(base + index, Ordering::Relaxed);
-    }
-    encoder.finish().map_err(e)?;
+    // Decoding, the GPU and encoding run side by side: the decoder and the
+    // encoder each on their own thread (FFmpeg contexts stay on the thread
+    // that made them), two frames in flight between stages.
+    let still = facet_io::is_still(&req.source);
+    let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<Result<facet_core::frame::Frame, String>>(2);
+    let (info_tx, info_rx) = std::sync::mpsc::channel::<Result<facet_io::MediaInfo, String>>();
+    std::thread::scope(|scope| {
+        let source_path = req.source.clone();
+        let raw = req.raw;
+        scope.spawn(move || {
+            if still {
+                // A still exported as video becomes a one frame clip.
+                match facet_image::load_with(&source_path, &raw) {
+                    Ok(s) => {
+                        let _ = info_tx.send(Ok(facet_io::still_media_info(&s.info)));
+                        let _ = frames_tx.send(Ok(s.frame));
+                    }
+                    Err(x) => {
+                        let _ = info_tx.send(Err(x.to_string()));
+                    }
+                }
+                return;
+            }
+            let mut d = match VideoDecoder::open(&source_path) {
+                Ok(d) => d,
+                Err(x) => {
+                    let _ = info_tx.send(Err(x.to_string()));
+                    return;
+                }
+            };
+            let _ = info_tx.send(Ok(d.info().clone()));
+            loop {
+                let next = match d.next_frame() {
+                    Ok(Some((_, f))) => Ok(f),
+                    Ok(None) => return,
+                    Err(x) => Err(x.to_string()),
+                };
+                let failed = next.is_err();
+                // A closed channel: the export stopped.
+                if frames_tx.send(next).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let info = info_rx.recv().map_err(|_| "the decoder stopped".to_string())??;
+        // Even dimensions for 4:2:x codecs.
+        let (full_w, full_h) = engine.output_size(info.width, info.height);
+        let (out_w, out_h) = req.resize.size(full_w, full_h);
+        let settings = ExportSettings { codec, width: out_w & !1, height: out_h & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
+        let (rgba_tx, rgba_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
+        let (output, encode_settings) = (req.output.clone(), settings.clone());
+        let encoder = scope.spawn(move || -> Result<(), String> {
+            let mut encoder = VideoEncoder::create(&output, encode_settings).map_err(e)?;
+            for rgba in rgba_rx {
+                encoder.write(&rgba).map_err(e)?;
+            }
+            encoder.finish().map_err(e)
+        });
+        let mut source = None;
+        let mut index = 0u64;
+        let mut effects = crate::effects::Effects::default();
+        let rendered = (|| -> Result<(), String> {
+            for frame in frames_rx.iter() {
+                let frame = frame?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                if animated && index > 0 {
+                    let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(index), req.transform);
+                    engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+                }
+                bind_mattes(engine, &req, &frame);
+                let fx = with_effects(&mut effects, &req, &frame, index)?;
+                let src = engine.upload(fx.as_ref().unwrap_or(&frame), source.take());
+                engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
+                let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
+                source = Some(src);
+                if let Some(after) = effects.apply_after(0, &req.effects, &rgba, full_w, full_h, index as f64) {
+                    rgba = after?;
+                }
+                if (out_w, out_h) != (full_w, full_h) {
+                    rgba = facet_image::resize_rgba(&rgba, full_w, full_h, out_w, out_h);
+                }
+                if settings.width != out_w || settings.height != out_h {
+                    rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
+                }
+                if rgba_tx.send(rgba).is_err() {
+                    break; // the encoder failed; its error is below
+                }
+                index += 1;
+                done.store(base + index, Ordering::Relaxed);
+            }
+            Ok(())
+        })();
+        // Unblock the decoder and let the encoder finish (or report).
+        drop(frames_rx);
+        drop(rgba_tx);
+        let encoded = encoder.join().unwrap_or_else(|_| Err("the encoder crashed".into()));
+        rendered?;
+        encoded
+    })?;
     Ok(Vec::new())
 }
 

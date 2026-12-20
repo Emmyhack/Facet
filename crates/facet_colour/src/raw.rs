@@ -19,6 +19,8 @@ pub struct RawColour {
     pub pre_mul: [f32; 3],
     /// White balanced camera RGB to linear sRGB (rows sum to 1).
     pub rgb_cam: [[f32; 3]; 3],
+    /// Exposure the file asks for (DNG BaselineExposure), in stops.
+    pub baseline_ev: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -149,7 +151,8 @@ impl RawColour {
         let cam = norm_g(f64v(self.cam_mul));
         let m = self.multipliers(wb);
         let ratio = Mat3::from_diag([m[0] / cam[0], 1.0, m[2] / cam[2]]);
-        let to_ap1 = gamut::conversion(&REC709, &AP1).mul(&self.rgb_cam()).mul(&ratio);
+        let gain = Mat3::from_diag([2f64.powf(self.baseline_ev as f64); 3]);
+        let to_ap1 = gamut::conversion(&REC709, &AP1).mul(&self.rgb_cam()).mul(&ratio).mul(&gain);
         InputStage { curve: TransferFn::Linear, to_ap1: to_ap1.to_f32(), table: None }
     }
 }
@@ -160,7 +163,18 @@ mod tests {
 
     /// A plausible camera: rgb_cam with rows summing to 1, daylight multipliers.
     fn camera() -> RawColour {
-        RawColour { cam_mul: [2.1, 1.0, 1.6], pre_mul: [2.0, 1.0, 1.5], rgb_cam: [[1.70, -0.55, -0.15], [-0.20, 1.45, -0.25], [0.02, -0.52, 1.50]] }
+        RawColour { cam_mul: [2.1, 1.0, 1.6], pre_mul: [2.0, 1.0, 1.5], rgb_cam: [[1.70, -0.55, -0.15], [-0.20, 1.45, -0.25], [0.02, -0.52, 1.50]], baseline_ev: 0.0 }
+    }
+
+    #[test]
+    fn baseline_exposure_scales_the_input() {
+        let plain = camera().input_stage(&WhiteBalance::AsShot);
+        let bright = RawColour { baseline_ev: 1.5, ..camera() }.input_stage(&WhiteBalance::AsShot);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((bright.to_ap1.0[i][j] - plain.to_ap1.0[i][j] * 2f32.powf(1.5)).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

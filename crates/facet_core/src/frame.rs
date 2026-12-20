@@ -147,6 +147,38 @@ impl Frame {
         Frame { width: w, height: h, data: PixelData::F32(data), decode: self.decode }
     }
 
+    /// The frame turned clockwise by `turns` quarter turns.
+    pub fn rotated(self, turns: u8) -> Frame {
+        fn turn<T: Copy>(src: &[T], w: usize, h: usize, turns: u8) -> Vec<T> {
+            let mut out = Vec::with_capacity(src.len());
+            let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+            for y in 0..oh {
+                for x in 0..ow {
+                    // Source pixel shown at (x, y) of the turned picture.
+                    let (sx, sy) = match turns % 4 {
+                        1 => (y, h - 1 - x),
+                        2 => (w - 1 - x, h - 1 - y),
+                        3 => (w - 1 - y, x),
+                        _ => (x, y),
+                    };
+                    let i = (sy * w + sx) * 4;
+                    out.extend_from_slice(&src[i..i + 4]);
+                }
+            }
+            out
+        }
+        if turns.is_multiple_of(4) {
+            return self;
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let data = match &self.data {
+            PixelData::F32(d) => PixelData::F32(turn(d, w, h, turns)),
+            PixelData::U16(d) => PixelData::U16(turn(d, w, h, turns)),
+        };
+        let (width, height) = if turns % 2 == 1 { (self.height, self.width) } else { (self.width, self.height) };
+        Frame { width, height, data, decode: self.decode }
+    }
+
     pub fn from_rgba_f32(width: u32, height: u32, data: Vec<f32>) -> Frame {
         assert_eq!(data.len(), (width * height * 4) as usize);
         Frame { width, height, data: PixelData::F32(data), decode: SignalDecode::FLOAT_RGB }
@@ -178,6 +210,20 @@ impl Frame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quarter_turns_match_a_player() {
+        // 3 x 2, each pixel's red holding its index.
+        let f = Frame::from_rgba_f32(3, 2, (0..6).flat_map(|i| [i as f32, 0.0, 0.0, 1.0]).collect());
+        let red = |f: &Frame| (0..f.height).map(|y| (0..f.width).map(|x| f.code_at(x, y)[0] as u8).collect::<Vec<_>>()).collect::<Vec<_>>();
+        // 0 1 2      clockwise:  3 0
+        // 3 4 5                  4 1
+        //                        5 2
+        assert_eq!(red(&f.clone().rotated(1)), vec![vec![3, 0], vec![4, 1], vec![5, 2]]);
+        assert_eq!(red(&f.clone().rotated(2)), vec![vec![5, 4, 3], vec![2, 1, 0]]);
+        assert_eq!(red(&f.clone().rotated(3)), vec![vec![2, 5], vec![1, 4], vec![0, 3]]);
+        assert_eq!(red(&f.clone().rotated(4)), red(&f));
+    }
+
     use super::*;
 
     #[test]

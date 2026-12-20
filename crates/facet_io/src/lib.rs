@@ -56,7 +56,7 @@ impl MediaInfo {
     }
 }
 
-pub const STILL_EXTENSIONS: [&str; 37] = facet_image::EXTENSIONS;
+pub const STILL_EXTENSIONS: [&str; 38] = facet_image::EXTENSIONS;
 pub const VIDEO_EXTENSIONS: [&str; 6] = ["mov", "mp4", "mxf", "mkv", "m4v", "avi"];
 
 pub fn is_still(path: &Path) -> bool {

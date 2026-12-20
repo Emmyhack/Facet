@@ -14,6 +14,8 @@ mod presets;
 mod render_queue;
 mod smart;
 mod tracking;
+#[cfg(test)]
+mod validate;
 mod widgets;
 
 fn main() -> eframe::Result {

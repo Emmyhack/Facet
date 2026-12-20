@@ -287,6 +287,17 @@ FACET_FUZZ_SEED=7 cargo test --release --test fuzz   # a different sequence
 An input that panics is saved to the temp directory, and its path is
 printed. Add it as a regression test before fixing the bug.
 
+### Real-world validation
+
+The validation harness runs a folder of real footage through import and
+export, and compares the result with ffmpeg and macOS decodes. See
+[docs/VALIDATION.md](docs/VALIDATION.md) for the method, the media and the
+latest results.
+
+```sh
+FACET_VALIDATE=/path/to/media cargo test --release -p facet_app validate -- --ignored --nocapture
+```
+
 ### Benchmarks
 
 ```sh
