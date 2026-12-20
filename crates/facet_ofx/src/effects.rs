@@ -3,8 +3,8 @@
 //! are third-party code), instances are kept per clip and effect, and a
 //! frame runs through a clip's enabled effects before the grade.
 
-use facet_core::frame::{Frame, PixelData, SignalDecode};
 use crate::{Instance, ParamValue, Plugin};
+use facet_core::frame::{Frame, PixelData, SignalDecode};
 use facet_project::{EffectParam, EffectSpec};
 use std::collections::HashMap;
 use std::path::PathBuf;

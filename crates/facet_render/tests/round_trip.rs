@@ -50,15 +50,18 @@ fn project(media: &Path) -> Project {
     p.output_transform = OutputTransform::Rec709;
     let meta = ClipMetadata { width: 96, height: 64, fps_num: 24000, fps_den: 1001, frame_count: 240, codec: "prores".into(), pixel_format: "yuv422p10le".into() };
     let id = p.add_clip(media.to_path_buf(), InputTransform::Rec709, meta);
-    let mut prim = layer(1, vec![Operation::Primaries(Primaries {
-        exposure: 0.3,
-        temperature: 5200.0,
-        tint: 4.0,
-        lift: Wheel { rgb: [0.01, -0.005, 0.0], master: 0.0 },
-        gain: Wheel { rgb: [0.0, 0.02, -0.03], master: 0.05 },
-        contrast: 1.15,
-        ..Default::default()
-    })]);
+    let mut prim = layer(
+        1,
+        vec![Operation::Primaries(Primaries {
+            exposure: 0.3,
+            temperature: 5200.0,
+            tint: 4.0,
+            lift: Wheel { rgb: [0.01, -0.005, 0.0], master: 0.0 },
+            gain: Wheel { rgb: [0.0, 0.02, -0.03], master: 0.05 },
+            contrast: 1.15,
+            ..Default::default()
+        })],
+    );
     prim.tracks = vec![Track { path: "/operations/0/exposure".into(), keys: vec![Key { frame: 0, value: -0.4, ..Default::default() }, Key { frame: 48, value: 0.6, ..Default::default() }] }];
     let curves = layer(2, vec![Operation::Curves(Curves { master: vec![[0.0, 0.0], [0.3, 0.25], [0.7, 0.78], [1.0, 1.0]], ..Default::default() })]);
     let mut masked = layer(3, vec![Operation::Primaries(Primaries { exposure: -0.5, ..Default::default() })]);
@@ -66,12 +69,22 @@ fn project(media: &Path) -> Project {
         enabled: true,
         invert: false,
         components: vec![
-            MaskComponent { enabled: true, combine: Combine::Add, invert: false, source: MaskSource::Qualifier(Qualifier { luma_enabled: true, luma_low: 0.5, luma_high: 1.0, luma_softness: 0.1, ..Default::default() }) },
             MaskComponent {
                 enabled: true,
                 combine: Combine::Add,
                 invert: false,
-                source: MaskSource::Window(Window { shape: Shape::Circle { center: [0.2, 0.8], size: [0.15, 0.1], rotation: 20.0 }, feather_inside: 0.02, feather_outside: 0.05, ..Default::default() }),
+                source: MaskSource::Qualifier(Qualifier { luma_enabled: true, luma_low: 0.5, luma_high: 1.0, luma_softness: 0.1, ..Default::default() }),
+            },
+            MaskComponent {
+                enabled: true,
+                combine: Combine::Add,
+                invert: false,
+                source: MaskSource::Window(Window {
+                    shape: Shape::Circle { center: [0.2, 0.8], size: [0.15, 0.1], rotation: 20.0 },
+                    feather_inside: 0.02,
+                    feather_outside: 0.05,
+                    ..Default::default()
+                }),
             },
         ],
     };
@@ -228,7 +241,11 @@ fn smart_masks_render_identically() {
     let mut p = project(&media);
     let id = p.clips[0].id;
     let mut l = layer(7, vec![Operation::Primaries(Primaries { exposure: 1.0, saturation: 0.3, ..Default::default() })]);
-    l.mask = Mask { enabled: true, components: vec![MaskComponent { source: MaskSource::Smart(SmartMask { kind: SmartKind::Background, ..Default::default() }), ..Default::default() }], ..Default::default() };
+    l.mask = Mask {
+        enabled: true,
+        components: vec![MaskComponent { source: MaskSource::Smart(SmartMask { kind: SmartKind::Background, ..Default::default() }), ..Default::default() }],
+        ..Default::default()
+    };
     p.grade_mut(id).layers.push(l);
     let path = dir.join("smart.facet");
     p.save(&path).unwrap();

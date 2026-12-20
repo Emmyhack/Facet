@@ -89,7 +89,10 @@ impl CcMode {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
-    Control { control: Control, mode: CcMode },
+    Control {
+        control: Control,
+        mode: CcMode,
+    },
     /// A note, or a CC sent as on (>= 64) / off.
     Button(Button),
     /// Reset a control to neutral.

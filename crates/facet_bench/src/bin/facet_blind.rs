@@ -139,12 +139,16 @@ fn make(out: &Path, sources: &[PathBuf]) -> Result<(), String> {
 
 fn rows(path: &Path) -> Result<Vec<(u32, String)>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(text.lines().skip(1).filter_map(|l| {
-        let mut f = l.split(',');
-        let pair = f.next()?.trim().parse().ok()?;
-        let side = f.last()?.trim().to_uppercase();
-        Some((pair, side))
-    }).collect())
+    Ok(text
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split(',');
+            let pair = f.next()?.trim().parse().ok()?;
+            let side = f.last()?.trim().to_uppercase();
+            Some((pair, side))
+        })
+        .collect())
 }
 
 /// Two sided sign test: P(at least as extreme as k of n) under p = 0.5.

@@ -13,16 +13,7 @@ const K: [[f64; 3]; 3] = [[0.62, 0.30, 0.08], [0.18, 0.72, 0.10], [0.05, 0.25, 0
 
 /// Patches of linear sRGB (well inside the range so nothing clips).
 fn patches() -> Vec<[f64; 3]> {
-    vec![
-        [0.18, 0.18, 0.18],
-        [0.45, 0.20, 0.12],
-        [0.10, 0.35, 0.15],
-        [0.12, 0.16, 0.42],
-        [0.50, 0.45, 0.08],
-        [0.06, 0.06, 0.06],
-        [0.60, 0.60, 0.60],
-        [0.30, 0.12, 0.32],
-    ]
+    vec![[0.18, 0.18, 0.18], [0.45, 0.20, 0.12], [0.10, 0.35, 0.15], [0.12, 0.16, 0.42], [0.50, 0.45, 0.08], [0.06, 0.06, 0.06], [0.60, 0.60, 0.60], [0.30, 0.12, 0.32]]
 }
 
 const P: u32 = 32; // patch size
@@ -125,10 +116,12 @@ fn raw_samples_open() {
                 let r = s.info.raw.as_ref().unwrap();
                 // Plausible: finite, not black or blown out, with detail.
                 let (w, h) = (s.frame.width, s.frame.height);
-                let lum: Vec<f32> = (0..64 * 64).map(|i| {
-                    let c = s.frame.signal_at((i % 64) * (w - 1) / 63, (i / 64) * (h - 1) / 63);
-                    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-                }).collect();
+                let lum: Vec<f32> = (0..64 * 64)
+                    .map(|i| {
+                        let c = s.frame.signal_at((i % 64) * (w - 1) / 63, (i / 64) * (h - 1) / 63);
+                        0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+                    })
+                    .collect();
                 let mean = lum.iter().sum::<f32>() / lum.len() as f32;
                 let sd = (lum.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / lum.len() as f32).sqrt();
                 if !lum.iter().all(|v| v.is_finite()) || !(0.002..0.95).contains(&mean) || sd < 0.002 {

@@ -3,8 +3,8 @@
 use crate::convert::{pack_yuv, Plane};
 use crate::{init, IoError, MediaInfo};
 use facet_core::frame::{Frame, PixelData, SignalDecode, YuvMatrix};
-use ffmpeg_next as ff;
 use ff::format::Pixel;
+use ffmpeg_next as ff;
 use std::path::Path;
 
 /// Planar YUV layouts decoded natively: (bits, log2 chroma w, log2 chroma h, full range by format).

@@ -34,7 +34,11 @@ fn skin_lch(p: &Patch, pixels: &[Rgb]) -> [f32; 3] {
 
 fn hue_diff(a: f32, b: f32) -> f32 {
     let d = (a - b).abs() % 360.0;
-    if d > 180.0 { 360.0 - d } else { d }
+    if d > 180.0 {
+        360.0 - d
+    } else {
+        d
+    }
 }
 
 fn render(p: &Patch, grade: &Grade) -> Vec<Rgb> {

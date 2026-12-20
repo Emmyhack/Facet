@@ -48,12 +48,7 @@ impl YuvMatrix {
     pub fn to_ycbcr(self) -> M3 {
         let (kr, kb) = self.kr_kb();
         let kg = 1.0 - kr - kb;
-        crate::math::Mat3([
-            [kr, kg, kb],
-            [-0.5 * kr / (1.0 - kb), -0.5 * kg / (1.0 - kb), 0.5],
-            [0.5, -0.5 * kg / (1.0 - kr), -0.5 * kb / (1.0 - kr)],
-        ])
-        .to_f32()
+        crate::math::Mat3([[kr, kg, kb], [-0.5 * kr / (1.0 - kb), -0.5 * kg / (1.0 - kb), 0.5], [0.5, -0.5 * kg / (1.0 - kr), -0.5 * kb / (1.0 - kr)]]).to_f32()
     }
 }
 
@@ -91,11 +86,7 @@ impl SignalDecode {
             cs = 1.0 / max;
             co = -((1u32 << (bits - 1)) as f64) / max;
         }
-        SignalDecode {
-            scale: [ys as f32, cs as f32, cs as f32],
-            offset: [yo as f32, co as f32, co as f32],
-            matrix: matrix.to_rgb(),
-        }
+        SignalDecode { scale: [ys as f32, cs as f32, cs as f32], offset: [yo as f32, co as f32, co as f32], matrix: matrix.to_rgb() }
     }
 
     /// YUV codes of `bits` depth stored left aligned in 16 bits (`code << (16 - bits)`).
@@ -110,11 +101,7 @@ impl SignalDecode {
 
     #[inline]
     pub fn apply(&self, code: Rgb) -> Rgb {
-        self.matrix.apply([
-            code[0] * self.scale[0] + self.offset[0],
-            code[1] * self.scale[1] + self.offset[1],
-            code[2] * self.scale[2] + self.offset[2],
-        ])
+        self.matrix.apply([code[0] * self.scale[0] + self.offset[0], code[1] * self.scale[1] + self.offset[1], code[2] * self.scale[2] + self.offset[2]])
     }
 }
 

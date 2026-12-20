@@ -14,14 +14,14 @@ pub mod looks;
 pub mod lut;
 pub mod mask;
 pub mod matching;
+pub mod math;
+pub mod matte;
 pub mod photo;
 pub mod pyramid;
 pub mod scenes;
 pub mod skin;
 pub mod skin_bench;
 pub mod tracker;
-pub mod math;
-pub mod matte;
 pub mod transfer;
 
 pub use cpu::PreparedGrade;

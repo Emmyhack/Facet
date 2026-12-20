@@ -539,11 +539,7 @@ impl SmartModels {
 
     /// Names (and licences) of the loaded models, for the UI.
     pub fn describe(&self) -> Vec<String> {
-        self.models
-            .iter()
-            .zip(["Subject", "Face", "Sky"])
-            .filter_map(|(m, k)| m.as_ref().map(|m| format!("{k}: {} ({})", m.manifest.name, m.manifest.license)))
-            .collect()
+        self.models.iter().zip(["Subject", "Face", "Sky"]).filter_map(|(m, k)| m.as_ref().map(|m| format!("{k}: {} ({})", m.manifest.name, m.manifest.license))).collect()
     }
 
     /// Mattes for a decoded frame: its ungraded image after geometry, run

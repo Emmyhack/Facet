@@ -18,10 +18,10 @@ mod decode;
 mod encode;
 
 pub use decode::{load, load_with, probe};
-pub use raw::{Highlights, RawOptions};
-pub use resize::{resize_rgba, Resize};
 pub use encode::{save, ExportOptions, StillFormat};
 pub use metadata::{CameraInfo, Metadata};
+pub use raw::{Highlights, RawOptions};
+pub use resize::{resize_rgba, Resize};
 
 use facet_colour::IccInput;
 use facet_core::frame::Frame;
@@ -81,8 +81,8 @@ impl Format {
 
 /// File extensions opened as stills (RAW included).
 pub const EXTENSIONS: [&str; 37] = [
-    "jpg", "jpeg", "png", "webp", "tif", "tiff", "exr", "heic", "heif", "hif", "jpe", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf",
-    "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw",
+    "jpg", "jpeg", "png", "webp", "tif", "tiff", "exr", "heic", "heif", "hif", "jpe", "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff",
+    "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw",
 ];
 
 pub fn is_still(path: &Path) -> bool {

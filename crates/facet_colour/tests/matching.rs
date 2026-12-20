@@ -9,7 +9,7 @@
 //! the Rec.709 display output where the two framings overlap.
 
 use facet_colour::metrics::{delta_e_2000, rec709_display_to_lab, COLORCHECKER_SRGB8};
-use facet_colour::{OutputTransform, OutputStage};
+use facet_colour::{OutputStage, OutputTransform};
 use facet_core::gamut::{self, AP1, REC709};
 use facet_core::matching::{match_layer, stats};
 use facet_core::transfer::{acescct_encode, srgb_decode};

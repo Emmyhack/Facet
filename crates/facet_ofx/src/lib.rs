@@ -374,11 +374,16 @@ fn describe(raw: *const OfxPlugin, bundle: &Path, lib: Arc<libloading::Library>)
     }
     let metal_only = !cpu_supported(&ctx.props);
     if metal_only && !((metal_buffers(&ctx.props) || metal_textures(&ctx.props)) && metal::available()) {
-        let mut apis: Vec<&str> = [("OfxImageEffectPropOpenGLRenderSupported", "OpenGL"), ("OfxImageEffectPropCudaRenderSupported", "CUDA"), ("OfxImageEffectPropOpenCLRenderSupported", "OpenCL"), ("OfxImageEffectPropMetalRenderSupported", "Metal")]
-            .into_iter()
-            .filter(|(k, _)| matches!(ctx.props.str(k).as_deref(), Some("true" | "needed")))
-            .map(|(_, n)| n)
-            .collect();
+        let mut apis: Vec<&str> = [
+            ("OfxImageEffectPropOpenGLRenderSupported", "OpenGL"),
+            ("OfxImageEffectPropCudaRenderSupported", "CUDA"),
+            ("OfxImageEffectPropOpenCLRenderSupported", "OpenCL"),
+            ("OfxImageEffectPropMetalRenderSupported", "Metal"),
+        ]
+        .into_iter()
+        .filter(|(k, _)| matches!(ctx.props.str(k).as_deref(), Some("true" | "needed")))
+        .map(|(_, n)| n)
+        .collect();
         if apis.is_empty() {
             apis.push("a GPU");
         }

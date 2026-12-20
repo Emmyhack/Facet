@@ -193,10 +193,7 @@ impl PreparedLayer {
 fn prepare_op(op: &Operation) -> PreparedOp {
     match op {
         Operation::Primaries(p) => PreparedOp::Primaries(PreparedPrimaries::new(p)),
-        Operation::Curves(c) => PreparedOp::Curves(PreparedCurves {
-            master: Spline::new(&c.master),
-            channels: [Spline::new(&c.red), Spline::new(&c.green), Spline::new(&c.blue)],
-        }),
+        Operation::Curves(c) => PreparedOp::Curves(PreparedCurves { master: Spline::new(&c.master), channels: [Spline::new(&c.red), Spline::new(&c.green), Spline::new(&c.blue)] }),
         Operation::HueCurves(h) => PreparedOp::HueCurves(PreparedHueCurves {
             hue_vs_hue: Spline::periodic(&h.hue_vs_hue, 0.0),
             hue_vs_sat: Spline::periodic(&h.hue_vs_sat, 0.0),
@@ -206,12 +203,7 @@ fn prepare_op(op: &Operation) -> PreparedOp {
         }),
         Operation::Lut(l) => {
             let m = gamut::conversion(&AP1, &REC709);
-            PreparedOp::Lut(PreparedLut {
-                lut: l.lut.clone(),
-                space: l.space,
-                to_display: m.to_f32(),
-                from_display: m.inverse().to_f32(),
-            })
+            PreparedOp::Lut(PreparedLut { lut: l.lut.clone(), space: l.space, to_display: m.to_f32(), from_display: m.inverse().to_f32() })
         }
         Operation::Photo(p) => PreparedOp::Photo(crate::photo::PreparedPhoto::new(p)),
         Operation::Skin(k) => PreparedOp::Skin(crate::skin::PreparedSkin::new(k)),
@@ -275,18 +267,7 @@ impl PreparedPrimaries {
             gamma_exp[c] = e as f32;
             gamma_toe_slope[c] = (GAMMA_TOE as f64).powf(e - 1.0) as f32;
         }
-        PreparedPrimaries {
-            linear,
-            offset,
-            lift,
-            gain,
-            gamma_exp,
-            gamma_toe_slope,
-            contrast: p.contrast,
-            pivot: p.pivot,
-            saturation: p.saturation,
-            luma: gamut::ap1_luma(),
-        }
+        PreparedPrimaries { linear, offset, lift, gain, gamma_exp, gamma_toe_slope, contrast: p.contrast, pivot: p.pivot, saturation: p.saturation, luma: gamut::ap1_luma() }
     }
 
     pub fn apply(&self, x: Rgb) -> Rgb {
@@ -310,11 +291,7 @@ impl PreparedPrimaries {
 pub fn planckian_xy(t: f64) -> (f64, f64) {
     let t = t.clamp(1667.0, 25000.0);
     let (t2, t3) = (t * t, t * t * t);
-    let x = if t <= 4000.0 {
-        -0.266_123_9e9 / t3 - 0.234_358_9e6 / t2 + 0.877_695_6e3 / t + 0.179_910
-    } else {
-        -3.025_846_9e9 / t3 + 2.107_037_9e6 / t2 + 0.222_634_7e3 / t + 0.240_390
-    };
+    let x = if t <= 4000.0 { -0.266_123_9e9 / t3 - 0.234_358_9e6 / t2 + 0.877_695_6e3 / t + 0.179_910 } else { -3.025_846_9e9 / t3 + 2.107_037_9e6 / t2 + 0.222_634_7e3 / t + 0.240_390 };
     let (x2, x3) = (x * x, x * x * x);
     let y = if t <= 2222.0 {
         -1.106_381_4 * x3 - 1.348_110_20 * x2 + 2.185_558_32 * x - 0.202_196_83
@@ -390,9 +367,7 @@ impl PreparedHueCurves {
         let sat = (a * a + b * b).sqrt();
         let luma = dot(x, self.luma);
         let angle = self.hue_vs_hue.eval(hue) * TAU;
-        let gain = (1.0 + self.hue_vs_sat.eval(hue)).max(0.0)
-            * (1.0 + self.luma_vs_sat.eval(luma)).max(0.0)
-            * (1.0 + self.sat_vs_sat.eval(sat)).max(0.0);
+        let gain = (1.0 + self.hue_vs_sat.eval(hue)).max(0.0) * (1.0 + self.luma_vs_sat.eval(luma)).max(0.0) * (1.0 + self.sat_vs_sat.eval(sat)).max(0.0);
         let (s, c) = angle.sin_cos();
         let a2 = (a * c - b * s) * gain;
         let b2 = (a * s + b * c) * gain;
@@ -452,13 +427,7 @@ mod tests {
 
     #[test]
     fn default_ops_are_identity() {
-        let g = Grade {
-            layers: vec![layer(vec![
-                Operation::Primaries(Primaries::default()),
-                Operation::Curves(Curves::default()),
-                Operation::HueCurves(HueCurves::default()),
-            ])],
-        };
+        let g = Grade { layers: vec![layer(vec![Operation::Primaries(Primaries::default()), Operation::Curves(Curves::default()), Operation::HueCurves(HueCurves::default())])] };
         assert!(g.is_neutral());
         assert_identity(&g, 2e-5);
     }
@@ -482,11 +451,7 @@ mod tests {
 
     #[test]
     fn lift_gain_endpoints() {
-        let pr = Primaries {
-            lift: Wheel { rgb: [0.1, 0.0, 0.0], master: 0.0 },
-            gain: Wheel { rgb: [0.0, 0.0, 0.0], master: 0.5 },
-            ..Default::default()
-        };
+        let pr = Primaries { lift: Wheel { rgb: [0.1, 0.0, 0.0], master: 0.0 }, gain: Wheel { rgb: [0.0, 0.0, 0.0], master: 0.5 }, ..Default::default() };
         let p = PreparedPrimaries::new(&pr);
         // At ACEScct 1.0, gain sets the value regardless of lift.
         let y = p.apply([1.0, 1.0, 1.0]);
@@ -609,9 +574,7 @@ mod tests {
     fn identity_lut_in_both_spaces() {
         let lut = Arc::new(Lut::bake_3d(33, "id", |c| c));
         for space in [LutSpace::Working, LutSpace::Rec709] {
-            let g = Grade {
-                layers: vec![layer(vec![Operation::Lut(LutOp { source: String::new(), space, lut: lut.clone() })])],
-            };
+            let g = Grade { layers: vec![layer(vec![Operation::Lut(LutOp { source: String::new(), space, lut: lut.clone() })])] };
             let p = PreparedGrade::new(&g);
             // Within the LUT domain (and, for Rec709, inside the gamut) the identity LUT is transparent.
             for x in [[0.42f32, 0.40, 0.38], [0.45, 0.45, 0.45], [0.35, 0.37, 0.36]] {

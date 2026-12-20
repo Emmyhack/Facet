@@ -89,12 +89,26 @@ impl PreparedQualifier {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreparedShape {
     /// center, radii, cos, sin of the rotation.
-    Ellipse { c: [f32; 2], r: [f32; 2], cs: [f32; 2] },
+    Ellipse {
+        c: [f32; 2],
+        r: [f32; 2],
+        cs: [f32; 2],
+    },
     /// center, half size, cos, sin, corner radius as a fraction of the smaller half size.
-    Rect { c: [f32; 2], b: [f32; 2], cs: [f32; 2], round: f32 },
-    Polygon { pts: Vec<[f32; 2]> },
+    Rect {
+        c: [f32; 2],
+        b: [f32; 2],
+        cs: [f32; 2],
+        round: f32,
+    },
+    Polygon {
+        pts: Vec<[f32; 2]>,
+    },
     /// center and unit direction of the keyed side.
-    HalfPlane { c: [f32; 2], dir: [f32; 2] },
+    HalfPlane {
+        c: [f32; 2],
+        dir: [f32; 2],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,9 +127,7 @@ impl PreparedWindow {
     pub fn new(w: &Window) -> Self {
         let shape = match &w.shape {
             Shape::Circle { center, size, rotation } => PreparedShape::Ellipse { c: *center, r: [size[0].max(1e-5), size[1].max(1e-5)], cs: rot(*rotation) },
-            Shape::Linear { center, size, rotation, roundness } => {
-                PreparedShape::Rect { c: *center, b: [size[0].max(1e-5), size[1].max(1e-5)], cs: rot(*rotation), round: roundness.clamp(0.0, 1.0) }
-            }
+            Shape::Linear { center, size, rotation, roundness } => PreparedShape::Rect { c: *center, b: [size[0].max(1e-5), size[1].max(1e-5)], cs: rot(*rotation), round: roundness.clamp(0.0, 1.0) },
             Shape::Polygon { points } => PreparedShape::Polygon { pts: points.iter().take(Shape::MAX_POINTS).copied().collect() },
             Shape::Gradient { center, rotation } => {
                 let cs = rot(*rotation);
@@ -361,7 +373,10 @@ mod tests {
 
     #[test]
     fn components_combine() {
-        let circle = |x: f32| MaskComponent { source: MaskSource::Window(Window { shape: Shape::Circle { center: [x, 0.5], size: [0.2, 0.2], rotation: 0.0 }, feather_inside: 0.0, feather_outside: 0.0 }), ..Default::default() };
+        let circle = |x: f32| MaskComponent {
+            source: MaskSource::Window(Window { shape: Shape::Circle { center: [x, 0.5], size: [0.2, 0.2], rotation: 0.0 }, feather_inside: 0.0, feather_outside: 0.0 }),
+            ..Default::default()
+        };
         let mut m = Mask { components: vec![circle(0.3), circle(0.6)], ..Default::default() };
         let pm = |m: &Mask| PreparedMask::new(m).unwrap();
         let v = |m: &Mask, x: f32| pm(m).value([0.0; 3], [x, 0.5], 1.0, &PixelEnv::point([0.0; 3]));

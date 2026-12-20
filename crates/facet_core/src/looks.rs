@@ -8,8 +8,8 @@
 
 use crate::gamut;
 use crate::grade::{Curves, Layer, Operation, Primaries, Wheel};
-use crate::math::{dot, Rgb};
 use crate::matching::{match_layer, stats};
+use crate::math::{dot, Rgb};
 use crate::skin::{cct_to_lab, ok_matrices};
 use crate::PreparedGrade;
 
@@ -37,9 +37,17 @@ struct Style {
 const P: Params = Params { exposure: 0.0, warmth: 0.0, contrast: 0.0, saturation: 0.0, lift: [0.0; 3], gain: [0.0; 3], fade: 0.0 };
 
 const STYLES: &[Style] = &[
-    Style { name: "Teal and orange", phrases: &["teal and orange", "teal orange", "orange and teal", "blockbuster", "cinematic"], params: Params { contrast: 0.1, lift: [-0.03, 0.002, 0.04], gain: [0.045, 0.005, -0.05], ..P } },
+    Style {
+        name: "Teal and orange",
+        phrases: &["teal and orange", "teal orange", "orange and teal", "blockbuster", "cinematic"],
+        params: Params { contrast: 0.1, lift: [-0.03, 0.002, 0.04], gain: [0.045, 0.005, -0.05], ..P },
+    },
     Style { name: "Bleach bypass", phrases: &["bleach bypass", "bleach", "silver retention"], params: Params { contrast: 0.3, saturation: -0.45, ..P } },
-    Style { name: "Black and white", phrases: &["black and white", "black white", "b and w", "monochrome", "mono", "greyscale", "grayscale"], params: Params { saturation: -1.0, contrast: 0.12, ..P } },
+    Style {
+        name: "Black and white",
+        phrases: &["black and white", "black white", "b and w", "monochrome", "mono", "greyscale", "grayscale"],
+        params: Params { saturation: -1.0, contrast: 0.12, ..P },
+    },
     Style { name: "Noir", phrases: &["noir", "film noir"], params: Params { saturation: -1.0, contrast: 0.35, exposure: -0.3, ..P } },
     Style { name: "Golden hour", phrases: &["golden hour", "golden", "sunset", "sunrise"], params: Params { warmth: 1500.0, gain: [0.03, 0.01, -0.035], saturation: 0.1, ..P } },
     Style { name: "Day for night", phrases: &["day for night", "night"], params: Params { exposure: -1.5, warmth: -2300.0, saturation: -0.4, contrast: 0.1, ..P } },
@@ -260,10 +268,12 @@ mod tests {
 
     fn ab(px: &[Rgb]) -> Vec<[f32; 2]> {
         let (to, _) = ok_matrices();
-        px.iter().map(|p| {
-            let l = cct_to_lab(*p, &to);
-            [l[1], l[2]]
-        }).collect()
+        px.iter()
+            .map(|p| {
+                let l = cct_to_lab(*p, &to);
+                [l[1], l[2]]
+            })
+            .collect()
     }
 
     #[test]

@@ -2,7 +2,11 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=src/ocio_shim.cpp");
-    let lib = pkg_config::Config::new().atleast_version("2.1").cargo_metadata(false).probe("OpenColorIO").expect("OpenColorIO not found: install it (brew install opencolorio / apt install libopencolorio-dev)");
+    let lib = pkg_config::Config::new()
+        .atleast_version("2.1")
+        .cargo_metadata(false)
+        .probe("OpenColorIO")
+        .expect("OpenColorIO not found: install it (brew install opencolorio / apt install libopencolorio-dev)");
     let mut build = cc::Build::new();
     build.cpp(true).std("c++17").file("src/ocio_shim.cpp").warnings(false);
     for p in &lib.include_paths {

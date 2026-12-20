@@ -146,10 +146,7 @@ pub fn reset_orientation(exif: &mut [u8]) {
 /// TIFF tags that describe image structure: never copied between files.
 fn is_structural(tag: Tag) -> bool {
     tag.0 == Context::Tiff
-        && matches!(
-            tag.1,
-            256 | 257 | 258 | 259 | 262 | 273 | 274 | 277 | 278 | 279 | 284 | 317 | 322 | 323 | 324 | 325 | 338 | 339 | 340 | 341 | 700 | 33723 | 34665 | 34675 | 34853
-        )
+        && matches!(tag.1, 256 | 257 | 258 | 259 | 262 | 273 | 274 | 277 | 278 | 279 | 284 | 317 | 322 | 323 | 324 | 325 | 338 | 339 | 340 | 341 | 700 | 33723 | 34665 | 34675 | 34853)
 }
 
 /// Descriptive fields of an EXIF block, without structure or orientation:
@@ -524,7 +521,11 @@ mod tests {
         ];
         if with_gps {
             fields.push(Field { tag: Tag::GPSLatitudeRef, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"N".to_vec()]) });
-            fields.push(Field { tag: Tag::GPSLatitude, ifd_num: In::PRIMARY, value: Value::Rational(vec![Rational { num: 6, denom: 1 }, Rational { num: 27, denom: 1 }, Rational { num: 1234, denom: 100 }]) });
+            fields.push(Field {
+                tag: Tag::GPSLatitude,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational { num: 6, denom: 1 }, Rational { num: 27, denom: 1 }, Rational { num: 1234, denom: 100 }]),
+            });
         }
         exif_block(&fields).unwrap()
     }

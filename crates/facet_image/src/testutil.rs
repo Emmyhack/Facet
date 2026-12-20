@@ -99,7 +99,6 @@ pub fn write_dng(path: &Path, w: u32, h: u32, raw: &[u16], orientation: u16, as_
     std::fs::write(path, out).unwrap();
 }
 
-
 /// A `w` x `h` DNG of smooth colour gradients for tests and benchmarks
 /// (camera matrix: a plain desaturating one).
 pub fn gradient_dng(path: &Path, w: u32, h: u32) {

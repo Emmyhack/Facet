@@ -199,7 +199,14 @@ mod tests {
         // A step edge blurs into a ramp whose width grows with the radius.
         let p = Pyramid::build(256, 64, |x, _| if x < 128 { [0.0; 3] } else { [1.0; 3] });
         let env = |x: u32| PixelEnv { mattes: None, x, y: 32, width: 256, height: 64, frame: 0, src: if x < 128 { [0.0; 3] } else { [1.0; 3] }, pyramid: Some(&p) };
-        let width = |r: f32| (0..256).filter(|&x| { let v = env(x).blur(r)[0]; v > 0.05 && v < 0.95 }).count();
+        let width = |r: f32| {
+            (0..256)
+                .filter(|&x| {
+                    let v = env(x).blur(r)[0];
+                    v > 0.05 && v < 0.95
+                })
+                .count()
+        };
         assert_eq!(width(1.0), 0);
         let (w4, w16) = (width(4.0), width(16.0));
         assert!(w4 > 2 && w16 > 2 * w4, "{w4} {w16}");

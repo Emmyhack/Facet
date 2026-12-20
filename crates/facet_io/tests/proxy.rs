@@ -75,5 +75,7 @@ fn proxy_matches_downscaled_source() {
     let proxy = dir.join("cancelled.mov");
     assert!(make_proxy(&src, &proxy, 2, &AtomicU64::new(0), &AtomicBool::new(true)).is_err());
     assert!(!proxy.exists());
-    if std::env::var_os("FACET_KEEP").is_none() { std::fs::remove_dir_all(&dir).unwrap(); }
+    if std::env::var_os("FACET_KEEP").is_none() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

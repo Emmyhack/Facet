@@ -251,10 +251,13 @@ pub fn robust_fit(src: &[[f32; 2]], dst: &[[f32; 2]], similarity: bool, tol: f32
         return None;
     }
     let inliers_of = |m: &Similarity| -> Vec<bool> {
-        src.iter().zip(dst).map(|(p, q)| {
-            let r = m.apply(*p);
-            (r[0] - q[0]).powi(2) + (r[1] - q[1]).powi(2) <= tol * tol
-        }).collect()
+        src.iter()
+            .zip(dst)
+            .map(|(p, q)| {
+                let r = m.apply(*p);
+                (r[0] - q[0]).powi(2) + (r[1] - q[1]).powi(2) <= tol * tol
+            })
+            .collect()
     };
     let mut best: Option<(usize, Similarity)> = None;
     // Deterministic sampling (a fixed LCG): tracks are reproducible.
@@ -556,7 +559,10 @@ mod tests {
         assert!((center[0] + 1080.0 / 1920.0).abs() < 1e-5 && (center[1] - 960.0 / 1080.0).abs() < 1e-5, "{center:?}");
         assert_eq!(size, [0.2, 0.4]);
         assert!((rotation - 100.0).abs() < 1e-4);
-        let mut layer = Layer { mask: Mask { components: vec![MaskComponent { source: MaskSource::Window(Window { shape: shape.clone(), ..Default::default() }), ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let mut layer = Layer {
+            mask: Mask { components: vec![MaskComponent { source: MaskSource::Window(Window { shape: shape.clone(), ..Default::default() }), ..Default::default() }], ..Default::default() },
+            ..Default::default()
+        };
         key_shape(&mut layer, 0, 0, &shape);
         key_shape(&mut layer, 0, 10, &moved);
         assert!(shape_is_keyed(&layer, 0));

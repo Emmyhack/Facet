@@ -87,12 +87,7 @@ fn three_layer_grade(seed: f32) -> Grade {
                 ],
                 ..Default::default()
             },
-            Layer {
-                id: 3,
-                opacity: 0.7,
-                operations: vec![Operation::Lut(LutOp { source: "look.cube".into(), space: LutSpace::Rec709, lut: Arc::new(lut) })],
-                ..Default::default()
-            },
+            Layer { id: 3, opacity: 0.7, operations: vec![Operation::Lut(LutOp { source: "look.cube".into(), space: LutSpace::Rec709, lut: Arc::new(lut) })], ..Default::default() },
         ],
     }
 }
@@ -323,11 +318,16 @@ fn main() {
             let p2 = eng2.upload(&photo, None);
             let ng = time(&mut |enc| eng2.encode(enc, &p2, &ViewOptions::default()));
             let t = Instant::now();
-            for i in 0..20 { eng.set_program(program(&three_layer_grade(i as f32 * 0.01))); }
+            for i in 0..20 {
+                eng.set_program(program(&three_layer_grade(i as f32 * 0.01)));
+            }
             let full = three_layer_grade(0.0);
-            let ops: Vec<(String, Grade)> = full.layers.iter().flat_map(|l| l.operations.iter()).map(|op| {
-                (op.name().to_string(), Grade { layers: vec![Layer { id: 1, operations: vec![op.clone()], ..Default::default() }] })
-            }).collect();
+            let ops: Vec<(String, Grade)> = full
+                .layers
+                .iter()
+                .flat_map(|l| l.operations.iter())
+                .map(|op| (op.name().to_string(), Grade { layers: vec![Layer { id: 1, operations: vec![op.clone()], ..Default::default() }] }))
+                .collect();
             for (name, g) in ops {
                 eng2.set_program(program(&g));
                 let _ = time(&mut |enc| eng2.encode(enc, &p2, &ViewOptions::default()));
@@ -389,12 +389,7 @@ fn main() {
     let gpu_bytes = (W * H) as usize * (8 + 16 + 8); // source u16 + output f32 + display f16
     let project_bytes = 50 * 4096; // 50 clips with grades, measured order of magnitude
     let total = cache_budget + gpu_bytes + project_bytes;
-    r.add(
-        "Memory bound (cache budget + GPU + 50 clips)",
-        format!("{:.2} GB", total as f64 / (1u64 << 30) as f64),
-        "< 2 GB",
-        total < 2 << 30,
-    );
+    r.add("Memory bound (cache budget + GPU + 50 clips)", format!("{:.2} GB", total as f64 / (1u64 << 30) as f64), "< 2 GB", total < 2 << 30);
     println!("    (one 1080p frame in cache: {:.1} MB; cache holds {} frames)", frame_bytes as f64 / 1e6, cache_budget / frame_bytes);
 
     // ---- smart masks ------------------------------------------------------------

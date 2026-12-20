@@ -7,14 +7,14 @@
 pub mod metrics;
 pub mod raw;
 
+use facet_core::frame::Frame;
 use facet_core::gamut::{self, Chromaticities};
 use facet_core::math::{Mat3, Rgb, M3};
-use std::sync::Arc;
-use facet_core::transfer::{acescct_decode, acescct_encode, SampledCurves, TransferFn};
-use facet_core::frame::Frame;
 use facet_core::pyramid::{PixelEnv, Pyramid};
+use facet_core::transfer::{acescct_decode, acescct_encode, SampledCurves, TransferFn};
 use facet_core::{Grade, PreparedGrade};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// How a clip's pixels were encoded. Selected manually per clip in v0.1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,8 +174,7 @@ pub enum OutputTransform {
 pub const PQ_PEAK_NITS: f32 = 1000.0;
 
 impl OutputTransform {
-    pub const ALL: [OutputTransform; 5] =
-        [OutputTransform::Rec709, OutputTransform::Srgb, OutputTransform::DisplayP3, OutputTransform::Rec2020Pq, OutputTransform::Rec2020Hlg];
+    pub const ALL: [OutputTransform; 5] = [OutputTransform::Rec709, OutputTransform::Srgb, OutputTransform::DisplayP3, OutputTransform::Rec2020Pq, OutputTransform::Rec2020Hlg];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -222,7 +221,11 @@ impl OutputTransform {
 
     /// Nits of a linear value (1.0 = reference white for HDR, 100 nits for SDR).
     pub fn nits(self, linear: f32) -> f32 {
-        if self.is_hdr() { linear * facet_core::transfer::REFERENCE_WHITE_NITS } else { linear * 100.0 }
+        if self.is_hdr() {
+            linear * facet_core::transfer::REFERENCE_WHITE_NITS
+        } else {
+            linear * 100.0
+        }
     }
 
     pub fn prepare(self) -> OutputStage {

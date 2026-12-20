@@ -31,11 +31,7 @@ fn colorchecker_through_every_camera_log() {
         let tf = it.curve();
         let p = Pipeline::new(it, &Grade::default(), OutputTransform::Rec709);
         let pairs = chart().into_iter().map(|s| {
-            let lin = [
-                facet_core::transfer::TransferFn::Gamma24.decode(s[0]),
-                facet_core::transfer::TransferFn::Gamma24.decode(s[1]),
-                facet_core::transfer::TransferFn::Gamma24.decode(s[2]),
-            ];
+            let lin = [facet_core::transfer::TransferFn::Gamma24.decode(s[0]), facet_core::transfer::TransferFn::Gamma24.decode(s[1]), facet_core::transfer::TransferFn::Gamma24.decode(s[2])];
             let cam = to_cam.apply(lin);
             let sig = [tf.linear_to_signal(cam[0]), tf.linear_to_signal(cam[1]), tf.linear_to_signal(cam[2])];
             (s, p.process(sig))

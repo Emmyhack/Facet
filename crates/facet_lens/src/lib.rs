@@ -53,10 +53,12 @@ impl Lens {
 
     pub fn focal_range(&self) -> Option<(f32, f32)> {
         let f = self.distortion.iter().map(|d| d.0).chain(self.tca.iter().map(|t| t.0)).chain(self.vignetting.iter().map(|v| v.focal));
-        f.fold(None, |acc, x| Some(match acc {
-            None => (x, x),
-            Some((a, b)) => (a.min(x), b.max(x)),
-        }))
+        f.fold(None, |acc, x| {
+            Some(match acc {
+                None => (x, x),
+                Some((a, b)) => (a.min(x), b.max(x)),
+            })
+        })
     }
 
     /// The correction for one photo. `image_crop` is the camera's crop factor
@@ -269,10 +271,7 @@ impl LensDb {
                                 "tca" => {
                                     let t = match model {
                                         "linear" => Tca { red: [attr(&e, "kr").unwrap_or(1.0), 0.0, 0.0], blue: [attr(&e, "kb").unwrap_or(1.0), 0.0, 0.0] },
-                                        "poly3" => Tca {
-                                            red: [attr(&e, "vr").unwrap_or(1.0), z("cr"), z("br")],
-                                            blue: [attr(&e, "vb").unwrap_or(1.0), z("cb"), z("bb")],
-                                        },
+                                        "poly3" => Tca { red: [attr(&e, "vr").unwrap_or(1.0), z("cr"), z("br")], blue: [attr(&e, "vb").unwrap_or(1.0), z("cb"), z("bb")] },
                                         _ => continue,
                                     };
                                     lens.tca.push((focal, t));
@@ -426,10 +425,7 @@ mod tests {
             Distortion::Ptlens { b, .. } => assert!(b.abs() < 1e-6),
             d => panic!("{d:?}"),
         }
-        let vig = vec![
-            Vignetting { focal: 24.0, aperture: 2.8, distance: 10.0, k: [-0.5, 0.1, 0.0] },
-            Vignetting { focal: 24.0, aperture: 8.0, distance: 10.0, k: [-0.1, 0.0, 0.0] },
-        ];
+        let vig = vec![Vignetting { focal: 24.0, aperture: 2.8, distance: 10.0, k: [-0.5, 0.1, 0.0] }, Vignetting { focal: 24.0, aperture: 8.0, distance: 10.0, k: [-0.1, 0.0, 0.0] }];
         assert_eq!(interp_vignetting(&vig, 24.0, Some(2.8), Some(10.0)), Some([-0.5, 0.1, 0.0]));
         let mid = interp_vignetting(&vig, 24.0, Some(4.7), Some(10.0)).unwrap();
         assert!(mid[0] > -0.5 && mid[0] < -0.1);

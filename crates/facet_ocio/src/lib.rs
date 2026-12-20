@@ -97,7 +97,11 @@ impl Config {
         c.reference = if !role.is_empty() {
             role
         } else {
-            ["ACES2065-1", "ACES - ACES2065-1", "aces2065_1"].iter().find(|n| c.has_space(n)).map(|s| s.to_string()).ok_or_else(|| OcioError::Other("the config has no aces_interchange role or ACES2065-1 colourspace".into()))?
+            ["ACES2065-1", "ACES - ACES2065-1", "aces2065_1"]
+                .iter()
+                .find(|n| c.has_space(n))
+                .map(|s| s.to_string())
+                .ok_or_else(|| OcioError::Other("the config has no aces_interchange role or ACES2065-1 colourspace".into()))?
         };
         Ok(c)
     }

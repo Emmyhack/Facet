@@ -92,4 +92,3 @@ fn display_view_becomes_the_output_transform() {
     let shown = stage.apply([0.4, 0.4, 0.4]);
     assert!((shown[0] - 0.4).abs() < 1e-3, "{shown:?}");
 }
-

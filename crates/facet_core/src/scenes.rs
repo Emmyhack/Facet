@@ -91,10 +91,13 @@ pub fn detect_scenes(shots: &[ShotFeatures], threshold: f32) -> Vec<Range<usize>
 
 /// The scene's most typical shot (least total distance to the others).
 pub fn hero(shots: &[ShotFeatures], scene: Range<usize>) -> usize {
-    scene.clone().min_by(|&a, &b| {
-        let cost = |i: usize| scene.clone().map(|j| distance(&shots[i], &shots[j])).sum::<f32>();
-        cost(a).total_cmp(&cost(b))
-    }).unwrap_or(scene.start)
+    scene
+        .clone()
+        .min_by(|&a, &b| {
+            let cost = |i: usize| scene.clone().map(|j| distance(&shots[i], &shots[j])).sum::<f32>();
+            cost(a).total_cmp(&cost(b))
+        })
+        .unwrap_or(scene.start)
 }
 
 #[cfg(test)]
@@ -103,10 +106,16 @@ mod tests {
     use crate::transfer::acescct_encode;
 
     fn shot(colours: &[Rgb], gain: Rgb) -> Vec<Rgb> {
-        colours.iter().cycle().take(600).enumerate().map(|(i, c)| {
-            let k = 0.5 + (i % 37) as f32 / 37.0;
-            [c[0] * gain[0] * k, c[1] * gain[1] * k, c[2] * gain[2] * k].map(acescct_encode)
-        }).collect()
+        colours
+            .iter()
+            .cycle()
+            .take(600)
+            .enumerate()
+            .map(|(i, c)| {
+                let k = 0.5 + (i % 37) as f32 / 37.0;
+                [c[0] * gain[0] * k, c[1] * gain[1] * k, c[2] * gain[2] * k].map(acescct_encode)
+            })
+            .collect()
     }
 
     #[test]
@@ -123,7 +132,8 @@ mod tests {
     fn scenes_and_heroes() {
         let a = [[0.2, 0.15, 0.1], [0.05, 0.1, 0.3], [0.4, 0.4, 0.4]];
         let b = [[0.05, 0.3, 0.05], [0.3, 0.05, 0.25]];
-        let shots: Vec<ShotFeatures> = [(&a[..], [1.0, 1.0, 1.0]), (&a[..], [1.3, 1.0, 0.8]), (&b[..], [1.0; 3]), (&b[..], [0.5; 3]), (&a[..], [0.8, 1.0, 1.2])].iter().map(|(c, g)| features(&shot(c, *g))).collect();
+        let shots: Vec<ShotFeatures> =
+            [(&a[..], [1.0, 1.0, 1.0]), (&a[..], [1.3, 1.0, 0.8]), (&b[..], [1.0; 3]), (&b[..], [0.5; 3]), (&a[..], [0.8, 1.0, 1.2])].iter().map(|(c, g)| features(&shot(c, *g))).collect();
         assert_eq!(detect_scenes(&shots, SCENE_THRESHOLD), vec![0..2, 2..4, 4..5]);
         assert_eq!(hero(&shots, 4..5), 4);
     }

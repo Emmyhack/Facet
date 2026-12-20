@@ -275,10 +275,7 @@ mod tests {
     #[test]
     fn baked_lut_reproduces_the_pipeline() {
         let mut g = Grade::default();
-        g.layers.push(facet_core::Layer {
-            operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.3, saturation: 1.2, ..Default::default() })],
-            ..Default::default()
-        });
+        g.layers.push(facet_core::Layer { operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.3, saturation: 1.2, ..Default::default() })], ..Default::default() });
         let lut = bake_lut(&InputTransform::LogC3Awg3.prepare(), &g, OutputTransform::Rec709, 65, "t");
         let back = Lut::parse_cube(&lut.to_cube()).unwrap();
         let p = Pipeline::new(InputTransform::LogC3Awg3, &g, OutputTransform::Rec709);

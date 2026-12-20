@@ -81,8 +81,7 @@ pub fn input_from_exif(exif: &[u8]) -> Option<IccInput> {
     let x = exif::Reader::new().read_raw(exif.to_vec()).ok()?;
     let cs = x.get_field(exif::Tag::ColorSpace, exif::In::PRIMARY)?.value.get_uint(0)?;
     let interop = x.get_field(exif::Tag::InteroperabilityIndex, exif::In::PRIMARY).map(|f| f.display_value().to_string());
-    (cs == 0xffff && interop.as_deref().map(|s| s.contains("R03")).unwrap_or(false))
-        .then(|| input_from_curve("Adobe RGB (1998) (from EXIF)", &ADOBE_RGB, |x| x.max(0.0).powf(563.0 / 256.0)))
+    (cs == 0xffff && interop.as_deref().map(|s| s.contains("R03")).unwrap_or(false)).then(|| input_from_curve("Adobe RGB (1998) (from EXIF)", &ADOBE_RGB, |x| x.max(0.0).powf(563.0 / 256.0)))
 }
 
 fn xyy(xy: (f64, f64)) -> CIExyY {

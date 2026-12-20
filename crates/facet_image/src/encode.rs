@@ -12,27 +12,29 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StillFormat {
     /// Baseline JPEG, 4:4:4, quality 1-100.
-    Jpeg { quality: u8 },
-    Png { sixteen_bit: bool },
+    Jpeg {
+        quality: u8,
+    },
+    Png {
+        sixteen_bit: bool,
+    },
     /// Uncompressed 16 bit RGB TIFF.
     Tiff16,
     /// 32 bit float RGB, linear light in the output primaries.
     Exr,
     /// 8 bit HEVC, quality 1-100.
-    Heic { quality: u8 },
+    Heic {
+        quality: u8,
+    },
     /// Lossy WebP, quality 1-100.
-    Webp { quality: u8 },
+    Webp {
+        quality: u8,
+    },
 }
 
 impl StillFormat {
-    pub const ALL: [StillFormat; 6] = [
-        StillFormat::Jpeg { quality: 95 },
-        StillFormat::Png { sixteen_bit: false },
-        StillFormat::Tiff16,
-        StillFormat::Exr,
-        StillFormat::Heic { quality: 90 },
-        StillFormat::Webp { quality: 90 },
-    ];
+    pub const ALL: [StillFormat; 6] =
+        [StillFormat::Jpeg { quality: 95 }, StillFormat::Png { sixteen_bit: false }, StillFormat::Tiff16, StillFormat::Exr, StillFormat::Heic { quality: 90 }, StillFormat::Webp { quality: 90 }];
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -166,11 +168,7 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
                     let (primaries, transfer) = crate::icc::cicp(output);
                     w.write_chunk(png::chunk::ChunkType(*b"cICP"), &[primaries, transfer, 0, 1]).map_err(|x| enc(&x))?;
                 }
-                let data: Vec<u8> = if sixteen_bit {
-                    rgba.chunks_exact(4).flat_map(|p| [q16(p[0]), q16(p[1]), q16(p[2])]).flat_map(u16::to_be_bytes).collect()
-                } else {
-                    rgb8(rgba)
-                };
+                let data: Vec<u8> = if sixteen_bit { rgba.chunks_exact(4).flat_map(|p| [q16(p[0]), q16(p[1]), q16(p[2])]).flat_map(u16::to_be_bytes).collect() } else { rgb8(rgba) };
                 w.write_image_data(&data).map_err(|x| enc(&x))?;
                 w.finish().map_err(|x| enc(&x))?;
             }

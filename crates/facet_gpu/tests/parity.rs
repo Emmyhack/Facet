@@ -173,12 +173,7 @@ fn run_scaled(grade: &Grade, input: facet_colour::InputStage, output: OutputTran
 
 fn assert_parity(name: &str, r: Option<Result>) {
     if let Some(r) = r {
-        println!(
-            "{name:<34} max error {:.2e}  within 1e-4: {:>6.2}%  ill-conditioned: {}",
-            r.max_err,
-            100.0 * (r.pixels - r.ill_conditioned) as f64 / r.pixels as f64,
-            r.ill_conditioned
-        );
+        println!("{name:<34} max error {:.2e}  within 1e-4: {:>6.2}%  ill-conditioned: {}", r.max_err, 100.0 * (r.pixels - r.ill_conditioned) as f64 / r.pixels as f64, r.ill_conditioned);
         assert!(r.max_unexplained <= TOL, "{name}: error {} not explained by conditioning at {}", r.max_unexplained, r.worst);
         // Ill-conditioned pixels must stay rare: a real shader bug shows up everywhere.
         assert!(r.ill_conditioned * 200 < r.pixels, "{name}: {} of {} pixels ill-conditioned", r.ill_conditioned, r.pixels);
@@ -310,12 +305,7 @@ fn curves() {
     let mut r = Rng(42);
     for i in 0..6 {
         let n = 2 + i * 2;
-        let c = Curves {
-            master: random_points(&mut r, n, 0.0, 1.0),
-            red: random_points(&mut r, n, 0.0, 1.0),
-            green: random_points(&mut r, 3, 0.0, 1.0),
-            blue: identity_points(),
-        };
+        let c = Curves { master: random_points(&mut r, n, 0.0, 1.0), red: random_points(&mut r, n, 0.0, 1.0), green: random_points(&mut r, 3, 0.0, 1.0), blue: identity_points() };
         assert_parity(&format!("curves #{i} ({n} points)"), run(&single(Operation::Curves(c)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
     }
 }
@@ -383,10 +373,7 @@ fn layer_stack_with_opacity() {
             id: i,
             opacity: r.range(0.2, 1.0),
             enabled: i != 2,
-            operations: vec![
-                Operation::Primaries(random_primaries(&mut r)),
-                Operation::Curves(Curves { master: random_points(&mut r, 4, 0.0, 1.0), ..Default::default() }),
-            ],
+            operations: vec![Operation::Primaries(random_primaries(&mut r)), Operation::Curves(Curves { master: random_points(&mut r, 4, 0.0, 1.0), ..Default::default() })],
             ..Default::default()
         })
         .collect();
@@ -505,7 +492,20 @@ fn masks() {
         ],
         ..Default::default()
     };
-    let q = Qualifier { hue_center: 0.1, hue_width: 0.15, hue_softness: 0.1, sat_low: 0.02, sat_high: 0.6, sat_softness: 0.05, luma_low: 0.2, luma_high: 0.8, luma_softness: 0.1, clean_black: 0.05, clean_white: 0.1, ..Default::default() };
+    let q = Qualifier {
+        hue_center: 0.1,
+        hue_width: 0.15,
+        hue_softness: 0.1,
+        sat_low: 0.02,
+        sat_high: 0.6,
+        sat_softness: 0.05,
+        luma_low: 0.2,
+        luma_high: 0.8,
+        luma_softness: 0.1,
+        clean_black: 0.05,
+        clean_white: 0.1,
+        ..Default::default()
+    };
     let qual = Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }], ..Default::default() };
     let layers = vec![
         Layer { id: 1, mask, operations: vec![Operation::Primaries(random_primaries(&mut r))], ..Default::default() },
@@ -524,7 +524,14 @@ fn matte_view() {
     let q = Qualifier { hue_center: 0.3, hue_width: 0.2, hue_softness: 0.1, luma_enabled: false, ..Default::default() };
     let layers = vec![
         Layer { id: 1, operations: vec![Operation::Primaries(Primaries { exposure: 0.7, ..Default::default() })], ..Default::default() },
-        Layer { id: 2, mask: Mask { components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }, window(Shape::default(), 0.0, 0.1, Combine::Intersect, false)], ..Default::default() }, ..Default::default() },
+        Layer {
+            id: 2,
+            mask: Mask {
+                components: vec![MaskComponent { source: MaskSource::Qualifier(q), ..Default::default() }, window(Shape::default(), 0.0, 0.1, Combine::Intersect, false)],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     ];
     let g = Grade { layers };
     let cpu = Pipeline::new(InputTransform::Rec709, &g, OutputTransform::Rec709);
@@ -554,7 +561,19 @@ fn matte_view() {
 #[test]
 fn photo_controls_and_pyramid() {
     let frame = test_frame(21);
-    let tone = PhotoControls { highlights: -0.8, shadows: 0.6, whites: 0.3, blacks: -0.4, vibrance: 0.7, vignette: -0.6, vignette_midpoint: 0.3, vignette_feather: 0.6, grain: 0.5, grain_size: 1.7, ..Default::default() };
+    let tone = PhotoControls {
+        highlights: -0.8,
+        shadows: 0.6,
+        whites: 0.3,
+        blacks: -0.4,
+        vibrance: 0.7,
+        vignette: -0.6,
+        vignette_midpoint: 0.3,
+        vignette_feather: 0.6,
+        grain: 0.5,
+        grain_size: 1.7,
+        ..Default::default()
+    };
     assert_parity("photo tone/vibrance/vignette/grain", run(&single(Operation::Photo(tone)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
     for scale in [0.5, 0.25] {
         assert_parity(&format!("photo grain on a {scale} proxy"), run_scaled(&single(Operation::Photo(tone)), InputTransform::Rec709.prepare(), OutputTransform::Rec709, &frame, true, None, scale));
@@ -604,7 +623,15 @@ fn geometry_and_lens() {
         }
     }
     let yuv = Frame { width: w, height: h, data: PixelData::U16(yuv), decode: SignalDecode::yuv(10, YuvMatrix::Bt709, true) };
-    let lens_a = LensCorrection { distortion: Distortion::Ptlens { a: 0.01, b: -0.03, c: 0.005 }, tca: Some(Tca { red: [1.0004, 0.0, 0.0], blue: [0.9995, 0.0002, 0.0001] }), vignetting: Some([-0.4, 0.1, -0.02]), calib_crop: 1.5, calib_aspect: 1.5, image_crop: 1.5, amount: 1.0 };
+    let lens_a = LensCorrection {
+        distortion: Distortion::Ptlens { a: 0.01, b: -0.03, c: 0.005 },
+        tca: Some(Tca { red: [1.0004, 0.0, 0.0], blue: [0.9995, 0.0002, 0.0001] }),
+        vignetting: Some([-0.4, 0.1, -0.02]),
+        calib_crop: 1.5,
+        calib_aspect: 1.5,
+        image_crop: 1.5,
+        amount: 1.0,
+    };
     let lens_b = LensCorrection { distortion: Distortion::Poly5 { k1: -0.04, k2: 0.01 }, calib_crop: 1.0, calib_aspect: 1.5, image_crop: 1.6, amount: 0.7, ..Default::default() };
     let cases: Vec<(&str, Geometry, Option<LensCorrection>, &Frame, InputTransform)> = vec![
         ("crop + straighten", Geometry { crop: [0.1, 0.15, 0.7, 0.6], straighten: 7.5, ..Default::default() }, None, &smooth, InputTransform::Srgb),
@@ -681,16 +708,20 @@ fn display_lut_output_stage() {
 fn skin_fidelity_and_protect() {
     use facet_core::grade::SkinFidelity;
     let frame = test_frame(31);
-    for (name, k) in [
-        ("skin all controls", SkinFidelity { richness: 0.7, warmth: -0.6, lift: 0.5, anti_ash: 0.8 }),
-        ("skin negative", SkinFidelity { richness: -0.9, warmth: 1.0, lift: -0.7, anti_ash: 0.0 }),
-    ] {
+    for (name, k) in
+        [("skin all controls", SkinFidelity { richness: 0.7, warmth: -0.6, lift: 0.5, anti_ash: 0.8 }), ("skin negative", SkinFidelity { richness: -0.9, warmth: 1.0, lift: -0.7, anti_ash: 0.0 })]
+    {
         assert_parity(name, run(&single(Operation::Skin(k)), InputTransform::Rec709, OutputTransform::Rec709, &frame, true));
     }
     let g = Grade {
         layers: vec![
             Layer {
-                operations: vec![Operation::Primaries(Primaries { saturation: 1.5, contrast: 1.2, gain: facet_core::grade::Wheel { rgb: [-0.1, 0.05, 0.15], ..Default::default() }, ..Default::default() })],
+                operations: vec![Operation::Primaries(Primaries {
+                    saturation: 1.5,
+                    contrast: 1.2,
+                    gain: facet_core::grade::Wheel { rgb: [-0.1, 0.05, 0.15], ..Default::default() },
+                    ..Default::default()
+                })],
                 skin_protect: 0.8,
                 ..Default::default()
             },
@@ -711,10 +742,14 @@ fn smart_masks() {
     // smooth content so bilinear sampling is well conditioned; no sky.
     let (mw, mh) = (37u32, 23u32);
     let mut mattes = Mattes::new(mw, mh);
-    let plane = |fx: f32, fy: f32| (0..mw * mh).map(|i| {
-        let (x, y) = ((i % mw) as f32 / mw as f32, (i / mw) as f32 / mh as f32);
-        (0.5 + 0.5 * ((x * fx).sin() * (y * fy).cos())).clamp(0.0, 1.0)
-    }).collect::<Vec<f32>>();
+    let plane = |fx: f32, fy: f32| {
+        (0..mw * mh)
+            .map(|i| {
+                let (x, y) = ((i % mw) as f32 / mw as f32, (i / mw) as f32 / mh as f32);
+                (0.5 + 0.5 * ((x * fx).sin() * (y * fy).cos())).clamp(0.0, 1.0)
+            })
+            .collect::<Vec<f32>>()
+    };
     mattes.set(SmartKind::Subject.layer(), &plane(5.0, 3.0));
     mattes.set(SmartKind::Face.layer(), &plane(2.0, 7.0));
     let smart = |kind, low, high| MaskComponent { source: MaskSource::Smart(SmartMask { kind, low, high }), ..Default::default() };

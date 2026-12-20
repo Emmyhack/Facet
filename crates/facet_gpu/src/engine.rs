@@ -200,10 +200,7 @@ impl GradeEngine {
                     },
                 ],
             });
-            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("grade.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(SHADER.replace("{{INPUT_TEXTURE}}", decl).into()),
-            });
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("grade.wgsl"), source: wgpu::ShaderSource::Wgsl(SHADER.replace("{{INPUT_TEXTURE}}", decl).into()) });
             let layout0 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("pyramid source"),
                 entries: &[
@@ -223,11 +220,7 @@ impl GradeEngine {
                     },
                 ],
             });
-            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("grade"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
+            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("grade"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
             let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("grade"),
                 layout: Some(&pl),
@@ -247,11 +240,7 @@ impl GradeEngine {
         let empty_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("empty"), entries: &[] });
         let empty_bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("empty"), layout: &empty_layout, entries: &[] });
         let pyr_pipeline = |module: &wgpu::ShaderModule, l0: &wgpu::BindGroupLayout, entry: &str| {
-            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[Some(l0), Some(&layout1)],
-                immediate_size: 0,
-            });
+            let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(l0), Some(&layout1)], immediate_size: 0 });
             d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pl),
@@ -267,7 +256,8 @@ impl GradeEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let resample_params = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("resample params"), contents: &[0u8; 16], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
+        let resample_params =
+            d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("resample params"), contents: &[0u8; 16], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
         let resample_pipelines = [pyr_pipeline(&module, &l0f, "resample"), pyr_pipeline(&module_u, &l0u, "resample")];
         let pyr = PyramidPipelines {
             first: [pyr_pipeline(&module, &l0f, "pyr_first"), pyr_pipeline(&module_u, &l0u, "pyr_first")],
@@ -297,9 +287,7 @@ impl GradeEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let empty = |label| {
-            d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &[0u8; 16], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST })
-        };
+        let empty = |label| d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: &[0u8; 16], usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
         GradeEngine {
             ops: empty("grade ops"),
             params: empty("grade params"),
@@ -335,22 +323,13 @@ impl GradeEngine {
         if self.ops.size() >= ops.len() as u64 {
             self.ctx.queue.write_buffer(&self.ops, 0, ops);
         } else {
-            self.ops = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("grade ops"),
-                contents: ops,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            });
+            self.ops = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("grade ops"), contents: ops, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
         }
         if self.params.size() >= params.len() as u64 {
             self.ctx.queue.write_buffer(&self.params, 0, params);
         } else {
             let size = (params.len() as u64).next_power_of_two().max(1024);
-            self.params = d.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("grade params"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.params = d.create_buffer(&wgpu::BufferDescriptor { label: Some("grade params"), size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             self.ctx.queue.write_buffer(&self.params, 0, params);
         }
         self.program = Some(program);
@@ -385,12 +364,7 @@ impl GradeEngine {
                 (t, v)
             }
         };
-        self.ctx.queue.write_texture(
-            texture.as_image_copy(),
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width * bpp), rows_per_image: Some(frame.height) },
-            size,
-        );
+        self.ctx.queue.write_texture(texture.as_image_copy(), bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width * bpp), rows_per_image: Some(frame.height) }, size);
         GpuSource { texture, view, format, decode: frame.decode }
     }
 
@@ -712,7 +686,13 @@ fn f16_to_f32(h: u16) -> f32 {
     let man = (h & 0x3ff) as f32;
     match exp {
         0 => sign * man * (2.0f32).powi(-24),
-        31 => if man == 0.0 { sign * f32::INFINITY } else { f32::NAN },
+        31 => {
+            if man == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
         e => sign * (1.0 + man / 1024.0) * (2.0f32).powi(e - 15),
     }
 }

@@ -95,8 +95,5 @@ pub fn conv_sigmoid_model(size: i64, weights: [f32; 3], bias: f32) -> Vec<u8> {
 pub fn install_test_model(dir: &std::path::Path, kind: &str, size: u32, weights: [f32; 3], bias: f32) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join(format!("{kind}.onnx")), conv_sigmoid_model(size as i64, weights, bias))?;
-    std::fs::write(
-        dir.join(format!("{kind}.json")),
-        format!(r#"{{"model": "{kind}.onnx", "name": "test {kind}", "license": "test", "width": {size}, "height": {size}}}"#),
-    )
+    std::fs::write(dir.join(format!("{kind}.json")), format!(r#"{{"model": "{kind}.onnx", "name": "test {kind}", "license": "test", "width": {size}, "height": {size}}}"#))
 }

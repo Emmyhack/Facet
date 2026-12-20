@@ -123,12 +123,22 @@ mod tests {
         let r = resize_rgba(&flat, w, h, 37, 23);
         assert!(r.chunks(4).all(|p| (p[0] - 0.25).abs() < 1e-5 && (p[2] - 0.75).abs() < 1e-5));
         // A one pixel checkerboard (worst case aliasing) shrinks to its mean grey.
-        let check: Vec<f32> = (0..w * h).flat_map(|i| { let v = ((i % w + i / w) % 2) as f32; [v, v, v, 1.0] }).collect();
+        let check: Vec<f32> = (0..w * h)
+            .flat_map(|i| {
+                let v = ((i % w + i / w) % 2) as f32;
+                [v, v, v, 1.0]
+            })
+            .collect();
         let r = resize_rgba(&check, w, h, 30, 20);
         let worst = r.chunks(4).skip(31).take(18).map(|p| (p[0] - 0.5).abs()).fold(0.0f32, f32::max);
         assert!(worst < 0.02, "{worst}");
         // A ramp keeps its values (to within the filter's ringing at the ends).
-        let ramp: Vec<f32> = (0..w * h).flat_map(|i| { let v = (i % w) as f32 / (w - 1) as f32; [v, v, v, 1.0] }).collect();
+        let ramp: Vec<f32> = (0..w * h)
+            .flat_map(|i| {
+                let v = (i % w) as f32 / (w - 1) as f32;
+                [v, v, v, 1.0]
+            })
+            .collect();
         let r = resize_rgba(&ramp, w, h, 60, 40);
         let mid = r[(20 * 60 + 30) * 4];
         assert!((mid - (30.5 * 2.0 - 0.5) / 119.0).abs() < 0.01, "{mid}");

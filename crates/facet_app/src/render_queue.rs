@@ -10,7 +10,13 @@ pub enum Work {
     Export(Box<ExportRequest>),
     /// Several exports in one job with one GPU engine.
     Batch(Vec<ExportRequest>),
-    Proxy { clip: ClipId, source: PathBuf, output: PathBuf, divisor: u32, frames: u64 },
+    Proxy {
+        clip: ClipId,
+        source: PathBuf,
+        output: PathBuf,
+        divisor: u32,
+        frames: u64,
+    },
 }
 
 pub enum State {

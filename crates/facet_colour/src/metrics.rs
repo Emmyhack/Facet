@@ -6,11 +6,7 @@ use facet_core::transfer::TransferFn;
 
 /// Rec.709 display encoded RGB (gamma 2.4) to CIELAB (D65).
 pub fn rec709_display_to_lab(rgb: Rgb) -> [f64; 3] {
-    let lin = [
-        TransferFn::Gamma24.decode(rgb[0]) as f64,
-        TransferFn::Gamma24.decode(rgb[1]) as f64,
-        TransferFn::Gamma24.decode(rgb[2]) as f64,
-    ];
+    let lin = [TransferFn::Gamma24.decode(rgb[0]) as f64, TransferFn::Gamma24.decode(rgb[1]) as f64, TransferFn::Gamma24.decode(rgb[2]) as f64];
     xyz_to_lab(gamut::rgb_to_xyz(&gamut::REC709).apply(lin), gamut::xy_to_xyz(D65))
 }
 
@@ -84,10 +80,7 @@ pub fn delta_e_2000(lab1: [f64; 3], lab2: [f64; 3]) -> f64 {
     } else {
         (h1p + h2p - 360.0) / 2.0
     };
-    let t = 1.0 - 0.17 * (hbarp - 30.0).to_radians().cos()
-        + 0.24 * (2.0 * hbarp).to_radians().cos()
-        + 0.32 * (3.0 * hbarp + 6.0).to_radians().cos()
-        - 0.20 * (4.0 * hbarp - 63.0).to_radians().cos();
+    let t = 1.0 - 0.17 * (hbarp - 30.0).to_radians().cos() + 0.24 * (2.0 * hbarp).to_radians().cos() + 0.32 * (3.0 * hbarp + 6.0).to_radians().cos() - 0.20 * (4.0 * hbarp - 63.0).to_radians().cos();
     let dtheta = 30.0 * (-((hbarp - 275.0) / 25.0).powi(2)).exp();
     let cbarp7 = cbarp.powi(7);
     let rc = 2.0 * (cbarp7 / (cbarp7 + 25f64.powi(7))).sqrt();

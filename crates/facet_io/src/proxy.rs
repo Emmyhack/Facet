@@ -4,8 +4,8 @@
 //! as the source frame, downscaled. Grading never reads proxies at export.
 
 use crate::{init, IoError};
-use ffmpeg_next as ff;
 use ff::format::Pixel;
+use ffmpeg_next as ff;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -17,7 +17,29 @@ pub fn proxy_size(width: u32, height: u32, divisor: u32) -> (u32, u32) {
 
 fn is_rgb(p: Pixel) -> bool {
     use Pixel::*;
-    matches!(p, RGB24 | BGR24 | RGBA | BGRA | ARGB | ABGR | RGB48LE | RGB48BE | RGBA64LE | RGBA64BE | GBRP | GBRP10LE | GBRP12LE | GBRP16LE | GBRAP | GBRAP10LE | GBRAP12LE | GBRAP16LE | GBRPF32LE | GBRAPF32LE)
+    matches!(
+        p,
+        RGB24
+            | BGR24
+            | RGBA
+            | BGRA
+            | ARGB
+            | ABGR
+            | RGB48LE
+            | RGB48BE
+            | RGBA64LE
+            | RGBA64BE
+            | GBRP
+            | GBRP10LE
+            | GBRP12LE
+            | GBRP16LE
+            | GBRAP
+            | GBRAP10LE
+            | GBRAP12LE
+            | GBRAP16LE
+            | GBRPF32LE
+            | GBRAPF32LE
+    )
 }
 
 /// Write a ProRes 422 Proxy of `source` at 1/`divisor` size. `done` counts

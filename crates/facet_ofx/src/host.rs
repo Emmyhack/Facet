@@ -194,7 +194,11 @@ pub unsafe extern "C" fn facet_propSetPointerN(h: *mut c_void, n: *const c_char,
 #[no_mangle]
 pub unsafe extern "C" fn facet_propSetStringN(h: *mut c_void, n: *const c_char, c: c_int, v: *const *const c_char) -> Status {
     let (p, n) = guard!(h, n);
-    let v: Vec<CString> = if c > 0 && !v.is_null() { std::slice::from_raw_parts(v, c as usize).iter().map(|s| if s.is_null() { CString::default() } else { CStr::from_ptr(*s).to_owned() }).collect() } else { Vec::new() };
+    let v: Vec<CString> = if c > 0 && !v.is_null() {
+        std::slice::from_raw_parts(v, c as usize).iter().map(|s| if s.is_null() { CString::default() } else { CStr::from_ptr(*s).to_owned() }).collect()
+    } else {
+        Vec::new()
+    };
     lock(&p.m).insert(n.into(), Val::Str(v));
     OK
 }

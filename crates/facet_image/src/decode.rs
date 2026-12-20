@@ -9,7 +9,7 @@ use facet_core::gamut;
 use facet_core::transfer::TransferFn;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
-use libheif_rs::{color_profile_types, ColorProfile, ColorPrimaries, ColorSpace, HeifContext, LibHeif, RgbChroma, TransferCharacteristics};
+use libheif_rs::{color_profile_types, ColorPrimaries, ColorProfile, ColorSpace, HeifContext, LibHeif, RgbChroma, TransferCharacteristics};
 use std::path::Path;
 
 /// Read size, profile and metadata without decoding pixels.
@@ -117,9 +117,7 @@ fn orientation_code(o: Orientation) -> u8 {
 pub fn frame_from_image(img: DynamicImage) -> Frame {
     let (w, h) = (img.width(), img.height());
     match img {
-        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => {
-            Frame { width: w, height: h, data: PixelData::F32(img.into_rgba32f().into_raw()), decode: SignalDecode::FLOAT_RGB }
-        }
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => Frame { width: w, height: h, data: PixelData::F32(img.into_rgba32f().into_raw()), decode: SignalDecode::FLOAT_RGB },
         DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_) | DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => {
             let data = img.into_rgba8().into_raw().into_iter().map(u16::from).collect();
             Frame { width: w, height: h, data: PixelData::U16(data), decode: SignalDecode::full_rgb(8) }

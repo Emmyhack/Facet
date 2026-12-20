@@ -33,9 +33,14 @@ pub enum WhiteBalance {
     Fluorescent,
     Flash,
     /// Kelvin and tint (CIE 1960 v shift, as in Primaries).
-    Temperature { kelvin: f32, tint: f32 },
+    Temperature {
+        kelvin: f32,
+        tint: f32,
+    },
     /// Explicit multipliers (the eyedropper sets these).
-    Custom { mul: [f32; 3] },
+    Custom {
+        mul: [f32; 3],
+    },
 }
 
 impl WhiteBalance {
@@ -155,11 +160,7 @@ mod tests {
 
     /// A plausible camera: rgb_cam with rows summing to 1, daylight multipliers.
     fn camera() -> RawColour {
-        RawColour {
-            cam_mul: [2.1, 1.0, 1.6],
-            pre_mul: [2.0, 1.0, 1.5],
-            rgb_cam: [[1.70, -0.55, -0.15], [-0.20, 1.45, -0.25], [0.02, -0.52, 1.50]],
-        }
+        RawColour { cam_mul: [2.1, 1.0, 1.6], pre_mul: [2.0, 1.0, 1.5], rgb_cam: [[1.70, -0.55, -0.15], [-0.20, 1.45, -0.25], [0.02, -0.52, 1.50]] }
     }
 
     #[test]

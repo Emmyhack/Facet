@@ -186,7 +186,6 @@ impl Thumbnails {
         self.pool.jobs.lock().unwrap().clear();
     }
 
-
     /// The thumbnail texture, regraded when `grade` changed (unless `defer`,
     /// used while a control is being dragged).
     pub fn texture(&mut self, ctx: &egui::Context, id: ClipId, input: &InputStage, grade: &Grade, output: OutputTransform, geometry: Option<ClipGeometry>, defer: bool) -> Option<egui::TextureId> {
@@ -289,7 +288,12 @@ mod match_tests {
         // The reference look: a warm, contrasty grade, saved as an sRGB PNG.
         let look = Grade {
             layers: vec![facet_core::Layer {
-                operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { contrast: 1.2, saturation: 1.2, offset: facet_core::grade::Wheel { rgb: [0.02, 0.0, -0.03], master: 0.0 }, ..Default::default() })],
+                operations: vec![facet_core::Operation::Primaries(facet_core::Primaries {
+                    contrast: 1.2,
+                    saturation: 1.2,
+                    offset: facet_core::grade::Wheel { rgb: [0.02, 0.0, -0.03], master: 0.0 },
+                    ..Default::default()
+                })],
                 ..Default::default()
             }],
         };
@@ -305,7 +309,16 @@ mod match_tests {
         let dir = std::env::temp_dir().join(format!("facet_match_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("look.png");
-        facet_image::save(&png, &rgba, w, h, OutputTransform::Srgb, &Default::default(), &facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: true }, ..Default::default() }).unwrap();
+        facet_image::save(
+            &png,
+            &rgba,
+            w,
+            h,
+            OutputTransform::Srgb,
+            &Default::default(),
+            &facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: true }, ..Default::default() },
+        )
+        .unwrap();
 
         // Drop the PNG in as the reference, the way the app does.
         let still = facet_image::load(&png).unwrap();

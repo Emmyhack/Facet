@@ -91,9 +91,9 @@ impl Geometry {
         let m_flip = [if self.flip_h { -1.0 } else { 1.0 }, 0.0, if self.flip_h { ow } else { 0.0 }, 0.0, if self.flip_v { -1.0 } else { 1.0 }, if self.flip_v { oh } else { 0.0 }];
         // Before flips (rotated) -> source.
         let m_turn = match self.rotate % 4 {
-            1 => [0.0, 1.0, 0.0, -1.0, 0.0, h],  // x = y', y = h - x'
-            2 => [-1.0, 0.0, w, 0.0, -1.0, h],   // x = w - x', y = h - y'
-            3 => [0.0, -1.0, w, 1.0, 0.0, 0.0],  // x = w - y', y = x'
+            1 => [0.0, 1.0, 0.0, -1.0, 0.0, h], // x = y', y = h - x'
+            2 => [-1.0, 0.0, w, 0.0, -1.0, h],  // x = w - x', y = h - y'
+            3 => [0.0, -1.0, w, 1.0, 0.0, 0.0], // x = w - y', y = x'
             _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         };
         compose(&m_turn, &compose(&m_flip, &compose(&m_rot, &m_crop)))
@@ -102,14 +102,7 @@ impl Geometry {
 
 /// a after b.
 fn compose(a: &[f64; 6], b: &[f64; 6]) -> [f64; 6] {
-    [
-        a[0] * b[0] + a[1] * b[3],
-        a[0] * b[1] + a[1] * b[4],
-        a[0] * b[2] + a[1] * b[5] + a[2],
-        a[3] * b[0] + a[4] * b[3],
-        a[3] * b[1] + a[4] * b[4],
-        a[3] * b[2] + a[4] * b[5] + a[5],
-    ]
+    [a[0] * b[0] + a[1] * b[3], a[0] * b[1] + a[1] * b[4], a[0] * b[2] + a[1] * b[5] + a[2], a[3] * b[0] + a[4] * b[3], a[3] * b[1] + a[4] * b[4], a[3] * b[2] + a[4] * b[5] + a[5]]
 }
 
 /// Radial lens models (lensfun's), mapping an undistorted radius to the

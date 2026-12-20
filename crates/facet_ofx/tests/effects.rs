@@ -63,7 +63,8 @@ fn frames_run_through_a_clips_effects() {
     spec.enabled = false;
     assert!(fx.apply(1, std::slice::from_ref(&spec), &frame, 0.0).is_none());
     // A missing plugin is an error that names the effect.
-    let missing = EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new(), holds: Vec::new() };
+    let missing =
+        EffectSpec { plugin: "org.nowhere".into(), bundle: dir.join("none"), label: "Gone".into(), enabled: true, params: Default::default(), after: false, tracks: Vec::new(), holds: Vec::new() };
     assert!(fx.apply(2, &[missing], &frame, 0.0).unwrap().unwrap_err().contains("Gone"));
     // After the grade: skipped by `apply`, run by `apply_after` on RGBA.
     let mut after = Effects::spec(&plugin);

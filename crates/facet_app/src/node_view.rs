@@ -18,7 +18,10 @@ pub enum Action {
     Select(u64),
     Toggle(u64),
     /// Move the layer at `from` to index `to`.
-    Move { from: usize, to: usize },
+    Move {
+        from: usize,
+        to: usize,
+    },
     Delete(u64),
     /// Add a layer after this one (None: at the end).
     AddAfter(Option<u64>),

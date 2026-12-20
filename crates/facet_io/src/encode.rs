@@ -62,11 +62,19 @@ impl OutputTag {
     }
 
     fn matrix(self) -> YuvMatrix {
-        if self.is_hdr() { YuvMatrix::Bt2020 } else { YuvMatrix::Bt709 }
+        if self.is_hdr() {
+            YuvMatrix::Bt2020
+        } else {
+            YuvMatrix::Bt709
+        }
     }
 
     fn space(self) -> ff::color::Space {
-        if self.is_hdr() { ff::color::Space::BT2020NCL } else { ff::color::Space::BT709 }
+        if self.is_hdr() {
+            ff::color::Space::BT2020NCL
+        } else {
+            ff::color::Space::BT709
+        }
     }
 
     fn primaries(self) -> ff::color::Primaries {
@@ -201,8 +209,16 @@ impl VideoEncoder {
             let [r, g, b] = MASTERING_PRIMARIES;
             x265 += &format!(
                 ":hdr10=1:repeat-headers=1:master-display=G({},{})B({},{})R({},{})WP({},{})L({},{})",
-                c(g.0), c(g.1), c(b.0), c(b.1), c(r.0), c(r.1), c(MASTERING_WHITE.0), c(MASTERING_WHITE.1),
-                (MASTERING_PEAK_NITS * 10000.0) as i64, (MASTERING_MIN_NITS * 10000.0) as i64
+                c(g.0),
+                c(g.1),
+                c(b.0),
+                c(b.1),
+                c(r.0),
+                c(r.1),
+                c(MASTERING_WHITE.0),
+                c(MASTERING_WHITE.1),
+                (MASTERING_PEAK_NITS * 10000.0) as i64,
+                (MASTERING_MIN_NITS * 10000.0) as i64
             );
         } else if settings.tag == OutputTag::Hlg {
             x265 += ":atc-sei=18:pic-struct=0";
@@ -270,10 +286,7 @@ impl VideoEncoder {
         frame.set_color_transfer_characteristic(s.tag.transfer());
         frame.set_color_range(ff::color::Range::MPEG);
         let wide = bits > 8;
-        for (i, (src, pw, ph)) in [(&planes.y, w, h), (&planes.u, planes.chroma_width, planes.chroma_height), (&planes.v, planes.chroma_width, planes.chroma_height)]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, (src, pw, ph)) in [(&planes.y, w, h), (&planes.u, planes.chroma_width, planes.chroma_height), (&planes.v, planes.chroma_width, planes.chroma_height)].into_iter().enumerate() {
             let stride = frame.stride(i);
             let dst = frame.data_mut(i);
             for row in 0..ph {

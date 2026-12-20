@@ -8,9 +8,8 @@ use std::ffi::{c_char, c_int, c_uint, CStr, CString};
 use std::path::Path;
 
 /// File extensions decoded with LibRaw.
-pub const RAW_EXTENSIONS: [&str; 26] = [
-    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw",
-];
+pub const RAW_EXTENSIONS: [&str; 26] =
+    ["dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff", "iiq", "x3f", "erf", "mef", "mos", "mrw", "dcr", "kdc", "rwl", "raw"];
 
 pub fn is_raw(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).map(|e| RAW_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)

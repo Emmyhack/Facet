@@ -160,8 +160,7 @@ impl EffectSpec {
 
     /// Whether `param` has a key at `frame`.
     pub fn has_key(&self, param: &str, frame: u64) -> bool {
-        self.tracks.iter().any(|t| t.param == param && t.keys.iter().any(|k| k.frame == frame))
-            || self.holds.iter().any(|h| h.param == param && h.keys.iter().any(|k| k.frame == frame))
+        self.tracks.iter().any(|t| t.param == param && t.keys.iter().any(|k| k.frame == frame)) || self.holds.iter().any(|h| h.param == param && h.keys.iter().any(|k| k.frame == frame))
     }
 
     /// The spec with keyframed parameters resolved at `frame` (no keys).
@@ -395,7 +394,20 @@ impl Project {
 
     pub fn add_clip(&mut self, path: PathBuf, input_transform: InputTransform, metadata: ClipMetadata) -> ClipId {
         let id = self.alloc_id();
-        self.clips.push(Clip { id, path, input_transform, metadata, group: None, geometry: Geometry::default(), lens: None, proxy: None, raw: RawSettings::default(), ocio_space: None, host_clips: Vec::new(), effects: Vec::new() });
+        self.clips.push(Clip {
+            id,
+            path,
+            input_transform,
+            metadata,
+            group: None,
+            geometry: Geometry::default(),
+            lens: None,
+            proxy: None,
+            raw: RawSettings::default(),
+            ocio_space: None,
+            host_clips: Vec::new(),
+            effects: Vec::new(),
+        });
         self.grades.insert(id, Grade::default());
         id
     }
@@ -483,7 +495,13 @@ impl Project {
                 }
             };
             if let Some(c) = self.clip_mut(id) {
-                c.host_clips.push(link::HostClip { source: t.source.clone(), id: tc.id.clone(), source_start: tc.source_start, source_duration: tc.source_duration, timeline_start: tc.timeline_start });
+                c.host_clips.push(link::HostClip {
+                    source: t.source.clone(),
+                    id: tc.id.clone(),
+                    source_start: tc.source_start,
+                    source_duration: tc.source_duration,
+                    timeline_start: tc.timeline_start,
+                });
             }
         }
         let first = |c: &Clip| c.host_clips.iter().map(|h| h.timeline_start.seconds()).fold(f64::INFINITY, f64::min);
@@ -814,10 +832,9 @@ mod tests {
         let look = Layer { id: 99, name: "Look".into(), ..Default::default() };
         p.groups.push(Group { id: gid, name: "Scene 1".into(), grade: Grade { layers: vec![look] } });
         p.clip_mut(clip).unwrap().group = Some(gid);
-        p.grade_mut(clip).layers[0].tracks.push(Track {
-            path: "/operations/0/exposure".into(),
-            keys: vec![Key { frame: 0, value: 0.0, easing: Easing::Linear }, Key { frame: 10, value: 1.0, easing: Easing::Linear }],
-        });
+        p.grade_mut(clip).layers[0]
+            .tracks
+            .push(Track { path: "/operations/0/exposure".into(), keys: vec![Key { frame: 0, value: 0.0, easing: Easing::Linear }, Key { frame: 10, value: 1.0, easing: Easing::Linear }] });
         let g = p.effective_grade(clip, 5);
         assert_eq!(g.layers.len(), 2);
         assert_eq!(g.layers[1].name, "Look");

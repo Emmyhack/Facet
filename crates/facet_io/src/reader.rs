@@ -6,8 +6,8 @@ use crate::decode::VideoDecoder;
 use crate::{IoError, MediaInfo};
 use facet_core::frame::Frame;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -206,11 +206,8 @@ impl Worker {
                 continue;
             }
             // Prefetch one frame per loop iteration so new requests stay responsive.
-            let next = (1..=LOOKAHEAD)
-                .map(|k| if w.reverse { target.checked_sub(k) } else { Some(target + k).filter(|i| *i <= last) })
-                .take_while(|i| i.is_some())
-                .flatten()
-                .find(|i| !self.cached(*i));
+            let next =
+                (1..=LOOKAHEAD).map(|k| if w.reverse { target.checked_sub(k) } else { Some(target + k).filter(|i| *i <= last) }).take_while(|i| i.is_some()).flatten().find(|i| !self.cached(*i));
             match next {
                 Some(i) => {
                     // frame_at decodes sequentially when the decoder already sits at

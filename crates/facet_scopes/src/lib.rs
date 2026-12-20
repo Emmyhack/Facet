@@ -99,7 +99,11 @@ pub fn ycbcr_rows() -> [[f32; 3]; 3] {
 
 /// The Y'CbCr matrix for an output: BT.2020 for HDR (BT.2100), Rec.709 otherwise.
 pub fn matrix_for(hdr: bool) -> YuvMatrix {
-    if hdr { YuvMatrix::Bt2020 } else { YuvMatrix::Bt709 }
+    if hdr {
+        YuvMatrix::Bt2020
+    } else {
+        YuvMatrix::Bt709
+    }
 }
 
 /// Accumulated scope counts.

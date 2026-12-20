@@ -6,10 +6,10 @@ use crate::grade_ui::{self, Pick};
 use crate::widgets::{self, CurveStyle};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use facet_colour::{InputStage, InputTransform, OutputTransform, Pipeline};
-use facet_image::{ExportOptions, StillFormat, StillInfo};
 use facet_core::grade::*;
 use facet_core::lut::Lut;
 use facet_gpu::{GpuContext, GpuSource, GradeEngine, Program, ViewOptions};
+use facet_image::{ExportOptions, StillFormat, StillInfo};
 use facet_io::cache::FrameCache;
 use facet_io::encode::ExportCodec;
 use facet_io::reader::{ClipReader, Want};
@@ -272,8 +272,7 @@ impl FacetApp {
         let scopes = GpuScopes::new(gpu.clone(), ScopeLayout::default());
         let scope_tex = {
             let mut r = rs.renderer.write();
-            [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram]
-                .map(|k| r.register_native_texture(&rs.device, &scopes.image(k).view, wgpu::FilterMode::Linear))
+            [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram].map(|k| r.register_native_texture(&rs.device, &scopes.image(k).view, wgpu::FilterMode::Linear))
         };
         let mut style = (*cc.egui_ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
@@ -654,7 +653,7 @@ impl FacetApp {
                 raw: raw_options(&clip.raw, false),
                 resize: self.batch.resize,
                 smart: self.smart.models(),
-            effects: clip.effects.clone(),
+                effects: clip.effects.clone(),
             });
         }
         let n = reqs.len();
@@ -1002,7 +1001,11 @@ impl FacetApp {
                             let keyed = spec.is_keyed(&info.name);
                             let here = spec.has_key(&info.name, frame);
                             let glyph = egui::RichText::new(if here { "◆" } else { "◇" }).color(if keyed { ui.visuals().selection.bg_fill } else { ui.visuals().weak_text_color() });
-                            let r = ui.add(egui::Button::new(glyph).small().frame(false)).on_hover_text(if here { "Remove the key at this frame (right click: clear keyframes)" } else { "Key this frame (right click: clear keyframes)" });
+                            let r = ui.add(egui::Button::new(glyph).small().frame(false)).on_hover_text(if here {
+                                "Remove the key at this frame (right click: clear keyframes)"
+                            } else {
+                                "Key this frame (right click: clear keyframes)"
+                            });
                             if r.clicked() {
                                 key = Some(!here);
                             }
@@ -1498,7 +1501,11 @@ impl FacetApp {
         };
         let small = |f: facet_core::frame::Frame| {
             let k = f.width.div_ceil(320).max(1);
-            if k > 1 { f.downscale(k) } else { f }
+            if k > 1 {
+                f.downscale(k)
+            } else {
+                f
+            }
         };
         let (ref_px, name) = match &reference {
             MatchSource::Clip(id) => {
@@ -1646,7 +1653,11 @@ impl FacetApp {
         };
         let small = |f: facet_core::frame::Frame| {
             let k = f.width.div_ceil(320).max(1);
-            if k > 1 { f.downscale(k) } else { f }
+            if k > 1 {
+                f.downscale(k)
+            } else {
+                f
+            }
         };
         let reference = match facet_image::load(path) {
             Ok(still) => {
@@ -1759,7 +1770,8 @@ impl FacetApp {
                     *crop_aspect = None;
                 }
             });
-            let presets: [(&str, Option<f32>); 8] = [("Free", None), ("Original", Some(0.0)), ("1:1", Some(1.0)), ("4:5", Some(0.8)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("1.85", Some(1.85)), ("2.39", Some(2.39))];
+            let presets: [(&str, Option<f32>); 8] =
+                [("Free", None), ("Original", Some(0.0)), ("1:1", Some(1.0)), ("4:5", Some(0.8)), ("3:2", Some(1.5)), ("16:9", Some(16.0 / 9.0)), ("1.85", Some(1.85)), ("2.39", Some(2.39))];
             let label = presets.iter().find(|p| p.1 == *crop_aspect).map(|p| p.0).unwrap_or("Free");
             let mut changed_aspect = false;
             egui::ComboBox::from_label("Aspect").selected_text(label).show_ui(ui, |ui| {
@@ -1877,7 +1889,13 @@ impl FacetApp {
                             ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(12.0), Color32::GRAY);
                         }
                     }
-                    let border = if current { Color32::from_rgb(255, 200, 90) } else if selected { Color32::from_rgb(120, 160, 230) } else { Color32::from_gray(50) };
+                    let border = if current {
+                        Color32::from_rgb(255, 200, 90)
+                    } else if selected {
+                        Color32::from_rgb(120, 160, 230)
+                    } else {
+                        Color32::from_gray(50)
+                    };
                     ui.painter().rect_stroke(img, 2.0, Stroke::new(if current || selected { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
                     let mut name = clip.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     if let Some(g) = clip.group.and_then(|g| self.project.group(g)) {
@@ -2357,30 +2375,38 @@ impl FacetApp {
     }
 
     /// Run an engine's rendered output through the effects that come after the
-/// grade and put the result in its output and display textures, as the
-/// shader would have shown it: the before view and matte view are left
-/// alone, and wiped columns keep the ungraded source.
-fn effects_after(engine: &GradeEngine, fx: &mut crate::effects::Effects, owner: ClipId, specs: &[facet_project::EffectSpec], index: u64, view: &ViewOptions, out: &facet_colour::OutputStage) -> Result<(), String> {
-    if view.before || view.matte.is_some() {
-        return Ok(());
-    }
-    let Some(t) = engine.targets() else { return Ok(()) };
-    let (w, h) = (t.output.width(), t.output.height());
-    let graded = engine.read_output().map_err(|e| e.to_string())?;
-    let Some(after) = fx.apply_after(owner, specs, &graded, w, h, index as f64) else { return Ok(()) };
-    let after = after?;
-    let wipe = view.wipe_x.unwrap_or(0) as usize;
-    let mut display = if wipe > 0 { engine.read_display().map_err(|e| e.to_string())? } else { vec![0.0; after.len()] };
-    for (i, (d, a)) in display.chunks_exact_mut(4).zip(after.chunks_exact(4)).enumerate() {
-        if i % w as usize >= wipe {
-            let p = out.preview([a[0], a[1], a[2]]);
-            d.copy_from_slice(&[p[0], p[1], p[2], 1.0]);
+    /// grade and put the result in its output and display textures, as the
+    /// shader would have shown it: the before view and matte view are left
+    /// alone, and wiped columns keep the ungraded source.
+    fn effects_after(
+        engine: &GradeEngine,
+        fx: &mut crate::effects::Effects,
+        owner: ClipId,
+        specs: &[facet_project::EffectSpec],
+        index: u64,
+        view: &ViewOptions,
+        out: &facet_colour::OutputStage,
+    ) -> Result<(), String> {
+        if view.before || view.matte.is_some() {
+            return Ok(());
         }
+        let Some(t) = engine.targets() else { return Ok(()) };
+        let (w, h) = (t.output.width(), t.output.height());
+        let graded = engine.read_output().map_err(|e| e.to_string())?;
+        let Some(after) = fx.apply_after(owner, specs, &graded, w, h, index as f64) else { return Ok(()) };
+        let after = after?;
+        let wipe = view.wipe_x.unwrap_or(0) as usize;
+        let mut display = if wipe > 0 { engine.read_display().map_err(|e| e.to_string())? } else { vec![0.0; after.len()] };
+        for (i, (d, a)) in display.chunks_exact_mut(4).zip(after.chunks_exact(4)).enumerate() {
+            if i % w as usize >= wipe {
+                let p = out.preview([a[0], a[1], a[2]]);
+                d.copy_from_slice(&[p[0], p[1], p[2], 1.0]);
+            }
+        }
+        engine.write_targets(&after, &display).map_err(|e| e.to_string())
     }
-    engine.write_targets(&after, &display).map_err(|e| e.to_string())
-}
 
-/// The texture the viewer shows.
+    /// The texture the viewer shows.
     fn viewer_texture(&self) -> Option<egui::TextureId> {
         match (&self.preview, self.show_preview) {
             (Some(p), true) => p.tex.as_ref().map(|t| t.0),
@@ -2891,13 +2917,16 @@ impl FacetApp {
             }
             let out = &mut self.project.output_transform;
             let ocio_view = self.project.ocio.as_ref().is_some_and(|o| !o.display.is_empty());
-            egui::ComboBox::from_label(if ocio_view { "Encoding" } else { "Output" }).width(190.0).selected_text(out.label()).show_ui(ui, |ui| {
-                for t in OutputTransform::ALL {
-                    ui.selectable_value(out, t, t.label());
-                }
-            })
-            .response
-            .on_hover_text(if ocio_view { "The OCIO view sets the look; this is the display's encoding (and the profile written to exports)" } else { "Facet's display transform" });
+            egui::ComboBox::from_label(if ocio_view { "Encoding" } else { "Output" })
+                .width(190.0)
+                .selected_text(out.label())
+                .show_ui(ui, |ui| {
+                    for t in OutputTransform::ALL {
+                        ui.selectable_value(out, t, t.label());
+                    }
+                })
+                .response
+                .on_hover_text(if ocio_view { "The OCIO view sets the look; this is the display's encoding (and the profile written to exports)" } else { "Facet's display transform" });
             self.ocio_ui(ui);
             self.geometry_ui(ui, clip_id);
             self.effects_ui(ui, clip_id);
@@ -2909,7 +2938,8 @@ impl FacetApp {
                 if ui.button("+ Layer").on_hover_text("Add a layer with primaries").clicked() {
                     self.add_layer(vec![Operation::Primaries(Primaries::default())]);
                 }
-                let others: Vec<(ClipId, String)> = self.project.clips.iter().filter(|c| c.id != clip_id).map(|c| (c.id, c.path.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect();
+                let others: Vec<(ClipId, String)> =
+                    self.project.clips.iter().filter(|c| c.id != clip_id).map(|c| (c.id, c.path.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect();
                 if ui.button("Auto balance").on_hover_text("Adds a first layer with a neutral starting point: exposure, white balance and contrast from the current frame").clicked() {
                     self.auto_balance();
                 }
@@ -3132,15 +3162,16 @@ impl FacetApp {
                                         Operation::Skin(k) => grade_ui::skin_ui(ui, k),
                                         Operation::Lut(l) => {
                                             ui.label(format!("{} ({} {:?})", Path::new(&l.source).file_name().unwrap_or_default().to_string_lossy(), l.lut.size, l.lut.kind));
-                                            egui::ComboBox::from_label("LUT space").selected_text(match l.space {
-                                                LutSpace::Working => "ACEScct",
-                                                LutSpace::Rec709 => "Rec.709 gamma 2.4",
-                                                LutSpace::Display => "Display transform (ACEScct in, display out)",
-                                            })
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
-                                                ui.selectable_value(&mut l.space, LutSpace::Working, "ACEScct");
-                                            });
+                                            egui::ComboBox::from_label("LUT space")
+                                                .selected_text(match l.space {
+                                                    LutSpace::Working => "ACEScct",
+                                                    LutSpace::Rec709 => "Rec.709 gamma 2.4",
+                                                    LutSpace::Display => "Display transform (ACEScct in, display out)",
+                                                })
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut l.space, LutSpace::Rec709, "Rec.709 gamma 2.4");
+                                                    ui.selectable_value(&mut l.space, LutSpace::Working, "ACEScct");
+                                                });
                                         }
                                     }
                                 });
@@ -3586,7 +3617,8 @@ impl FacetApp {
                         p.line_segment([Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())], g);
                         // 75% bar targets.
                         let m = facet_scopes::matrix_for(self.project.output_transform.is_hdr()).to_ycbcr().0;
-                        for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("Yl", [0.75, 0.75, 0.0]), ("G", [0.0, 0.75, 0.0]), ("Cy", [0.0, 0.75, 0.75]), ("B", [0.0, 0.0, 0.75]), ("Mg", [0.75, 0.0, 0.75])] {
+                        for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("Yl", [0.75, 0.75, 0.0]), ("G", [0.0, 0.75, 0.0]), ("Cy", [0.0, 0.75, 0.75]), ("B", [0.0, 0.0, 0.75]), ("Mg", [0.75, 0.0, 0.75])]
+                        {
                             let cb = m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2];
                             let cr = m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2];
                             let pt = to(cb, cr);
@@ -3614,7 +3646,13 @@ fn f16_to_f32(h: u16) -> f32 {
     let m = (h & 0x3ff) as f32;
     sign * match e {
         0 => m * 2f32.powi(-24),
-        31 => if m == 0.0 { f32::INFINITY } else { f32::NAN },
+        31 => {
+            if m == 0.0 {
+                f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
         _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
     }
 }
@@ -3832,9 +3870,21 @@ mod tests {
     fn effects_after_the_grade_reach_the_viewer() {
         let dir = std::env::temp_dir().join(format!("facet_app_after_{}", std::process::id()));
         let ofx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../facet_ofx");
-        let bin = dir.join("TestGain.ofx.bundle/Contents").join(if cfg!(target_os = "macos") { "MacOS" } else if cfg!(target_arch = "aarch64") { "Linux-aarch64" } else { "Linux-x86-64" });
+        let bin = dir.join("TestGain.ofx.bundle/Contents").join(if cfg!(target_os = "macos") {
+            "MacOS"
+        } else if cfg!(target_arch = "aarch64") {
+            "Linux-aarch64"
+        } else {
+            "Linux-x86-64"
+        });
         std::fs::create_dir_all(&bin).unwrap();
-        let built = std::process::Command::new("cc").args(["-shared", "-fPIC", "-O1", "-I"]).arg(ofx.join("openfx/include")).arg(ofx.join("tests/plugin/gain.c")).arg("-o").arg(bin.join("TestGain.ofx")).status();
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O1", "-I"])
+            .arg(ofx.join("openfx/include"))
+            .arg(ofx.join("tests/plugin/gain.c"))
+            .arg("-o")
+            .arg(bin.join("TestGain.ofx"))
+            .status();
         if !built.is_ok_and(|s| s.success()) {
             eprintln!("SKIPPING: no C compiler");
             return;

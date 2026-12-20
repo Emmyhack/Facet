@@ -142,14 +142,21 @@ fn auto_balance_gives_a_neutral_consistent_start() {
             let shot = shoot(scene, cap);
             let b = analyse(&shot);
             let graded = balance(&shot);
-            let chroma: Vec<f32> = neutral_patches(scene)[1..5].iter().map(|&(x, y)| {
-                let l = lab_at(&graded, &out, x, y);
-                (l[1] * l[1] + l[2] * l[2]).sqrt()
-            }).collect();
-            let chroma_before: f32 = neutral_patches(scene)[1..5].iter().map(|&(x, y)| {
-                let l = lab_at(&shot, &out, x, y);
-                (l[1] * l[1] + l[2] * l[2]).sqrt()
-            }).sum::<f32>() / 4.0;
+            let chroma: Vec<f32> = neutral_patches(scene)[1..5]
+                .iter()
+                .map(|&(x, y)| {
+                    let l = lab_at(&graded, &out, x, y);
+                    (l[1] * l[1] + l[2] * l[2]).sqrt()
+                })
+                .collect();
+            let chroma_before: f32 = neutral_patches(scene)[1..5]
+                .iter()
+                .map(|&(x, y)| {
+                    let l = lab_at(&shot, &out, x, y);
+                    (l[1] * l[1] + l[2] * l[2]).sqrt()
+                })
+                .sum::<f32>()
+                / 4.0;
             let avg_chroma = chroma.iter().sum::<f32>() / chroma.len() as f32;
             let (gx, gy) = neutral_patches(scene)[3];
             let grey_l = lab_at(&graded, &out, gx, gy)[0];
@@ -157,7 +164,10 @@ fn auto_balance_gives_a_neutral_consistent_start() {
             let after = mean_delta_e(&graded, &reference, &out);
             println!(
                 "{:<9} {name:<26} neutral C* {chroma_before:5.2} -> {avg_chroma:4.2}  grey L* {grey_l:4.1}  dE to balanced ref {before:5.2} -> {after:4.2}  (ev {:+.2}, contrast {:.2}, neutrals {})",
-                format!("{scene:?}"), b.exposure, b.contrast, b.from_neutrals
+                format!("{scene:?}"),
+                b.exposure,
+                b.contrast,
+                b.from_neutrals
             );
             let unambiguous = matches!(scene, Scene::Chart | Scene::Foliage);
             if unambiguous && avg_chroma >= 3.0 {

@@ -2,7 +2,8 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=src/raw_shim.c");
-    let lib = pkg_config::Config::new().atleast_version("0.21").cargo_metadata(false).probe("libraw_r").expect("LibRaw (libraw_r) not found: install it (brew install libraw / apt install libraw-dev)");
+    let lib =
+        pkg_config::Config::new().atleast_version("0.21").cargo_metadata(false).probe("libraw_r").expect("LibRaw (libraw_r) not found: install it (brew install libraw / apt install libraw-dev)");
     let mut build = cc::Build::new();
     build.file("src/raw_shim.c");
     for p in &lib.include_paths {

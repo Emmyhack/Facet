@@ -63,17 +63,7 @@ pub struct Layer {
 
 impl Default for Layer {
     fn default() -> Self {
-        Layer {
-            id: 0,
-            name: "Layer".into(),
-            enabled: true,
-            opacity: 1.0,
-            blend: BlendMode::Normal,
-            mask: Mask::default(),
-            operations: Vec::new(),
-            tracks: Vec::new(),
-            skin_protect: 0.0,
-        }
+        Layer { id: 0, name: "Layer".into(), enabled: true, opacity: 1.0, blend: BlendMode::Normal, mask: Mask::default(), operations: Vec::new(), tracks: Vec::new(), skin_protect: 0.0 }
     }
 }
 

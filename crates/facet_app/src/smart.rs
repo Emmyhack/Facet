@@ -89,7 +89,16 @@ impl SmartState {
     /// `playing`: the frame is part of playback, so slow layers may be
     /// reused from the previous frame.
     #[allow(clippy::too_many_arguments)]
-    pub fn mattes(&mut self, clip: u64, index: u64, frame: &Arc<Frame>, input: &InputStage, geometry: Option<&ClipGeometry>, needs: [bool; facet_core::matte::LAYERS], playing: bool) -> Option<Arc<Mattes>> {
+    pub fn mattes(
+        &mut self,
+        clip: u64,
+        index: u64,
+        frame: &Arc<Frame>,
+        input: &InputStage,
+        geometry: Option<&ClipGeometry>,
+        needs: [bool; facet_core::matte::LAYERS],
+        playing: bool,
+    ) -> Option<Arc<Mattes>> {
         self.poll();
         let key = (clip, index, geometry.copied(), input.clone(), needs);
         // A stopped frame needs exact mattes; playback takes reused layers.

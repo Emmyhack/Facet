@@ -61,27 +61,13 @@ impl GpuScopes {
         let d = &ctx.device;
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let img = |binding| {
-            entry(
-                binding,
-                wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                },
-            )
+            entry(binding, wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba8Unorm, view_dimension: wgpu::TextureViewDimension::D2 })
         };
         let bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scopes"),
             entries: &[
                 entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
-                entry(
-                    1,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
+                entry(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 entry(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }),
                 img(3),
                 img(4),
@@ -131,12 +117,7 @@ impl GpuScopes {
             }),
             accumulate: pipe("accumulate"),
             render: [pipe("render_wave"), pipe("render_parade"), pipe("render_vec"), pipe("render_hist")],
-            images: [
-                image(l.wave_w, l.wave_h, "waveform"),
-                image(3 * l.parade_w, l.wave_h, "parade"),
-                image(l.vec_n, l.vec_n, "vectorscope"),
-                image(l.hist_n, HIST_IMAGE_HEIGHT, "histogram"),
-            ],
+            images: [image(l.wave_w, l.wave_h, "waveform"), image(3 * l.parade_w, l.wave_h, "parade"), image(l.vec_n, l.vec_n, "vectorscope"), image(l.hist_n, HIST_IMAGE_HEIGHT, "histogram")],
             bgl,
             layout,
             ctx,

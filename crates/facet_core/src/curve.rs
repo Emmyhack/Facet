@@ -49,11 +49,7 @@ impl Spline {
     /// Periodic spline over [0, 1) for hue curves. `points` are (hue, value).
     /// No points yields a constant `default`.
     pub fn periodic(points: &[[f32; 2]], default: f32) -> Spline {
-        let mut pts: Vec<[f32; 2]> = points
-            .iter()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .map(|p| [p[0].rem_euclid(1.0), p[1]])
-            .collect();
+        let mut pts: Vec<[f32; 2]> = points.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| [p[0].rem_euclid(1.0), p[1]]).collect();
         pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
         pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6);
         pts.truncate(MAX_POINTS);

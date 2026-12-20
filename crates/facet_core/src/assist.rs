@@ -126,10 +126,14 @@ fn linear_and_usable(px: &[Rgb]) -> (Vec<Rgb>, Vec<Rgb>) {
     let mut luma: Vec<f32> = lin.iter().map(|p| dot(*p, w)).collect();
     luma.sort_by(|a, b| a.total_cmp(b));
     let (lo, hi) = (percentile(&luma, 0.02).max(1e-4), percentile(&luma, 0.995));
-    let usable = lin.iter().copied().filter(|p| {
-        let y = dot(*p, w);
-        y > lo && y < hi && p.iter().all(|v| *v > 0.0)
-    }).collect();
+    let usable = lin
+        .iter()
+        .copied()
+        .filter(|p| {
+            let y = dot(*p, w);
+            y > lo && y < hi && p.iter().all(|v| *v > 0.0)
+        })
+        .collect();
     (lin, usable)
 }
 
@@ -250,10 +254,12 @@ mod tests {
     #[test]
     fn removes_a_cast_and_finds_exposure() {
         let cast = [1.3, 1.0, 0.7];
-        let px: Vec<Rgb> = (0..400).map(|i| {
-            let g = 0.045 * (0.5 + i as f32 / 400.0);
-            [g * cast[0], g * cast[1], g * cast[2]].map(acescct_encode)
-        }).collect();
+        let px: Vec<Rgb> = (0..400)
+            .map(|i| {
+                let g = 0.045 * (0.5 + i as f32 / 400.0);
+                [g * cast[0], g * cast[1], g * cast[2]].map(acescct_encode)
+            })
+            .collect();
         let b = analyse(&px);
         let balanced = [cast[0] * b.gains[0], cast[1] * b.gains[1], cast[2] * b.gains[2]];
         assert!((balanced[0] / balanced[1] - 1.0).abs() < 0.01 && (balanced[2] / balanced[1] - 1.0).abs() < 0.01, "{b:?}");

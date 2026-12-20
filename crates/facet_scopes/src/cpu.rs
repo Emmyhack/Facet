@@ -11,13 +11,7 @@ pub fn accumulate(layout: ScopeLayout, width: u32, height: u32, rgba: &[f32]) ->
 /// Like [`accumulate`], with the Y'CbCr matrix of the output.
 pub fn accumulate_with(layout: ScopeLayout, width: u32, height: u32, rgba: &[f32], matrix: YuvMatrix) -> ScopeData {
     let l = layout;
-    let mut d = ScopeData {
-        layout: l,
-        wave: vec![0; l.wave_len()],
-        parade: vec![0; l.parade_len()],
-        vec: vec![0; l.vec_len()],
-        hist: vec![0; l.hist_len()],
-    };
+    let mut d = ScopeData { layout: l, wave: vec![0; l.wave_len()], parade: vec![0; l.parade_len()], vec: vec![0; l.vec_len()], hist: vec![0; l.hist_len()] };
     let m = matrix.to_ycbcr().0;
     let ws = ScopeLayout::value_scale(l.wave_h);
     let hs = ScopeLayout::value_scale(l.hist_n);

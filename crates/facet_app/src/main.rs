@@ -7,9 +7,9 @@ mod effects;
 mod export;
 mod grade_ui;
 mod library;
+mod naming;
 mod node_view;
 mod panels;
-mod naming;
 mod presets;
 mod render_queue;
 mod smart;
@@ -24,11 +24,7 @@ fn main() -> eframe::Result {
             wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
                 // Facet's limits: large textures for high resolution photos and
                 // large buffers for full resolution float read back.
-                device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
-                    label: Some("facet device"),
-                    required_limits: facet_gpu::required_limits(adapter),
-                    ..Default::default()
-                }),
+                device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor { label: Some("facet device"), required_limits: facet_gpu::required_limits(adapter), ..Default::default() }),
                 ..egui_wgpu::WgpuSetupCreateNew::without_display_handle()
             }),
             ..Default::default()

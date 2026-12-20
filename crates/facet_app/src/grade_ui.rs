@@ -290,40 +290,38 @@ fn qualifier_ui(ui: &mut egui::Ui, q: &mut Qualifier, pick: &mut Pick, index: us
 
 fn window_ui(ui: &mut egui::Ui, w: &mut Window) {
     ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            match &mut w.shape {
-                Shape::Circle { center, size, rotation } => {
-                    slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
-                    slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
-                    slider(ui, &mut size[0], 0.01..=1.0, "width", 0.25);
-                    slider(ui, &mut size[1], 0.01..=1.0, "height", 0.25);
-                    slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
-                }
-                Shape::Linear { center, size, rotation, roundness } => {
-                    slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
-                    slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
-                    slider(ui, &mut size[0], 0.01..=1.0, "width", 0.3);
-                    slider(ui, &mut size[1], 0.01..=1.0, "height", 0.2);
-                    slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
-                    slider(ui, roundness, 0.0..=1.0, "roundness", 0.0);
-                }
-                Shape::Polygon { points } => {
-                    ui.label(format!("{} points: drag them in the viewer", points.len()));
-                    ui.horizontal(|ui| {
-                        if points.len() < Shape::MAX_POINTS && ui.small_button("+ point").clicked() {
-                            let (a, b) = (points[points.len() - 1], points[0]);
-                            points.push([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
-                        }
-                        if points.len() > 3 && ui.small_button("− point").clicked() {
-                            points.pop();
-                        }
-                    });
-                }
-                Shape::Gradient { center, rotation } => {
-                    slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
-                    slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
-                    slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
-                }
+        ui.vertical(|ui| match &mut w.shape {
+            Shape::Circle { center, size, rotation } => {
+                slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
+                slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
+                slider(ui, &mut size[0], 0.01..=1.0, "width", 0.25);
+                slider(ui, &mut size[1], 0.01..=1.0, "height", 0.25);
+                slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
+            }
+            Shape::Linear { center, size, rotation, roundness } => {
+                slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
+                slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
+                slider(ui, &mut size[0], 0.01..=1.0, "width", 0.3);
+                slider(ui, &mut size[1], 0.01..=1.0, "height", 0.2);
+                slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
+                slider(ui, roundness, 0.0..=1.0, "roundness", 0.0);
+            }
+            Shape::Polygon { points } => {
+                ui.label(format!("{} points: drag them in the viewer", points.len()));
+                ui.horizontal(|ui| {
+                    if points.len() < Shape::MAX_POINTS && ui.small_button("+ point").clicked() {
+                        let (a, b) = (points[points.len() - 1], points[0]);
+                        points.push([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+                    }
+                    if points.len() > 3 && ui.small_button("− point").clicked() {
+                        points.pop();
+                    }
+                });
+            }
+            Shape::Gradient { center, rotation } => {
+                slider(ui, &mut center[0], 0.0..=1.0, "x", 0.5);
+                slider(ui, &mut center[1], 0.0..=1.0, "y", 0.5);
+                slider(ui, rotation, -180.0..=180.0, "rotation", 0.0);
             }
         });
         ui.vertical(|ui| {
@@ -517,7 +515,7 @@ mod tests {
             assert!(p.clean(p.key(s)) > 0.99, "{s:?}");
         }
         assert_eq!(p.key([0.3, 0.45, 0.55]), 0.0); // sky
-        // Widening keeps the old samples and adds the new.
+                                                   // Widening keeps the old samples and adds the new.
         key_from_samples(&mut q, &[[0.6, 0.38, 0.3]], true);
         let p = PreparedQualifier::new(&q);
         assert!(p.key(skin[0]) > 0.99 && p.key([0.6, 0.38, 0.3]) > 0.99);
@@ -637,10 +635,14 @@ mod tests {
             edge_sd.push((v.iter().map(|m| (m - mean).powi(2)).sum::<f32>() / n as f32).sqrt());
             // What the matte's movement does to the picture: the output with
             // each frame's matte against the output with this pixel's mean matte.
-            let d: Vec<f32> = frames.iter().zip(&v).map(|(fr, &m)| {
-                let (a, b) = (out(fr, i, m), out(fr, i, mean));
-                (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max)
-            }).collect();
+            let d: Vec<f32> = frames
+                .iter()
+                .zip(&v)
+                .map(|(fr, &m)| {
+                    let (a, b) = (out(fr, i, m), out(fr, i, mean));
+                    (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max)
+                })
+                .collect();
             flicker.push((d.iter().map(|e| e * e).sum::<f32>() / n as f32).sqrt());
         }
         edge_sd.sort_by(f32::total_cmp);

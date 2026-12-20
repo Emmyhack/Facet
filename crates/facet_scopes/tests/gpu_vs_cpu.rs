@@ -111,12 +111,7 @@ fn gpu_scopes_match_cpu_reference() {
         let lk = moved(&format!("{name} luma hist"), &gpu.hist[3 * n..], &cpu.hist[3 * n..], n);
         let wk = moved(&format!("{name} waveform"), &gpu.wave, &cpu.wave, layout.wave_w as usize);
         let vk = moved(&format!("{name} vectorscope"), &gpu.vec, &cpu.vec, layout.vec_n as usize);
-        println!(
-            "{name:<10} {matrix:?} parade + RGB histogram exact; samples moved one bin: luma hist {:.3}%, waveform {:.3}%, vectorscope {:.3}%",
-            lk * 100.0,
-            wk * 100.0,
-            vk * 100.0
-        );
+        println!("{name:<10} {matrix:?} parade + RGB histogram exact; samples moved one bin: luma hist {:.3}%, waveform {:.3}%, vectorscope {:.3}%", lk * 100.0, wk * 100.0, vk * 100.0);
         assert!(lk < 5e-3 && wk < 5e-3 && vk < 5e-3, "{name}: too many samples on bin edges");
         assert_eq!(gpu.wave.iter().map(|v| *v as u64).sum::<u64>(), (w * h) as u64);
     }

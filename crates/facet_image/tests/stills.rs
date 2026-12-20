@@ -29,11 +29,8 @@ fn photo() -> (u32, u32, Vec<u8>) {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let n = ((seed >> 24) as i32 - 128) / 64; // -2..1 code values
             let (px, py) = (x / 64, y / 64);
-            let base: [u8; 3] = if py < 4 && (x % 64) > 6 && (y % 64) > 6 {
-                COLORCHECKER_SRGB8[(py * 6 + px) as usize % 24]
-            } else {
-                [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) * 255 / (w + h)) as u8]
-            };
+            let base: [u8; 3] =
+                if py < 4 && (x % 64) > 6 && (y % 64) > 6 { COLORCHECKER_SRGB8[(py * 6 + px) as usize % 24] } else { [(x * 255 / w) as u8, (y * 255 / h) as u8, ((x + y) * 255 / (w + h)) as u8] };
             for c in base {
                 v.push((c as i32 + n).clamp(0, 255) as u8);
             }
@@ -209,10 +206,7 @@ fn every_format_writes_and_reads_back() {
     let still = facet_image::load(&src).unwrap();
     // A visible grade so the test exercises real values.
     let mut grade = Grade::default();
-    grade.layers.push(facet_core::Layer {
-        operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.4, saturation: 1.2, ..Default::default() })],
-        ..Default::default()
-    });
+    grade.layers.push(facet_core::Layer { operations: vec![facet_core::Operation::Primaries(facet_core::Primaries { exposure: 0.4, saturation: 1.2, ..Default::default() })], ..Default::default() });
     let graded = render(&still, &grade, OutputTransform::Srgb);
     let want: Vec<u8> = graded.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
     let profile = output_profile(OutputTransform::Srgb).unwrap();
@@ -294,7 +288,18 @@ fn real_photo_round_trip() {
     let t = std::time::Instant::now();
     let still = facet_image::load(&src).unwrap();
     let info = &still.info;
-    println!("{}: {}x{} {:?} {} bit, profile {:?} ({} ICC bytes, note {:?}), load {:.2}s", src.display(), info.width, info.height, info.format, info.bit_depth, info.icc_input.as_ref().map(|i| &i.description), info.icc.as_ref().map(|i| i.len()).unwrap_or(0), info.icc_note, t.elapsed().as_secs_f64());
+    println!(
+        "{}: {}x{} {:?} {} bit, profile {:?} ({} ICC bytes, note {:?}), load {:.2}s",
+        src.display(),
+        info.width,
+        info.height,
+        info.format,
+        info.bit_depth,
+        info.icc_input.as_ref().map(|i| &i.description),
+        info.icc.as_ref().map(|i| i.len()).unwrap_or(0),
+        info.icc_note,
+        t.elapsed().as_secs_f64()
+    );
     assert_eq!((still.frame.width, still.frame.height), (info.width, info.height));
     if info.format == Format::Heic {
         // Decode check only: the comparison below decodes with the image crate.
@@ -323,7 +328,14 @@ fn real_photo_round_trip() {
         let icc = facet_image::probe(path).unwrap().icc;
         let srgb = lcms2::Profile::new_srgb();
         let prof = icc.map(|i| lcms2::Profile::new_icc(&i).unwrap()).unwrap_or(srgb);
-        let t = lcms2::Transform::<[u8; 3], [f64; 3]>::new(&prof, lcms2::PixelFormat::RGB_8, &lcms2::Profile::new_lab4_context(lcms2::GlobalContext::new(), &lcms2::CIExyY { x: 0.3457, y: 0.3585, Y: 1.0 }).unwrap(), lcms2::PixelFormat::Lab_DBL, lcms2::Intent::RelativeColorimetric).unwrap();
+        let t = lcms2::Transform::<[u8; 3], [f64; 3]>::new(
+            &prof,
+            lcms2::PixelFormat::RGB_8,
+            &lcms2::Profile::new_lab4_context(lcms2::GlobalContext::new(), &lcms2::CIExyY { x: 0.3457, y: 0.3585, Y: 1.0 }).unwrap(),
+            lcms2::PixelFormat::Lab_DBL,
+            lcms2::Intent::RelativeColorimetric,
+        )
+        .unwrap();
         let px: Vec<[u8; 3]> = decode_rgb8(path).chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect();
         let mut out = vec![[0.0f64; 3]; px.len()];
         t.transform_pixels(&px, &mut out);
@@ -352,11 +364,13 @@ fn hdr_and_p3_stills() {
     let meta = facet_image::Metadata::default();
     for (output, cicp) in [(OutputTransform::Rec2020Pq, (9u8, 16u8)), (OutputTransform::Rec2020Hlg, (9, 18)), (OutputTransform::DisplayP3, (12, 13))] {
         let p = Pipeline::new(InputTransform::AcesCg, &Grade::default(), output);
-        let rgba: Vec<f32> = (0..w * h).flat_map(|i| {
-            let v = 4.0 * (i % w) as f32 / (w - 1) as f32;
-            let o = p.process([v, v * 0.5, v * 0.25]);
-            [o[0], o[1], o[2], 1.0]
-        }).collect();
+        let rgba: Vec<f32> = (0..w * h)
+            .flat_map(|i| {
+                let v = 4.0 * (i % w) as f32 / (w - 1) as f32;
+                let o = p.process([v, v * 0.5, v * 0.25]);
+                [o[0], o[1], o[2], 1.0]
+            })
+            .collect();
         let png = d.join(format!("{output:?}.png"));
         facet_image::save(&png, &rgba, w, h, output, &meta, &ExportOptions { format: StillFormat::Png { sixteen_bit: false }, ..Default::default() }).unwrap();
         let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap()));
@@ -369,7 +383,12 @@ fn hdr_and_p3_stills() {
 
         let exr_path = d.join(format!("{output:?}.exr"));
         facet_image::save(&exr_path, &rgba, w, h, output, &meta, &ExportOptions { format: StillFormat::Exr, ..Default::default() }).unwrap();
-        let img = exr::prelude::read_first_rgba_layer_from_file(&exr_path, |res, _| vec![[0f32; 3]; res.0 * res.1], move |px: &mut Vec<[f32; 3]>, pos, (r, g, b, _): (f32, f32, f32, f32)| px[pos.1 * w as usize + pos.0] = [r, g, b]).unwrap();
+        let img = exr::prelude::read_first_rgba_layer_from_file(
+            &exr_path,
+            |res, _| vec![[0f32; 3]; res.0 * res.1],
+            move |px: &mut Vec<[f32; 3]>, pos, (r, g, b, _): (f32, f32, f32, f32)| px[pos.1 * w as usize + pos.0] = [r, g, b],
+        )
+        .unwrap();
         let red = img.attributes.chromaticities.unwrap().red;
         let want = output.gamut().r;
         assert!((red.0 as f64 - want.0).abs() < 1e-4 && (red.1 as f64 - want.1).abs() < 1e-4, "{output:?} EXR red primary {red:?}");
