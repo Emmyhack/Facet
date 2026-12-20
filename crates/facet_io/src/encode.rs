@@ -126,6 +126,11 @@ fn chroma(v: f64) -> ff::ffi::AVRational {
 }
 
 /// Add (or replace) one coded side data entry on stream parameters.
+/// Sets (or replaces) one side data entry on a stream's parameters.
+///
+/// # Safety
+/// `par` must be a valid AVCodecParameters, and `T` the C struct FFmpeg
+/// stores for `kind` (#[repr(C)], plain data).
 unsafe fn set_side_data<T>(par: *mut ff::ffi::AVCodecParameters, kind: ff::ffi::AVPacketSideDataType, value: T) {
     let par = &mut *par;
     let size = std::mem::size_of::<T>();
@@ -242,6 +247,8 @@ impl VideoEncoder {
         }
         if settings.codec == ExportCodec::H265 {
             // 'hvc1' so Apple players accept the file.
+            // SAFETY: `enc` owns a live AVCodecContext, not yet opened; setting
+            // the tag before avcodec_open2 is what FFmpeg expects.
             unsafe { (*enc.as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1") };
         }
         let mut dict = ff::Dictionary::new();
@@ -262,6 +269,8 @@ impl VideoEncoder {
                 has_primaries: 1,
                 has_luminance: 1,
             };
+            // SAFETY: the stream belongs to `output`, which is alive; its codecpar
+            // is valid; `md` is the C AVMasteringDisplayMetadata layout.
             unsafe { set_side_data((*stream.as_mut_ptr()).codecpar, ff::ffi::AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA, md) };
         }
         output.write_header()?;
@@ -335,6 +344,8 @@ impl VideoEncoder {
             // MOV and MP4 write their header boxes (clli) with the trailer.
             let cl = ContentLight { max_cll: self.light.max_cll.round() as u32, max_fall: self.light.max_fall.round() as u32 };
             if let Some(mut st) = self.output.stream_mut(self.stream_index) {
+                // SAFETY: a live stream of `output`; `cl` is the C
+                // AVContentLightMetadata layout.
                 unsafe { set_side_data((*st.as_mut_ptr()).codecpar, ff::ffi::AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL, cl) };
             }
         }

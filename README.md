@@ -271,6 +271,22 @@ cargo test --workspace --release
   `FACET_RAW_SAMPLES` and run with `-- --ignored`. See the comments in
   `crates/facet_image/tests`.
 
+### Fuzzing
+
+Every parser that reads files or data from outside Facet has a fuzz
+target in its crate's `tests/fuzz.rs`. That covers LUTs, projects, timelines,
+EXIF, IPTC, XMP, ICC profiles, lensfun XML, ONNX models, MIDI and the
+Tangent protocol. The fuzzer runs on stable Rust as part of `cargo test`,
+a few thousand inputs per target. For a longer run:
+
+```sh
+FACET_FUZZ_ITERS=1000000 cargo test --release --test fuzz
+FACET_FUZZ_SEED=7 cargo test --release --test fuzz   # a different sequence
+```
+
+An input that panics is saved to the temp directory, and its path is
+printed. Add it as a regression test before fixing the bug.
+
 ### Benchmarks
 
 ```sh

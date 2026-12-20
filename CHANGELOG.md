@@ -9,6 +9,29 @@ separately.
 
 ## [Unreleased]
 
+### Added
+- Fuzz testing for every parser of outside data (LUTs, projects,
+  timelines, EXIF, IPTC, XMP, ICC, lensfun, ONNX, MIDI, Tangent), on stable
+  Rust as part of `cargo test`.
+- Every `unsafe` block documents why it is sound, enforced by clippy.
+
+### Fixed
+- A project with an embedded LUT shorter than its size crashed on load;
+  LUTs are now checked when read.
+- Opening a damaged older project could crash during migration.
+- XMP location stripping and PNG raw profile (IPTC) decoding crashed on
+  some malformed metadata.
+- A panic in an export, a decoder or a thumbnail no longer freezes the job
+  or kills the worker; it is reported as an error. A crashed smart mask
+  model fails that frame's mattes instead of the app.
+- A lock held by a thread that panicked no longer cascades into further
+  panics.
+- OpenFX: a plugin asking for a huge allocation could get a short block;
+  Metal buffer reads and texture sizes are bounds checked.
+- A camera RAW file with a malformed embedded preview size is rejected
+  instead of overflowing.
+- An OCIO config that fails validation no longer leaks.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

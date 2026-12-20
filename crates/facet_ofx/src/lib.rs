@@ -53,7 +53,11 @@ struct OfxPlugin {
 }
 
 struct Host(OfxHost, #[allow(dead_code)] Box<PropSet>);
+// SAFETY: built once and never changed; its pointers are the host's own
+// property set (boxed, kept alive alongside) and the static fetchSuite
+// function, both of which every thread may use.
 unsafe impl Send for Host {}
+// SAFETY: as for Send.
 unsafe impl Sync for Host {}
 
 /// Facet's host description, shared by every plugin.
@@ -211,7 +215,11 @@ pub struct Plugin {
     _lib: Arc<libloading::Library>,
 }
 
+// SAFETY: `raw` points into the plugin library, which `_lib` keeps loaded;
+// OpenFX plugins are required to accept actions from any host thread, and
+// the descriptor's own state is behind mutexes.
 unsafe impl Send for Plugin {}
+// SAFETY: as for Send.
 unsafe impl Sync for Plugin {}
 
 const SOURCE: &str = "Source";
@@ -224,8 +232,10 @@ impl Plugin {
 }
 
 fn call(raw: *const OfxPlugin, action: &str, handle: *const c_void, in_args: Option<&PropSet>, out_args: Option<&PropSet>) -> c_int {
-    let a = CString::new(action).unwrap();
+    let Ok(a) = CString::new(action) else { return host::ERR_UNSUPPORTED };
     let ptr = |p: Option<&PropSet>| p.map_or(std::ptr::null_mut(), |p| p as *const PropSet as *mut c_void);
+    // SAFETY: `raw` came from OfxGetPlugin of a library that is still loaded
+    // (Plugin holds it); the action name and property sets outlive the call.
     unsafe {
         match (*raw).main_entry {
             Some(f) => f(a.as_ptr(), handle, ptr(in_args), ptr(out_args)),
@@ -298,9 +308,13 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// Plugins Facet cannot host are skipped with a reason.
 pub fn load(bundle: &Path) -> Result<(Vec<Arc<Plugin>>, Vec<String>), String> {
     let bin = bundle_binary(bundle).ok_or_else(|| format!("{}: no plugin binary for this platform", bundle.display()))?;
+    // SAFETY: loading runs the library's initialisers. That is inherent to
+    // hosting plugins: the user chose this bundle to load.
     let lib = Arc::new(unsafe { libloading::Library::new(&bin) }.map_err(|e| format!("{}: {e}", bin.display()))?);
     type Count = unsafe extern "C" fn() -> c_int;
     type Get = unsafe extern "C" fn(c_int) -> *const OfxPlugin;
+    // SAFETY: both symbols have these signatures in the OpenFX API; `lib`
+    // stays loaded while the copied function pointers are used.
     let (count, get) = unsafe {
         let c: libloading::Symbol<Count> = lib.get(b"OfxGetNumberOfPlugins\0").map_err(|e| e.to_string())?;
         let g: libloading::Symbol<Get> = lib.get(b"OfxGetPlugin\0").map_err(|e| e.to_string())?;
@@ -308,7 +322,9 @@ pub fn load(bundle: &Path) -> Result<(Vec<Arc<Plugin>>, Vec<String>), String> {
     };
     let mut plugins = Vec::new();
     let mut skipped = Vec::new();
+    // SAFETY: OfxGetNumberOfPlugins takes no arguments.
     for i in 0..unsafe { count() } {
+        // SAFETY: an index below the count the library reported.
         let raw = unsafe { get(i) };
         if raw.is_null() {
             continue;
@@ -322,13 +338,19 @@ pub fn load(bundle: &Path) -> Result<(Vec<Arc<Plugin>>, Vec<String>), String> {
 }
 
 fn describe(raw: *const OfxPlugin, bundle: &Path, lib: Arc<libloading::Library>) -> Result<Plugin, String> {
+    // SAFETY: not null (checked by load), and a static OfxPlugin of `lib`,
+    // which this function keeps loaded.
     let r = unsafe { &*raw };
+    // SAFETY: the plugin's identifier strings are static, NUL-terminated C
+    // strings in the library (when not null).
     let cs = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
     let id = cs(r.plugin_identifier);
     if cs(r.plugin_api) != "OfxImageEffectPluginAPI" || r.api_version != 1 {
         return Err(format!("{id}: not an image effect (API {} v{})", cs(r.plugin_api), r.api_version));
     }
     if let Some(set) = r.set_host {
+        // SAFETY: the plugin's setHost entry point, given the host, which is
+        // static and lives for the rest of the process.
         unsafe { set(host()) };
     }
     if !ok(call(raw, "OfxActionLoad", std::ptr::null(), None, None)) {
@@ -436,6 +458,9 @@ pub struct Instance {
     size: (u32, u32),
 }
 
+// SAFETY: the instance owns its effect (boxed, so its address is stable for
+// the plugin's handle) and keeps its plugin loaded; its state is behind
+// mutexes. It is used by one thread at a time (not Sync).
 unsafe impl Send for Instance {}
 
 impl Instance {
@@ -454,8 +479,8 @@ impl Instance {
         for (k, v) in [("OfxImageEffectPropProjectSize", [1920.0, 1080.0]), ("OfxImageEffectPropProjectOffset", [0.0, 0.0]), ("OfxImageEffectPropProjectExtent", [1920.0, 1080.0])] {
             p.set_dbl(k, &v);
         }
-        *effect.params.params.lock().unwrap() = d.params.params.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| Box::new(x.instance())).collect();
-        *effect.clips.lock().unwrap() = d
+        *effect.params.params.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = d.params.params.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| Box::new(x.instance())).collect();
+        *effect.clips.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = d
             .clips
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -491,12 +516,15 @@ impl Instance {
 
     pub fn get(&self, name: &str) -> Option<ParamValue> {
         let p = self.effect.params.find(name)?;
+        // SAFETY: parameters are boxed and never removed after Instance::new
+        // (the set only grows), so `p` lives as long as `self.effect`.
         value_of(&unsafe { &*p }.value.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Set a parameter (the shape must match its kind).
     pub fn set(&mut self, name: &str, v: &ParamValue) -> Result<(), String> {
         let p = self.effect.params.find(name).ok_or_else(|| format!("no parameter {name}"))?;
+        // SAFETY: as in get.
         let p = unsafe { &*p };
         let (k, n) = host::shape(&p.kind);
         let value = match (k, v) {
@@ -543,6 +571,8 @@ impl Instance {
         // OFX rows run bottom up.
         let flip = |src: &[f32]| -> Vec<f32> { src.chunks_exact(width as usize * 4).rev().flatten().copied().collect() };
         let (src, out) = (self.effect.clip(SOURCE).ok_or("no Source clip")?, self.effect.clip(OUTPUT).ok_or("no Output clip")?);
+        // SAFETY: clips are boxed and never removed after Instance::new, so
+        // both live as long as `self.effect`.
         let (src, out) = unsafe { (&*src, &*out) };
         let args = PropSet::default();
         // A plugin that cannot render on the CPU (on the instance, which may
@@ -567,13 +597,13 @@ impl Instance {
                 let (sp, op) = (s.ptr(), o.ptr());
                 (MetalImages::Textures(s, o), sp, op, true)
             };
-            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: s, texture });
-            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: Vec::new(), gpu: o, texture });
+            *src.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer { width, height, data: Vec::new(), gpu: s, texture });
+            *out.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer { width, height, data: Vec::new(), gpu: o, texture });
             args.set_ptr("OfxImageEffectPropMetalCommandQueue", &[queue]);
             Some(images)
         } else {
-            *src.buffer.lock().unwrap() = Some(Buffer { width, height, data: flip(rgba), gpu: 0, texture: false });
-            *out.buffer.lock().unwrap() = Some(Buffer { width, height, data: vec![0.0; n], gpu: 0, texture: false });
+            *src.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer { width, height, data: flip(rgba), gpu: 0, texture: false });
+            *out.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer { width, height, data: vec![0.0; n], gpu: 0, texture: false });
             None
         };
         args.set_dbl("OfxPropTime", &[time]);
@@ -586,8 +616,8 @@ impl Instance {
         let st = self.plugin.call("OfxImageEffectActionRender", self.handle(), Some(&args), None);
         src.end_render();
         out.end_render();
-        src.buffer.lock().unwrap().take();
-        let result = out.buffer.lock().unwrap().take().map(|b| b.data);
+        src.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let result = out.buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().map(|b| b.data);
         // The plugin queued its Metal work without waiting for it: wait,
         // then read the output (the source stays alive until then).
         let failed = |e: String| format!("{}: Metal render failed ({e})", self.plugin.label);

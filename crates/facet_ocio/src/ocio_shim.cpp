@@ -2,6 +2,7 @@
 // displays and views, and run CPU processors over float RGB.
 #include <OpenColorIO/OpenColorIO.h>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,14 +19,18 @@ static void set_err(char *err, int len, const char *msg) {
     err[len - 1] = 0;
 }
 
+/* Strings returned below are owned by the config (or by `scratch`, until the
+ * next call on the handle); the Rust side copies each one at once. */
+
 extern "C" {
 
 facet_ocio *facet_ocio_load(const char *path, char *err, int len) {
     try {
-        auto h = new facet_ocio();
+        // Owned until the config validates: a bad config frees it.
+        auto h = std::make_unique<facet_ocio>();
         h->config = OCIO::Config::CreateFromFile(path);
         h->config->validate();
-        return h;
+        return h.release();
     } catch (const std::exception &e) {
         set_err(err, len, e.what());
         return nullptr;

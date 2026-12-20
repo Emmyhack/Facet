@@ -415,7 +415,9 @@ pub fn decode_raw_profile(text: &[u8]) -> Option<Vec<u8>> {
     let _name = lines.next()?;
     let len: usize = lines.next()?.parse().ok()?;
     let hex: String = lines.collect::<Vec<_>>().concat();
-    let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect();
+    // Pairs of hex digits; bytes, not chars, so other text cannot split one.
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let bytes: Vec<u8> = hex.as_bytes().chunks_exact(2).filter_map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect();
     (bytes.len() >= len).then(|| bytes[..len].to_vec())
 }
 
@@ -486,8 +488,12 @@ pub fn strip_xmp_location(xmp: &str) -> String {
                     s.replace_range(a - 1..end, "");
                     continue 'scan;
                 } else if a > 0 && b[a - 1].is_ascii_whitespace() && b.get(z) == Some(&b'=') {
-                    // Attribute: name="value" or name='value'.
-                    let q = b.get(z + 1).copied().unwrap_or(b'"');
+                    // Attribute: name="value" or name='value' (anything else
+                    // is not XMP; leave it).
+                    let Some(q @ (b'"' | b'\'')) = b.get(z + 1).copied() else {
+                        from = z;
+                        continue;
+                    };
                     let end = match s[z + 2..].find(q as char) {
                         Some(e) => z + 2 + e + 1,
                         None => break,

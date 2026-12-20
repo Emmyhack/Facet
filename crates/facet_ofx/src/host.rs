@@ -634,7 +634,11 @@ pub extern "C" fn facet_abort(_h: *mut c_void) -> c_int {
 const HEADER: usize = 16;
 
 fn alloc(n: usize) -> *mut c_void {
-    let Ok(layout) = std::alloc::Layout::from_size_align(n + HEADER, 16) else { return std::ptr::null_mut() };
+    // A plugin's size is untrusted: n + HEADER must not wrap.
+    let Some(Ok(layout)) = n.checked_add(HEADER).map(|t| std::alloc::Layout::from_size_align(t, 16)) else { return std::ptr::null_mut() };
+    // SAFETY: the layout is non-zero sized (at least HEADER). On success the
+    // block is HEADER + n bytes, 16-aligned: the usize header fits at its
+    // start, and the plugin gets the n bytes after it.
     unsafe {
         let p = std::alloc::alloc(layout);
         if p.is_null() {
@@ -802,7 +806,11 @@ thread_local! {
 }
 
 struct SendPtr(*mut c_void);
+// SAFETY: the plugin's argument for multiThread, which OpenFX hands to every
+// thread at once by design; the plugin is responsible for what it points at.
+// The host only passes it along and never dereferences it.
 unsafe impl Send for SendPtr {}
+// SAFETY: as for Send.
 unsafe impl Sync for SendPtr {}
 
 pub type ThreadFn = unsafe extern "C" fn(c_uint, c_uint, *mut c_void);

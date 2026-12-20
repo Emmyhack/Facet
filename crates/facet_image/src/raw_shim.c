@@ -26,6 +26,9 @@ typedef struct {
     libraw_processed_image_t *thumb;
 } facet_raw;
 
+/* For a layout test on the Rust side. */
+size_t facet_raw_info_size(void) { return sizeof(facet_raw_info); }
+
 static void copy_str(char *dst, const char *src, size_t n) {
     strncpy(dst, src ? src : "", n - 1);
     dst[n - 1] = 0;

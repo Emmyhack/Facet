@@ -560,7 +560,10 @@ pub fn migrate(mut value: serde_json::Value) -> Result<serde_json::Value, Projec
     while version < SCHEMA_VERSION as u64 {
         value = MIGRATIONS[version as usize](value);
         version += 1;
-        value["schema_version"] = version.into();
+        // The root is an object: it had a schema_version.
+        if let Some(root) = value.as_object_mut() {
+            root.insert("schema_version".into(), version.into());
+        }
     }
     Ok(value)
 }
@@ -576,16 +579,20 @@ fn migrate_0_to_1(mut v: serde_json::Value) -> serde_json::Value {
                 *grade = serde_json::json!({ "layers": layers });
             }
             if let Some(layers) = grade.get_mut("layers").and_then(|l| l.as_array_mut()) {
-                for layer in layers {
-                    if layer.get("id").is_none() {
-                        layer["id"] = next_id.into();
+                // Only objects are layers; anything else fails to load later
+                // with a normal error.
+                for layer in layers.iter_mut().filter_map(|l| l.as_object_mut()) {
+                    if !layer.contains_key("id") {
+                        layer.insert("id".into(), next_id.into());
                         next_id += 1;
                     }
                 }
             }
         }
     }
-    v["next_id"] = next_id.into();
+    if let Some(root) = v.as_object_mut() {
+        root.insert("next_id".into(), next_id.into());
+    }
     v
 }
 
@@ -596,9 +603,9 @@ fn migrate_1_to_2(mut v: serde_json::Value) -> serde_json::Value {
     if let Some(grades) = v.get_mut("grades").and_then(|g| g.as_object_mut()) {
         for grade in grades.values_mut() {
             if let Some(layers) = grade.get_mut("layers").and_then(|l| l.as_array_mut()) {
-                for layer in layers {
+                for layer in layers.iter_mut().filter_map(|l| l.as_object_mut()) {
                     if layer.get("mask").and_then(|m| m.get("type")).is_some() {
-                        layer["mask"] = serde_json::json!({ "enabled": true, "invert": false, "components": [] });
+                        layer.insert("mask".into(), serde_json::json!({ "enabled": true, "invert": false, "components": [] }));
                     }
                 }
             }

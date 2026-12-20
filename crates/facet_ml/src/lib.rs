@@ -593,17 +593,21 @@ impl SmartModels {
                 .filter(|(layer, m)| needs[*layer] && m.is_some())
                 .map(|(layer, m)| {
                     let m = m.as_mut().unwrap();
-                    scope.spawn(move || {
+                    let path = m.manifest.model.clone();
+                    let job = scope.spawn(move || {
                         let t = std::time::Instant::now();
                         let r = m.run(rgb, width, height);
                         if trace {
                             eprintln!("  {} {:?}", m.manifest.name, t.elapsed());
                         }
-                        (layer, r)
-                    })
+                        r
+                    });
+                    (layer, path, job)
                 })
                 .collect();
-            jobs.into_iter().map(|j| j.join().expect("model thread")).collect()
+            // A model that panics (inside ONNX Runtime, say) fails this
+            // frame's mattes with an error instead of taking the caller down.
+            jobs.into_iter().map(|(layer, path, j)| (layer, j.join().unwrap_or_else(|_| Err(MlError::Model { path, msg: "the model crashed".into() })))).collect()
         });
         for (layer, r) in results {
             let (ow, oh, plane) = r?;

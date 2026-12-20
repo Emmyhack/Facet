@@ -53,22 +53,22 @@ impl SmartState {
         let slot = s.loaded.clone();
         std::thread::spawn(move || {
             let (models, note) = SmartModels::discover();
-            *slot.lock().unwrap() = Some((Arc::new(Mutex::new(models)), note));
+            *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::new(Mutex::new(models)), note));
         });
         s
     }
 
     pub fn models(&self) -> Option<Models> {
-        self.loaded.lock().unwrap().as_ref().map(|(m, _)| m.clone())
+        self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|(m, _)| m.clone())
     }
 
     /// Why there are no smart masks, or which models are loaded.
     pub fn describe(&self) -> String {
-        match self.loaded.lock().unwrap().as_ref() {
+        match self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             None => "Loading models…".into(),
             Some((_, Some(note))) => format!("Smart masks need ONNX Runtime: {note}"),
             Some((m, None)) => {
-                let m = m.lock().unwrap();
+                let m = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut lines = m.describe();
                 if lines.is_empty() {
                     lines.push(format!("No smart mask models installed (looked in {})", facet_ml::model_dirs().iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")));
@@ -82,7 +82,7 @@ impl SmartState {
     /// The kinds the installed models can make (none while loading).
     pub fn kinds(&self) -> Vec<SmartKind> {
         let Some(m) = self.models() else { return Vec::new() };
-        let m = m.lock().unwrap();
+        let m = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         SmartKind::ALL.into_iter().filter(|k| m.available(*k)).collect()
     }
 
@@ -163,5 +163,5 @@ fn same_picture(a: &Key, b: &Key) -> bool {
 }
 
 pub fn compute(models: &Models, frame: &Frame, input: &InputStage, geometry: Option<&ClipGeometry>, needs: [bool; facet_core::matte::LAYERS]) -> Result<Mattes, String> {
-    models.lock().unwrap().frame_mattes_for(frame, input, geometry, needs).map_err(|e| e.to_string())
+    models.lock().unwrap_or_else(std::sync::PoisonError::into_inner).frame_mattes_for(frame, input, geometry, needs).map_err(|e| e.to_string())
 }

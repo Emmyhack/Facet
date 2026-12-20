@@ -52,10 +52,15 @@ fn cstr(s: &str) -> Result<CString, OcioError> {
     CString::new(s).map_err(|_| OcioError::Other(format!("{s:?} contains a NUL")))
 }
 
+/// Copies a string the shim returned: NULL or NUL-terminated, and valid
+/// until the next call on the handle (it lives in the config or the
+/// handle's scratch string), so it must be copied before any other call.
 fn text(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
     } else {
+        // SAFETY: not null, and per the shim contract above, NUL-terminated
+        // and alive for the duration of this copy.
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 }
@@ -69,11 +74,15 @@ pub struct Config {
 
 impl Drop for Config {
     fn drop(&mut self) {
+        // SAFETY: `h` came from facet_ocio_load (never null in a Config) and
+        // is freed once, here.
         unsafe { facet_ocio_free(self.h) }
     }
 }
 
-// The handle is only used from one thread at a time (&mut or owned).
+// SAFETY: the handle owns its OCIO config and scratch string outright, with
+// no thread affinity; moving it to another thread is fine. Config is not
+// Sync, so two threads never call into one handle at once.
 unsafe impl Send for Config {}
 
 /// LUT size: display views turn sharply near the display gamut's edges.
@@ -88,6 +97,8 @@ impl Config {
     pub fn load(path: &Path) -> Result<Config, OcioError> {
         let p = cstr(&path.to_string_lossy())?;
         let mut err = [0 as c_char; 512];
+        // SAFETY: `p` is NUL-terminated and outlives the call; `err` is
+        // writable for the length passed (set_err terminates within it).
         let h = unsafe { facet_ocio_load(p.as_ptr(), err.as_mut_ptr(), err.len() as c_int) };
         if h.is_null() {
             return Err(OcioError::Ocio(text(err.as_ptr())));
@@ -107,20 +118,28 @@ impl Config {
     }
 
     fn role(&self, role: &str) -> String {
-        let r = CString::new(role).unwrap();
+        let Ok(r) = CString::new(role) else { return String::new() };
+        // SAFETY: a live handle and a NUL-terminated name; text copies the
+        // result before the next call.
         text(unsafe { facet_ocio_role(self.h, r.as_ptr()) })
     }
 
     pub fn has_space(&self, name: &str) -> bool {
+        // SAFETY: a live handle and a NUL-terminated name.
         CString::new(name).map(|n| unsafe { facet_ocio_has_space(self.h, n.as_ptr()) } != 0).unwrap_or(false)
     }
 
     /// Active scene referred colourspaces as (name, family).
     pub fn spaces(&self) -> Vec<(String, String)> {
+        // SAFETY: a live handle, an index below the count the config
+        // reports, a NUL-terminated name; text copies each result before
+        // the next call. The same holds for the two calls below.
         (0..unsafe { facet_ocio_num_spaces(self.h) })
             .map(|i| {
+                // SAFETY: as above.
                 let name = text(unsafe { facet_ocio_space(self.h, i) });
                 let n = CString::new(name.clone()).unwrap_or_default();
+                // SAFETY: as above.
                 let family = text(unsafe { facet_ocio_space_family(self.h, n.as_ptr()) });
                 (name, family)
             })
@@ -128,18 +147,30 @@ impl Config {
     }
 
     pub fn displays(&self) -> Vec<String> {
-        (0..unsafe { facet_ocio_num_displays(self.h) }).map(|i| text(unsafe { facet_ocio_display(self.h, i) })).collect()
+        // SAFETY: a live handle and indices below the count it reports; text
+        // copies each name before the next call.
+        (0..unsafe { facet_ocio_num_displays(self.h) })
+            // SAFETY: as above.
+            .map(|i| text(unsafe { facet_ocio_display(self.h, i) }))
+            .collect()
     }
 
     pub fn views(&self, display: &str) -> Vec<String> {
         let Ok(d) = CString::new(display) else { return Vec::new() };
-        (0..unsafe { facet_ocio_num_views(self.h, d.as_ptr()) }).map(|i| text(unsafe { facet_ocio_view(self.h, d.as_ptr(), i) })).collect()
+        // SAFETY: a live handle, a NUL-terminated display name and indices
+        // below the count it reports; text copies each name at once.
+        (0..unsafe { facet_ocio_num_views(self.h, d.as_ptr()) })
+            // SAFETY: as above.
+            .map(|i| text(unsafe { facet_ocio_view(self.h, d.as_ptr(), i) }))
+            .collect()
     }
 
     /// Convert packed RGB in place from `src` to `dst`.
     pub fn convert(&self, src: &str, dst: &str, rgb: &mut [f32]) -> Result<(), OcioError> {
         let (s, d) = (cstr(src)?, cstr(dst)?);
         let mut err = [0 as c_char; 512];
+        // SAFETY: NUL-terminated names; `rgb` is writable for the
+        // len / 3 whole triples passed; `err` is writable for its length.
         let rc = unsafe { facet_ocio_convert(self.h, s.as_ptr(), d.as_ptr(), rgb.as_mut_ptr(), (rgb.len() / 3) as c_long, err.as_mut_ptr(), err.len() as c_int) };
         if rc != 0 {
             return Err(OcioError::Ocio(text(err.as_ptr())));
@@ -151,6 +182,7 @@ impl Config {
     pub fn display_view(&self, src: &str, display: &str, view: &str, rgb: &mut [f32]) -> Result<(), OcioError> {
         let (s, d, v) = (cstr(src)?, cstr(display)?, cstr(view)?);
         let mut err = [0 as c_char; 512];
+        // SAFETY: as in convert.
         let rc = unsafe { facet_ocio_display_view(self.h, s.as_ptr(), d.as_ptr(), v.as_ptr(), rgb.as_mut_ptr(), (rgb.len() / 3) as c_long, err.as_mut_ptr(), err.len() as c_int) };
         if rc != 0 {
             return Err(OcioError::Ocio(text(err.as_ptr())));

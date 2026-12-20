@@ -87,6 +87,8 @@ extern "C" {
     fn facet_raw_process(h: *mut Handle, half: c_int, highlight: c_int, quality: c_int, err: *mut c_char, errlen: c_int) -> c_int;
     fn facet_raw_pixels(h: *mut Handle, w: *mut c_int, hh: *mut c_int) -> *const u16;
     fn facet_raw_close(h: *mut Handle);
+    #[cfg(test)]
+    fn facet_raw_info_size() -> usize;
     #[allow(clippy::too_many_arguments)]
     fn facet_raw_thumb(h: *mut Handle, data: *mut *const u8, len: *mut c_int, kind: *mut c_int, w: *mut c_int, hh: *mut c_int, colors: *mut c_int, bits: *mut c_int) -> c_int;
 }
@@ -96,13 +98,20 @@ extern "C" {
 pub fn embedded_preview(path: &Path) -> Option<image::RgbImage> {
     let r = Raw::open(path).ok()?;
     let (mut data, mut len, mut kind, mut w, mut h, mut colors, mut bits) = (std::ptr::null(), 0, 0, 0, 0, 0, 0);
+    // SAFETY: `r.0` is an open handle (Raw::open); every out-pointer is a
+    // live local of the type the C declaration names.
     if unsafe { facet_raw_thumb(r.0, &mut data, &mut len, &mut kind, &mut w, &mut h, &mut colors, &mut bits) } != 0 || data.is_null() || len <= 0 {
         return None;
     }
+    // SAFETY: on success `data` points at the thumbnail LibRaw made, `len`
+    // bytes long, owned by the handle until facet_raw_close (when `r` drops,
+    // after the last use of `bytes`).
     let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
-    let img = match kind {
-        1 => image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgb8(),
-        _ if colors == 3 && bits == 8 && bytes.len() >= (w * h * 3) as usize => image::RgbImage::from_raw(w as u32, h as u32, bytes[..(w * h * 3) as usize].to_vec())?,
+    // The bitmap's size from the file, checked: a crafted file cannot make it wrap.
+    let bitmap = usize::try_from(w).ok().zip(usize::try_from(h).ok()).and_then(|(w, h)| w.checked_mul(h)?.checked_mul(3));
+    let img = match (kind, bitmap) {
+        (1, _) => image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgb8(),
+        (_, Some(n)) if colors == 3 && bits == 8 && bytes.len() >= n => image::RgbImage::from_raw(w as u32, h as u32, bytes[..n].to_vec())?,
         _ => return None,
     };
     // LibRaw's flip: 3 is 180 degrees, 5 is 90 counter clockwise, 6 is 90 clockwise.
@@ -118,11 +127,16 @@ struct Raw(*mut Handle);
 
 impl Drop for Raw {
     fn drop(&mut self) {
+        // SAFETY: the handle came from facet_raw_open and is closed once, here.
         unsafe { facet_raw_close(self.0) }
     }
 }
 
+/// The text in an error buffer the shim fills. The buffer must end in a
+/// NUL: callers zero it, and the shim writes at most its length minus one.
 fn err_string(buf: &[c_char]) -> String {
+    assert!(buf.last() == Some(&0), "error buffer not terminated");
+    // SAFETY: `buf` ends in a NUL (checked), so the string stays inside it.
     unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
 }
 
@@ -134,6 +148,8 @@ impl Raw {
     fn open(path: &Path) -> Result<Raw, ImageError> {
         let c = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| ImageError::Unsupported("path contains a NUL".into()))?;
         let mut err = [0 as c_char; 256];
+        // SAFETY: `c` is a NUL-terminated path that outlives the call; `err`
+        // is writable for the length passed.
         let h = unsafe { facet_raw_open(c.as_ptr(), err.as_mut_ptr(), err.len() as c_int) };
         if h.is_null() {
             return Err(ImageError::Unsupported(format!("{}: {}", path.display(), err_string(&err))));
@@ -142,7 +158,11 @@ impl Raw {
     }
 
     fn info(&self) -> Info {
+        // SAFETY: Info is plain integers, floats and byte arrays, for which
+        // all-zero bytes are a valid value.
         let mut i: Info = unsafe { std::mem::zeroed() };
+        // SAFETY: an open handle, and `Info` has the C struct's layout
+        // (#[repr(C)], same fields; info_layout_matches_c checks its size).
         unsafe { facet_raw_info_get(self.0, &mut i) };
         i
     }
@@ -218,16 +238,21 @@ pub fn probe_raw(path: &Path) -> Result<StillInfo, ImageError> {
 pub fn load_raw(path: &Path, opts: &RawOptions) -> Result<Still, ImageError> {
     let r = Raw::open(path)?;
     let mut err = [0 as c_char; 256];
+    // SAFETY: an open handle; `err` is writable for the length passed.
     let rc = unsafe { facet_raw_process(r.0, opts.half_size as c_int, opts.highlights.code(), opts.demosaic as c_int, err.as_mut_ptr(), err.len() as c_int) };
     if rc != 0 {
         return Err(ImageError::Unsupported(format!("{}: {}", path.display(), err_string(&err))));
     }
     let (mut w, mut h) = (0, 0);
+    // SAFETY: an open handle; `w` and `h` are live locals.
     let p = unsafe { facet_raw_pixels(r.0, &mut w, &mut h) };
     if p.is_null() || w <= 0 || h <= 0 {
         return Err(ImageError::Unsupported(format!("{}: LibRaw returned no image", path.display())));
     }
     let n = (w * h) as usize;
+    // SAFETY: facet_raw_process succeeded, which it only does for 16 bit,
+    // 3 colour output, so `p` holds w * h * 3 u16s, owned by the handle
+    // until `r` drops (after the last use of `src`).
     let src = unsafe { std::slice::from_raw_parts(p, n * 3) };
     let mut data = Vec::with_capacity(n * 4);
     for px in src.chunks_exact(3) {
@@ -239,4 +264,13 @@ pub fn load_raw(path: &Path, opts: &RawOptions) -> Result<Still, ImageError> {
     still_info.height = h as u32;
     let frame = Frame { width: w as u32, height: h as u32, data: PixelData::U16(data), decode: SignalDecode::full_rgb(16) };
     Ok(Still { frame, info: still_info })
+}
+
+#[cfg(test)]
+mod layout_tests {
+    #[test]
+    fn info_layout_matches_c() {
+        // SAFETY: a pure function of the C struct definition.
+        assert_eq!(unsafe { super::facet_raw_info_size() }, std::mem::size_of::<super::Info>());
+    }
 }

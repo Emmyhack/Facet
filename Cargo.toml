@@ -14,6 +14,8 @@ rust-version = "1.95"
 needless_range_loop = "allow"
 # chunks_exact is the house style for pixel data; as_chunks reads worse.
 chunks_exact_to_as_chunks = "allow"
+# Every unsafe block and impl says why it is sound.
+undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 facet_core = { path = "crates/facet_core" }

@@ -55,23 +55,24 @@ impl ClipReader {
             // `get` returns None until they arrive. The thread is not joined:
             // a reader dropped mid-decode just discards the result.
             let info = crate::still_media_info(&facet_image::probe(path)?);
-            if cache.lock().unwrap().contains((source, 0)) {
+            if cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains((source, 0)) {
                 return Ok(ClipReader { source, info, cache, tx, handle: None, error, still: true, closed });
             }
             let (wcache, werror, wclosed, wpath, raw) = (cache.clone(), error.clone(), closed.clone(), path.to_path_buf(), *raw);
             std::thread::Builder::new()
                 .name("facet-still".into())
                 .spawn(move || {
-                    let loaded = facet_image::load_with(&wpath, &raw);
+                    // A decoder panic on a malformed file reports as an error.
+                    let loaded = catch(|| facet_image::load_with(&wpath, &raw).map_err(|e| e.to_string()));
                     // Checked under the cache lock, which Drop takes after
                     // setting `closed`: no frame lands after the reader is gone.
-                    let mut cache = wcache.lock().unwrap();
+                    let mut cache = wcache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if wclosed.load(Ordering::SeqCst) {
                         return;
                     }
                     match loaded {
                         Ok(still) => cache.insert((source, 0), Arc::new(still.frame)),
-                        Err(e) => *werror.lock().unwrap() = Some(format!("Could not read {}: {e}", wpath.display())),
+                        Err(e) => *werror.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("Could not read {}: {e}", wpath.display())),
                     }
                 })
                 .map_err(|e| IoError::Other(e.to_string()))?;
@@ -86,7 +87,13 @@ impl ClipReader {
             .spawn(move || match VideoDecoder::open(&wpath) {
                 Ok(decoder) => {
                     let _ = info_tx.send(Ok(decoder.info().clone()));
-                    Worker { decoder, source, cache: wcache, error: werror, path: wpath }.run(rx);
+                    let (error, path) = (werror.clone(), wpath.clone());
+                    if let Err(why) = catch(move || {
+                        Worker { decoder, source, cache: wcache, error: werror, path: wpath }.run(rx);
+                        Ok(())
+                    }) {
+                        *error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("Could not read {}: {why}", path.display()));
+                    }
                 }
                 Err(e) => {
                     let _ = info_tx.send(Err(e));
@@ -111,7 +118,7 @@ impl ClipReader {
     /// A cached frame, if decoded already.
     pub fn get(&self, index: u64) -> Option<Arc<Frame>> {
         let index = if self.still { 0 } else { index };
-        self.cache.lock().unwrap().get((self.source, index))
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get((self.source, index))
     }
 
     /// Block until `index` is decoded (export, tests).
@@ -124,7 +131,7 @@ impl ClipReader {
             if let Some(f) = self.get(index) {
                 return Ok(f);
             }
-            if let Some(e) = self.error.lock().unwrap().take() {
+            if let Some(e) = self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                 return Err(IoError::Other(e));
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -132,7 +139,7 @@ impl ClipReader {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
@@ -143,7 +150,7 @@ impl Drop for ClipReader {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        self.cache.lock().unwrap().remove_source(self.source);
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_source(self.source);
     }
 }
 
@@ -157,15 +164,15 @@ struct Worker {
 
 impl Worker {
     fn cached(&self, i: u64) -> bool {
-        self.cache.lock().unwrap().contains((self.source, i))
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains((self.source, i))
     }
 
     fn store(&self, i: u64, f: Frame) {
-        self.cache.lock().unwrap().insert((self.source, i), Arc::new(f));
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert((self.source, i), Arc::new(f));
     }
 
     fn fail(&self, e: IoError) {
-        *self.error.lock().unwrap() = Some(format!("{}: {e}", self.path.display()));
+        *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{}: {e}", self.path.display()));
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
@@ -227,4 +234,12 @@ impl Worker {
             }
         }
     }
+}
+
+/// Run `f`, turning a panic into an error with its message.
+fn catch<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|e| {
+        let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        Err(format!("the decoder failed ({why})"))
+    })
 }

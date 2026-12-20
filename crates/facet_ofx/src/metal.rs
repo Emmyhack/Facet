@@ -32,12 +32,15 @@ mod imp {
     /// Facet's Metal command queue (id<MTLCommandQueue>), created on first
     /// use; None without a Metal device.
     pub fn queue() -> Option<usize> {
+        // SAFETY: no arguments; the queue is created once and kept for the
+        // life of the process.
         let q = unsafe { facet_metal_queue() };
         (!q.is_null()).then_some(q as usize)
     }
 
     /// Wait until everything queued on Facet's command queue has run.
     pub fn finish() -> Result<(), String> {
+        // SAFETY: no arguments; waits on Facet's own queue.
         match unsafe { facet_metal_finish() } {
             0 => Ok(()),
             _ => Err("the command queue reported an error".into()),
@@ -47,8 +50,12 @@ mod imp {
     /// A shared-storage MTLBuffer of f32 values, released when dropped.
     pub struct Buffer {
         ptr: *mut c_void,
+        /// Its size in f32 values.
+        len: usize,
     }
 
+    // SAFETY: Metal objects are thread safe to retain, release and read from
+    // any thread; the buffer is owned and not shared (not Sync).
     unsafe impl Send for Buffer {}
 
     impl Buffer {
@@ -59,15 +66,17 @@ mod imp {
 
         /// A buffer of `len` zeros.
         pub fn zeroed(len: usize) -> Result<Buffer, String> {
-            Self::make(std::ptr::null(), len * 4)
+            Self::make(std::ptr::null(), len.checked_mul(4).ok_or("Metal buffer too large")?)
         }
 
         fn make(bytes: *const c_void, length: usize) -> Result<Buffer, String> {
+            // SAFETY: `bytes` is null (zero fill) or points at `length`
+            // readable bytes (a slice in `with`), copied before returning.
             let ptr = unsafe { facet_metal_buffer(bytes, length as c_ulong) };
             if ptr.is_null() {
                 Err(format!("could not allocate a {length} byte Metal buffer"))
             } else {
-                Ok(Buffer { ptr })
+                Ok(Buffer { ptr, len: length / 4 })
             }
         }
 
@@ -77,14 +86,21 @@ mod imp {
         }
 
         /// The first `len` values. Call once the GPU work writing them is done.
+        /// At most the buffer's size.
         pub fn read(&self, len: usize) -> Vec<f32> {
+            let len = len.min(self.len);
+            // SAFETY: a live buffer we own.
             let p = unsafe { facet_metal_contents(self.ptr) } as *const f32;
+            // SAFETY: shared storage, so the contents are CPU-visible and
+            // `self.len` f32s long (len is clamped to it); the buffer outlives
+            // the copy. Callers read only once the GPU is done writing.
             unsafe { std::slice::from_raw_parts(p, len) }.to_vec()
         }
     }
 
     impl Drop for Buffer {
         fn drop(&mut self) {
+            // SAFETY: we hold the one reference facet_metal_buffer returned.
             unsafe { facet_metal_release(self.ptr) }
         }
     }
@@ -95,16 +111,19 @@ mod imp {
         len: usize,
     }
 
+    // SAFETY: as for Buffer.
     unsafe impl Send for Texture {}
 
     impl Texture {
         /// A width x height texture holding `pixels` (RGBA, rows in memory
         /// order), or zeros when None.
         pub fn new(pixels: Option<&[f32]>, width: u32, height: u32) -> Result<Texture, String> {
-            let len = (width * height * 4) as usize;
+            let len = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).ok_or("Metal texture too large")?;
             if pixels.is_some_and(|p| p.len() != len) {
                 return Err("texture size does not match its pixels".into());
             }
+            // SAFETY: `pixels` is null (zeros) or width * height RGBA f32s
+            // (checked above), copied before returning.
             let ptr = unsafe { facet_metal_texture(pixels.map_or(std::ptr::null(), |p| p.as_ptr()), c_ulong::from(width), c_ulong::from(height)) };
             if ptr.is_null() {
                 Err(format!("could not allocate a {width} x {height} Metal texture"))
@@ -121,6 +140,8 @@ mod imp {
         /// The pixels, after all work queued so far has run.
         pub fn read(&self) -> Result<Vec<f32>, String> {
             let mut out = vec![0.0f32; self.len];
+            // SAFETY: a live texture we own; `out` holds width * height * 4
+            // f32s, exactly what the read writes.
             match unsafe { facet_metal_texture_read(self.ptr, out.as_mut_ptr()) } {
                 0 => Ok(out),
                 _ => Err("the command queue reported an error".into()),
@@ -130,6 +151,7 @@ mod imp {
 
     impl Drop for Texture {
         fn drop(&mut self) {
+            // SAFETY: we hold the one reference facet_metal_texture returned.
             unsafe { facet_metal_release(self.ptr) }
         }
     }

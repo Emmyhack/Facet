@@ -149,7 +149,7 @@ impl Thumbnails {
             return;
         }
         self.entries.insert(id, Entry { frame: None, failed: false, preview: false, graded: None, tex: None });
-        self.pool.jobs.lock().unwrap().push_back((id, path, frame_count, how));
+        self.pool.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back((id, path, frame_count, how));
         self.pool.ready.notify_one();
         while self.workers < WORKERS {
             self.workers += 1;
@@ -158,16 +158,18 @@ impl Thumbnails {
                 .name("thumbnail".into())
                 .spawn(move || loop {
                     let job = {
-                        let mut q = pool.jobs.lock().unwrap();
+                        let mut q = pool.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         loop {
                             if let Some(j) = q.pop_front() {
                                 break j;
                             }
-                            q = pool.ready.wait(q).unwrap();
+                            q = pool.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
                     let (id, path, frames, how) = job;
-                    if tx.send((id, decode_with(&path, frames, how))).is_err() {
+                    // A decoder panic on one file costs its thumbnail, not the worker.
+                    let thumb = std::panic::catch_unwind(|| decode_with(&path, frames, how)).ok().flatten();
+                    if tx.send((id, thumb)).is_err() {
                         return; // the Thumbnails is gone
                     }
                 })
@@ -177,13 +179,13 @@ impl Thumbnails {
 
     pub fn forget(&mut self, id: ClipId) {
         self.entries.remove(&id);
-        self.pool.jobs.lock().unwrap().retain(|j| j.0 != id);
+        self.pool.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|j| j.0 != id);
     }
 
     /// Drop every thumbnail and queued decode.
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.pool.jobs.lock().unwrap().clear();
+        self.pool.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// The thumbnail texture, regraded when `grade` changed (unless `defer`,

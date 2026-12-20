@@ -30,7 +30,7 @@ impl ExportJob {
 
     /// Ok holds warnings (metadata a format could not carry).
     pub fn finished(&self) -> Option<Outcome> {
-        self.result.lock().unwrap().clone()
+        self.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
@@ -83,13 +83,22 @@ pub fn spawn(total: u64, work: impl FnOnce(&AtomicU64, &AtomicBool) -> Result<Ve
     let cancel = Arc::new(AtomicBool::new(false));
     let result = Arc::new(Mutex::new(None));
     let (d, c, r) = (done.clone(), cancel.clone(), result.clone());
-    let handle = std::thread::Builder::new()
-        .name("facet-job".into())
-        .spawn(move || {
-            let res = work(&d, &c);
-            *r.lock().unwrap() = Some(res);
-        })
-        .ok();
+    let spawned = std::thread::Builder::new().name("facet-job".into()).spawn(move || {
+        // A panic fails the job with its message; it never leaves the job
+        // running forever in the UI.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&d, &c))).unwrap_or_else(|e| {
+            let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            Err(format!("Export stopped by an internal error: {why}"))
+        });
+        *r.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+    });
+    let handle = match spawned {
+        Ok(h) => Some(h),
+        Err(e) => {
+            *result.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(format!("Could not start the export: {e}")));
+            None
+        }
+    };
     ExportJob { total: total.max(1), done, cancel, result, handle }
 }
 
@@ -465,6 +474,8 @@ mod tests {
     /// (current, peak) physical memory; current is 0 where unknown.
     fn memory() -> (u64, u64) {
         #[cfg(target_os = "macos")]
+        // SAFETY: rusage_info_v4 is plain integers (zero is valid), and
+        // proc_pid_rusage fills that struct for this process when asked for V4.
         unsafe {
             let mut info: libc::rusage_info_v4 = std::mem::zeroed();
             let p = &mut info as *mut libc::rusage_info_v4 as *mut libc::rusage_info_t;
@@ -556,5 +567,26 @@ mod tests {
         println!("current memory by images done: {}", samples.iter().map(|(n, b)| format!("{n}: {:.2}", gb(*b))).collect::<Vec<_>>().join(", "));
         assert!(peak < 4 << 30, "peak {peak}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_job_fails_instead_of_running_forever() {
+        let job = spawn(1, |_, _| panic!("boom"));
+        let t = std::time::Instant::now();
+        while job.finished().is_none() && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let err = job.finished().expect("finished").unwrap_err();
+        assert!(err.contains("internal error") && err.contains("boom"), "{err}");
+        let ok = spawn(1, |done, _| {
+            done.store(1, Ordering::Relaxed);
+            Ok(vec!["warning".into()])
+        });
+        drop(ok);
     }
 }

@@ -192,16 +192,16 @@ impl Tangent {
                 match TcpStream::connect(&addr) {
                     Ok(s) => {
                         s.set_nodelay(true).ok();
-                        *stream.lock().unwrap() = s.try_clone().ok();
-                        *status.lock().unwrap() = "Connected to Tangent Hub".into();
+                        *stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = s.try_clone().ok();
+                        *status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = "Connected to Tangent Hub".into();
                         let r = serve(s, &def, &tx, &values, &status);
-                        *stream.lock().unwrap() = None;
+                        *stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        *status.lock().unwrap() = format!("Tangent Hub disconnected ({})", r.err().map(|e| e.to_string()).unwrap_or_default());
+                        *status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = format!("Tangent Hub disconnected ({})", r.err().map(|e| e.to_string()).unwrap_or_default());
                     }
-                    Err(_) => *status.lock().unwrap() = "Tangent Hub is not running".into(),
+                    Err(_) => *status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = "Tangent Hub is not running".into(),
                 }
                 for _ in 0..20 {
                     if stop.load(Ordering::Relaxed) {
@@ -220,23 +220,23 @@ impl Tangent {
     }
 
     pub fn status(&self) -> String {
-        self.status.lock().unwrap().clone()
+        self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     pub fn connected(&self) -> bool {
-        self.stream.lock().unwrap().is_some()
+        self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
     }
 
     /// The primaries shown changed (another layer, an edit): the hub asks
     /// for the values again.
     pub fn set_values(&self, p: &Primaries) {
-        let mut v = self.values.lock().unwrap();
+        let mut v = self.values.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *v == *p {
             return;
         }
         *v = *p;
         drop(v);
-        if let Some(s) = self.stream.lock().unwrap().as_mut() {
+        if let Some(s) = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
             s.write_all(&Out::new(ALL_CHANGE).frame()).ok();
         }
     }
@@ -245,7 +245,7 @@ impl Tangent {
 impl Drop for Tangent {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(s) = self.stream.lock().unwrap().as_ref() {
+        if let Some(s) = self.stream.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             s.shutdown(Shutdown::Both).ok();
         }
     }
@@ -269,7 +269,7 @@ fn serve(mut s: TcpStream, def: &Out, tx: &Sender<Event>, values: &Mutex<Primari
             PARAMETER_RESET => m.u32().and_then(control_of).map(Event::Reset),
             PARAMETER_VALUE_REQUEST => {
                 if let Some((id, c)) = m.u32().and_then(|id| control_of(id).map(|c| (id, c))) {
-                    let p = values.lock().unwrap();
+                    let p = values.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let v = crate::value(&p, c);
                     let at_default = v == crate::value(&Primaries::default(), c);
                     w.write_all(&Out::new(PARAMETER_VALUE).u32(id).f32(v).u32(at_default as u32).frame())?;
@@ -280,7 +280,7 @@ fn serve(mut s: TcpStream, def: &Out, tx: &Sender<Event>, values: &Mutex<Primari
             TRANSPORT => m.i32().filter(|j| *j != 0).map(Event::Jog),
             PANEL_CONNECTION_STATE => {
                 if let (Some(panel), Some(state)) = (m.u32(), m.u32()) {
-                    *status.lock().unwrap() = format!("Tangent panel {panel} {}", if state != 0 { "connected" } else { "disconnected" });
+                    *status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = format!("Tangent panel {panel} {}", if state != 0 { "connected" } else { "disconnected" });
                 }
                 None
             }

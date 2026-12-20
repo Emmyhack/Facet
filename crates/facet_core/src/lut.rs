@@ -17,7 +17,10 @@ pub enum CubeError {
 }
 
 /// A LUT. `data` is RGB triples, flattened. For 3D, red varies fastest.
+/// Loading one (from a .cube file or a saved project) checks its size and
+/// value count, so lookups never index outside `data`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawLut")]
 pub struct Lut {
     pub kind: LutKind,
     pub size: u32,
@@ -34,7 +37,43 @@ pub enum LutKind {
     ThreeD,
 }
 
+/// A LUT as stored, before [`Lut::check`].
+#[derive(Deserialize)]
+struct RawLut {
+    kind: LutKind,
+    size: u32,
+    domain_min: Rgb,
+    domain_max: Rgb,
+    #[serde(default)]
+    title: String,
+    data: Vec<f32>,
+}
+
+impl TryFrom<RawLut> for Lut {
+    type Error = CubeError;
+    fn try_from(r: RawLut) -> Result<Lut, CubeError> {
+        let lut = Lut { kind: r.kind, size: r.size, domain_min: r.domain_min, domain_max: r.domain_max, title: r.title, data: r.data };
+        lut.check()?;
+        Ok(lut)
+    }
+}
+
 impl Lut {
+    /// Sizes Facet accepts (lattice points per axis).
+    pub const SIZES: std::ops::RangeInclusive<u32> = 2..=256;
+
+    /// Whether the size is supported and `data` holds exactly its entries.
+    pub fn check(&self) -> Result<(), CubeError> {
+        if !Self::SIZES.contains(&self.size) {
+            return Err(CubeError::Parse { line: 0, msg: format!("unsupported size {}", self.size) });
+        }
+        let expected = self.entries();
+        if self.data.len() != expected * 3 {
+            return Err(CubeError::WrongCount { expected, found: self.data.len() / 3 });
+        }
+        Ok(())
+    }
+
     pub fn entries(&self) -> usize {
         match self.kind {
             LutKind::OneD => self.size as usize,
@@ -118,14 +157,8 @@ impl Lut {
             (None, Some(n)) => (LutKind::ThreeD, n),
             (None, None) => return Err(CubeError::NoSize),
         };
-        if !(2..=256).contains(&size) {
-            return Err(CubeError::Parse { line: 0, msg: format!("unsupported size {size}") });
-        }
         let lut = Lut { kind, size, domain_min: dmin, domain_max: dmax, title, data };
-        let expected = lut.entries();
-        if lut.data.len() != expected * 3 {
-            return Err(CubeError::WrongCount { expected, found: lut.data.len() / 3 });
-        }
+        lut.check()?;
         Ok(lut)
     }
 
