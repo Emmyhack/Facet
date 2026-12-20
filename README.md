@@ -1,7 +1,7 @@
 # Facet
 
 [![CI](https://github.com/Emmyhack/Facet/actions/workflows/ci.yml/badge.svg)](https://github.com/Emmyhack/Facet/actions/workflows/ci.yml)
-![Rust 1.80+](https://img.shields.io/badge/rust-1.80%2B-orange)
+![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)
 ![Licence: Proprietary](https://img.shields.io/badge/licence-proprietary-red)
 
@@ -101,7 +101,7 @@ both.
 
 ### Prerequisites
 
-- Rust 1.80 or newer ([rustup](https://rustup.rs))
+- Rust 1.95 or newer ([rustup](https://rustup.rs))
 - Native libraries: FFmpeg, libheif, Little CMS 2, LibRaw and OpenColorIO
 
 **macOS (Homebrew)**
@@ -281,7 +281,8 @@ cargo run --release -p facet_bench        # benchmarks against the release targe
 
 [GitHub Actions](.github/workflows/ci.yml) builds every target and runs
 the full test suite on macOS, Ubuntu 24.04 and Windows for each push to
-`main` and each pull request.
+`main` and each pull request. A lint job checks formatting, runs clippy
+with warnings as errors, and builds with the minimum Rust version (1.95).
 
 ## Troubleshooting
 
@@ -302,7 +303,8 @@ the full test suite on macOS, Ubuntu 24.04 and Windows for each push to
 
 ## Project status
 
-All five planned versions (v0.1 to v0.5) are built. Known gaps:
+Facet is at version 0.5.0: all five planned versions (v0.1 to v0.5) are
+built. See [CHANGELOG.md](CHANGELOG.md) for what each added. Known gaps:
 
 - The auto balance acceptance test needs colourists. `facet_blind make`
   builds the image pairs and `facet_blind score` scores the answers.
@@ -324,9 +326,14 @@ sending a pull request.
 Before submitting code:
 
 ```sh
-cargo build --workspace --release --all-targets
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 ```
+
+Formatting follows `rustfmt.toml`; workspace-wide clippy settings are in
+the root `Cargo.toml`. Note user-facing changes in
+[CHANGELOG.md](CHANGELOG.md).
 
 Every GPU operation needs a CPU reference in `facet_core` and a test that
 holds the two together.
@@ -337,7 +344,7 @@ holds the two together.
 
 ## Licence
 
-Facet is proprietary software (see `Cargo.toml`). All rights reserved.
+Facet is proprietary software. All rights reserved. See [LICENSE](LICENSE).
 
 Third-party components keep their own licences:
 
