@@ -8,6 +8,7 @@
     "clippy",
     "colour",
     "coreml",
+    "CUDA",
     "dehaze",
     "denoise",
     "DUTS",
