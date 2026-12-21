@@ -100,6 +100,8 @@ pub struct GradeEngine {
     params: wgpu::Buffer,
     program: Option<Program>,
     targets: Option<Targets>,
+    /// Built on first use (video export only).
+    yuv: Option<crate::yuv::YuvPacker>,
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -307,6 +309,7 @@ impl GradeEngine {
             header,
             program: None,
             targets: None,
+            yuv: None,
         }
     }
 
@@ -630,6 +633,18 @@ impl GradeEngine {
         let t = self.targets.as_ref().ok_or_else(|| GpuError::Readback("nothing rendered".into()))?;
         let bytes = read_texture(&self.ctx, &t.output, 16)?;
         Ok(bytemuck::pod_collect_to_vec(&bytes))
+    }
+
+    /// The top left `width` x `height` of the rendered output as limited
+    /// range Y'CbCr planes, converted on the GPU (what read_output and
+    /// facet_io's rgb_to_yuv_planes give, with a fifth of the readback).
+    pub fn read_output_yuv(&mut self, width: u32, height: u32, layout: crate::yuv::YuvLayout) -> Result<crate::yuv::GpuYuv, GpuError> {
+        let t = self.targets.as_ref().ok_or_else(|| GpuError::Readback("nothing rendered".into()))?;
+        if width > t.output.width() || height > t.output.height() {
+            return Err(GpuError::Readback("YUV size exceeds the output".into()));
+        }
+        let packer = self.yuv.get_or_insert_with(|| crate::yuv::YuvPacker::new(&self.ctx.device));
+        packer.pack(&self.ctx, &t.output_view, (width, height), layout)
     }
 
     /// Replace the rendered output and display (RGBA f32, the targets'

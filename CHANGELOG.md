@@ -42,6 +42,11 @@ separately.
 ### Changed
 - Video export is about 5 times faster: the encoder uses every core, and
   decoding, rendering and encoding run in parallel.
+- Video export converts to the codec's Y'CbCr on the GPU, so it reads back
+  a fifth of the data and skips a CPU pass: 4K ProRes 422 HQ goes from
+  about 14 to 20 fps, H.264 from 14 to 24, H.265 from 7 to 10.5, and 1080p
+  ProRes from 43 to 64 fps (Apple silicon). HDR10, after-grade plugin
+  effects and resized exports keep the CPU path.
 
 ### Fixed
 - Portrait video from phones was shown and exported sideways; the stream's

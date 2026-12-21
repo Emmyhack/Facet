@@ -228,12 +228,23 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
         let (full_w, full_h) = engine.output_size(info.width, info.height);
         let (out_w, out_h) = req.resize.size(full_w, full_h);
         let settings = ExportSettings { codec, width: out_w & !1, height: out_h & !1, fps_num: info.fps_num, fps_den: info.fps_den, tag };
-        let (rgba_tx, rgba_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(2);
+        // The GPU converts to the codec's Y'CbCr when the graded output goes
+        // straight to the encoder: not when effects or resizing need RGBA on
+        // the CPU, or PQ light levels are measured from it.
+        let (bits, sub_x, sub_y) = codec.yuv_layout();
+        let gpu_yuv =
+            (tag != OutputTag::Pq && !facet_ofx::effects::Effects::any_after(&req.effects) && req.resize.crop(full_w, full_h) == (0, 0, full_w, full_h) && (out_w, out_h) == (full_w, full_h))
+                .then_some(facet_gpu::YuvLayout { bits, sub_x, sub_y, matrix: tag.matrix() });
+        let (rgba_tx, rgba_rx) = std::sync::mpsc::sync_channel::<Picture>(2);
         let (output, encode_settings) = (req.output.clone(), settings.clone());
         let encoder = scope.spawn(move || -> Result<(), String> {
             let mut encoder = VideoEncoder::create(&output, encode_settings).map_err(e)?;
-            for rgba in rgba_rx {
-                encoder.write(&rgba).map_err(e)?;
+            for picture in rgba_rx {
+                match picture {
+                    Picture::Rgba(rgba) => encoder.write(&rgba),
+                    Picture::Yuv(planes) => encoder.write_planes(&planes),
+                }
+                .map_err(e)?;
             }
             encoder.finish().map_err(e)
         });
@@ -254,6 +265,17 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
                 let fx = with_effects(&mut effects, &req, &frame, index)?;
                 let src = engine.upload(fx.as_ref().unwrap_or(&frame), source.take());
                 engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
+                if let Some(layout) = gpu_yuv {
+                    source = Some(src);
+                    let p = engine.read_output_yuv(settings.width, settings.height, layout).map_err(|x| x.to_string())?;
+                    let planes = facet_io::convert::YuvPlanes { y: p.y, u: p.u, v: p.v, chroma_width: p.chroma_width, chroma_height: p.chroma_height };
+                    if rgba_tx.send(Picture::Yuv(planes)).is_err() {
+                        break; // the encoder failed; its error is below
+                    }
+                    index += 1;
+                    done.store(base + index, Ordering::Relaxed);
+                    continue;
+                }
                 let mut rgba = engine.read_output().map_err(|x| x.to_string())?;
                 source = Some(src);
                 if let Some(after) = effects.apply_after(0, &req.effects, &rgba, full_w, full_h, index as f64) {
@@ -265,7 +287,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
                 if settings.width != out_w || settings.height != out_h {
                     rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
                 }
-                if rgba_tx.send(rgba).is_err() {
+                if rgba_tx.send(Picture::Rgba(rgba)).is_err() {
                     break; // the encoder failed; its error is below
                 }
                 index += 1;
@@ -295,6 +317,12 @@ fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core
         _ => None,
     };
     engine.set_mattes(mattes.as_ref());
+}
+
+/// A graded frame on its way to the encoder.
+enum Picture {
+    Rgba(Vec<f32>),
+    Yuv(facet_io::convert::YuvPlanes),
 }
 
 fn crop(rgba: &[f32], src_w: usize, w: usize, h: usize) -> Vec<f32> {
@@ -463,6 +491,41 @@ mod tests {
 
     fn exif_field() -> exif::Field {
         exif::Field { tag: exif::Tag::Make, ifd_num: exif::In::PRIMARY, value: exif::Value::Ascii(vec![b"FacetCam".to_vec()]) }
+    }
+
+    #[test]
+    fn gpu_yuv_matches_the_cpu_conversion() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let (w, h) = (67u32, 41u32);
+        // Out of range values too: both clamp.
+        let px: Vec<f32> = (0..w * h * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 1400).map(|v| v as f32 / 1000.0 - 0.2).collect();
+        let frame = facet_core::frame::Frame { width: w, height: h, data: facet_core::frame::PixelData::F32(px), decode: facet_core::frame::SignalDecode::FLOAT_RGB };
+        let mut engine = GradeEngine::new(ctx);
+        let cpu = Pipeline::with_input(facet_colour::InputTransform::Rec709.prepare(), &Grade::default(), OutputTransform::Rec709);
+        engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
+        let src = engine.upload(&frame, None);
+        engine.render(&src, &ViewOptions::default());
+        let rgba = engine.read_output().unwrap();
+        for codec in ExportCodec::ALL {
+            for matrix in [facet_core::frame::YuvMatrix::Bt709, facet_core::frame::YuvMatrix::Bt2020] {
+                // The full frame (odd: chroma edges), and an even crop as export takes.
+                for (cw, ch) in [(w, h), (w & !1, h & !1)] {
+                    let (bits, sx, sy) = codec.yuv_layout();
+                    let rgba = crop(&rgba, w as usize, cw as usize, ch as usize);
+                    let want = facet_io::convert::rgb_to_yuv_planes(cw as usize, ch as usize, &rgba, bits, sx, sy, matrix);
+                    let got = engine.read_output_yuv(cw, ch, facet_gpu::YuvLayout { bits, sub_x: sx, sub_y: sy, matrix }).unwrap();
+                    assert_eq!((got.chroma_width, got.chroma_height), (want.chroma_width, want.chroma_height));
+                    for (name, a, b) in [("Y", &got.y, &want.y), ("Cb", &got.u, &want.u), ("Cr", &got.v, &want.v)] {
+                        assert_eq!(a.len(), b.len());
+                        let worst = a.iter().zip(b.iter()).map(|(p, q)| (*p as i32 - *q as i32).abs()).max().unwrap();
+                        assert!(worst <= 1, "{} {matrix:?} {cw}x{ch} {name}: off by {worst}", codec.label());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

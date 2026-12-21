@@ -2,7 +2,7 @@
 //! baked into the pixels; this only converts display RGB to Y'CbCr and tags
 //! the stream so players interpret it correctly.
 
-use crate::convert::rgb_to_yuv_planes;
+use crate::convert::{rgb_to_yuv_planes, YuvPlanes};
 use crate::{init, IoError};
 use facet_core::frame::YuvMatrix;
 use ffmpeg_next as ff;
@@ -34,6 +34,12 @@ impl ExportCodec {
     }
 
     /// (bits, log2 chroma w, log2 chroma h, pixel format)
+    /// Bit depth, horizontal and vertical chroma subsampling (1: halved).
+    pub fn yuv_layout(self) -> (u32, u32, u32) {
+        let (bits, sx, sy, _) = self.layout();
+        (bits, sx, sy)
+    }
+
     fn layout(self) -> (u32, u32, u32, ff::format::Pixel) {
         match self {
             ExportCodec::ProRes422Hq => (10, 1, 0, ff::format::Pixel::YUV422P10LE),
@@ -61,7 +67,7 @@ impl OutputTag {
         matches!(self, OutputTag::Pq | OutputTag::Hlg)
     }
 
-    fn matrix(self) -> YuvMatrix {
+    pub fn matrix(self) -> YuvMatrix {
         if self.is_hdr() {
             YuvMatrix::Bt2020
         } else {
@@ -284,7 +290,7 @@ impl VideoEncoder {
     /// Encode one frame of display RGB(A) f32, `width * height * 4` values.
     pub fn write(&mut self, rgba: &[f32]) -> Result<(), IoError> {
         let s = &self.settings;
-        let (bits, sx, sy, pix) = s.codec.layout();
+        let (bits, sx, sy, _) = s.codec.layout();
         let (w, h) = (s.width as usize, s.height as usize);
         if rgba.len() != w * h * 4 {
             return Err(IoError::Other("frame size does not match export settings".into()));
@@ -293,6 +299,20 @@ impl VideoEncoder {
             self.light.add_pq_frame(rgba);
         }
         let planes = rgb_to_yuv_planes(w, h, rgba, bits, sx, sy, s.tag.matrix());
+        self.write_planes(&planes)
+    }
+
+    /// Encode one frame already converted to the codec's Y'CbCr planes
+    /// (limited range, `codec.yuv_layout()`, the tag's matrix). PQ light
+    /// levels are measured only by `write`.
+    pub fn write_planes(&mut self, planes: &YuvPlanes) -> Result<(), IoError> {
+        let s = &self.settings;
+        let (bits, sx, sy, pix) = s.codec.layout();
+        let (w, h) = (s.width as usize, s.height as usize);
+        let (cw, ch) = ((w + sx as usize) >> sx, (h + sy as usize) >> sy);
+        if planes.y.len() != w * h || planes.u.len() != cw * ch || planes.v.len() != cw * ch || (planes.chroma_width, planes.chroma_height) != (cw, ch) {
+            return Err(IoError::Other("planes do not match export settings".into()));
+        }
         let mut frame = ff::frame::Video::new(pix, s.width, s.height);
         frame.set_color_space(s.tag.space());
         frame.set_color_primaries(s.tag.primaries());

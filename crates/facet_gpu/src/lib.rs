@@ -5,7 +5,9 @@
 pub mod context;
 pub mod engine;
 pub mod program;
+pub mod yuv;
 
 pub use context::{required_limits, GpuContext, GpuError};
 pub use engine::{GpuSource, GradeEngine, SourceFormat, ViewOptions};
 pub use program::Program;
+pub use yuv::{GpuYuv, YuvLayout};
