@@ -9,6 +9,13 @@ separately.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
+For photographers who also shoot video: RAW files open looking like a
+photo editor's, one look spans a shoot's photos and clips, Lightroom
+settings come across, and a shoot goes out in the formats it is delivered
+in.
+
 ### Added
 
 - Delivery presets in batch export (Instagram 4:5, 9:16 vertical, YouTube
@@ -147,7 +154,8 @@ separately.
 - The egui grading application and the performance benchmark suite.
 - Golden image tests and CI on macOS, Linux and Windows.
 
-[Unreleased]: https://github.com/Emmyhack/Facet/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Emmyhack/Facet/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Emmyhack/Facet/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Emmyhack/Facet/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Emmyhack/Facet/commits/main
 [0.3.0]: https://github.com/Emmyhack/Facet/commits/main

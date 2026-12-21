@@ -351,8 +351,9 @@ with warnings as errors, and builds with the minimum Rust version (1.95).
 
 ## Project status
 
-Facet is at version 0.5.0: all five planned versions (v0.1 to v0.5) are
-built. See [CHANGELOG.md](CHANGELOG.md) for what each added. Known gaps:
+Facet is at version 0.6.0. The five planned versions (v0.1 to v0.5) are
+built, and v0.6 adds the workflow for photographers who also shoot video.
+See [CHANGELOG.md](CHANGELOG.md) for what each added. Known gaps:
 
 - The auto balance acceptance test needs colourists. `facet_blind make`
   builds the image pairs and `facet_blind score` scores the answers.

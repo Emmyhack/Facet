@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "facet_app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "facet_bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_colour",
  "facet_core",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "facet_colour"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_core",
  "serde",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "facet_core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "facet_gpu"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "exr",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "facet_image"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cc",
  "exr",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "facet_io"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_colour",
  "facet_core",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "facet_lens"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_core",
  "roxmltree",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "facet_ml"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_colour",
  "facet_core",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "facet_ocio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cc",
  "facet_colour",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "facet_ofx"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cc",
  "facet_core",
@@ -1273,7 +1273,7 @@ dependencies = [
 
 [[package]]
 name = "facet_panels"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_core",
  "midir",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "facet_project"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_colour",
  "facet_core",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "facet_render"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "facet_colour",
  "facet_core",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "facet_scopes"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "facet_colour",
