@@ -18,6 +18,10 @@ separately.
   through import and export against ffmpeg and macOS references, scripts
   for the sample media, and the results in `docs/VALIDATION.md`.
 - DNG BaselineExposure is applied (phone DNGs depend on it).
+- Lightroom import: develop settings in a photo's XMP sidecar or
+  embedded XMP become an editable layer, with the RAW white balance. Settings
+  with no faithful equivalent (tone curves, HSL, colour grading, masks,
+  crop) are listed instead.
 - Match shoot: one look shared by every photo and clip in a project,
   through one group, with an editable per-shot layer that evens out
   exposure and balance before the look (RAW photo and S-Log3 video of one

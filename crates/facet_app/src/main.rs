@@ -7,6 +7,7 @@ mod effects;
 mod export;
 mod grade_ui;
 mod library;
+mod lightroom;
 mod naming;
 mod node_view;
 mod panels;

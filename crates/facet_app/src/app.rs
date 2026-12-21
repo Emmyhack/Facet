@@ -412,6 +412,31 @@ impl FacetApp {
                 }
             }
         }
+        // Settings a photo was developed with in Lightroom (its sidecar or
+        // embedded XMP) become an editable starting layer.
+        if let Some(s) = &still {
+            if let Some(dev) = facet_image::lightroom::read(path, s.metadata.xmp.as_deref()) {
+                let imported = crate::lightroom::translate(&dev, s.raw.is_some());
+                let mut brought = Vec::new();
+                if let Some(mut layer) = imported.layer {
+                    layer.id = self.project.alloc_id();
+                    self.project.grade_mut(id).layers.insert(0, layer);
+                    brought.push("basic adjustments");
+                }
+                if let (Some(wb), Some(c)) = (imported.white_balance, self.project.clip_mut(id)) {
+                    c.raw.white_balance = wb;
+                    brought.push("white balance");
+                }
+                if !brought.is_empty() || !imported.skipped.is_empty() {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.status = match (brought.is_empty(), imported.skipped.is_empty()) {
+                        (false, true) => format!("{name}: Lightroom {} imported", brought.join(" and ")),
+                        (false, false) => format!("{name}: Lightroom {} imported; not imported: {}", brought.join(" and "), imported.skipped.join(", ")),
+                        _ => format!("{name}: Lightroom settings not imported: {}", imported.skipped.join(", ")),
+                    };
+                }
+            }
+        }
         self.history.record("Open clip", &before, &self.project);
         Some(id)
     }

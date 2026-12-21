@@ -70,6 +70,12 @@ fn xmp() {
         let _ = sidecar::patch(t, sidecar::Rating { stars: 4, flag: sidecar::Flag::Pick });
         let _ = metadata::strip_xmp_location(t);
     });
+    let lightroom = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.65" crs:Temperature="5650" crs:Tint="+12" crs:WhiteBalance="Custom" crs:ToneCurveName2012="Custom"><crs:PostCropVignetteAmount>-18</crs:PostCropVignetteAmount><crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>64, 52</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    run_text("lightroom", &[lightroom], |t| {
+        if let Some(d) = facet_image::lightroom::parse(t) {
+            let _ = (d.number("Exposure2012"), d.text("WhiteBalance"), d.has_tone_curve());
+        }
+    });
     run_text("exif_date", &["2026:01:02 03:04:05", "0000:00:00 00:00:00"], |t| {
         let _ = metadata::DateTime::parse_exif(t);
     });

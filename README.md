@@ -78,6 +78,13 @@ both.
   profiles and EXIF, IPTC and XMP metadata are kept on export.
 - A media browser with ratings, proxies, an export queue and naming
   templates.
+- **Coming from Lightroom:** a photo's develop settings, from its XMP
+  sidecar or embedded XMP, become an editable "Lightroom" layer on import.
+  That covers exposure, contrast, highlights, shadows, whites and blacks,
+  texture, clarity, dehaze, vibrance, saturation, vignette and grain, and a
+  RAW photo's white balance. Ratings and flags come across too. Tone
+  curves, HSL, colour grading, masks and crops have no faithful
+  equivalent, so they are listed instead of guessed.
 
 ### Scopes, looks and integrations
 
@@ -283,7 +290,7 @@ cargo test --workspace --release
 
 Every parser that reads files or data from outside Facet has a fuzz
 target in its crate's `tests/fuzz.rs`. That covers LUTs, projects, timelines,
-EXIF, IPTC, XMP, ICC profiles, lensfun XML, ONNX models, MIDI and the
+EXIF, IPTC, XMP (including Lightroom settings), ICC profiles, lensfun XML, ONNX models, MIDI and the
 Tangent protocol. The fuzzer runs on stable Rust as part of `cargo test`,
 a few thousand inputs per target. For a longer run:
 

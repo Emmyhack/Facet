@@ -7,6 +7,7 @@
 //! Source files are only ever read.
 
 pub mod icc;
+pub mod lightroom;
 pub mod metadata;
 pub mod raw;
 pub mod resize;
