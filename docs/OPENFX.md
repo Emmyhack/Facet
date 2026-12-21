@@ -12,7 +12,6 @@ Each effect runs in one of two places:
   graded frame is read back from the GPU, run through the effects and
   written back, so scopes show the result.
 
-
 ## Where plugins come from
 
 - The folders in `OFX_PLUGIN_PATH`.
@@ -27,7 +26,7 @@ that plugin's bundle when the clip is shown.
 ## What is supported
 
 | | |
-|---|---|
+| --- | --- |
 | Contexts | Filter; General with a Source and an Output clip only |
 | Pixels | RGBA, 32-bit float, full frames, render scale 1, opaque |
 | Parameters | Double (1–3D), RGB, RGBA, Integer (1–3D), Boolean, Choice, String. Groups, pages and buttons are accepted but not shown. All shown parameters can be keyframed |
@@ -83,8 +82,9 @@ with the reason.
 
 In Prism: `facet_render` runs a clip's effects when built with the `ofx`
 feature (`Renderer` runs them before upload and after readback; around
-`render_cpu`, call `apply_effects` and `apply_effects_after`). Built without it, `Renderer` refuses a clip with enabled
-effects (`RenderError::NeedsOfx`) rather than render a different picture.
+`render_cpu`, call `apply_effects` and `apply_effects_after`). Built
+without it, `Renderer` refuses a clip with enabled effects
+(`RenderError::NeedsOfx`) rather than render a different picture.
 
 Every parameter can be keyframed: ◆ beside a parameter keys the current
 frame, right click clears its keyframes, and editing a keyed parameter (or

@@ -69,7 +69,7 @@ macOS (for `sips`) and the ffmpeg command line tools.
 first and last frame.
 
 | Video | ΔE2000, Facet (ffmpeg) | Export fps, ungraded / graded |
-|---|---|---|
+| --- | --- | --- |
 | H.264 1080p 23.976 | 0.21 (0.18) | 48 / 46 |
 | H.264 1080i 29.97 | 0.18 (0.13) | 51 / 46 |
 | H.264 full range | 1.09 (1.04) | 51 / 46 |
@@ -102,7 +102,7 @@ Camera RAW: 16 of 18 files develop and export. A 45 MP file takes 1.5 to
 (the iPhone file is left out, because `sips` ignores its orientation):
 
 | RAW look | Mean ΔE vs macOS | Mean ΔL\* | Chroma vs macOS |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Neutral (scene linear) | 13.3 | −11.4 | 0.60× |
 | Photographic (default for new clips) | 8.8 | −1.4 | 0.63× |
 

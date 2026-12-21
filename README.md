@@ -114,7 +114,7 @@ both.
 ## Platform support
 
 | Platform | GPU backend | Status |
-|---|---|---|
+| --- | --- | --- |
 | macOS (Apple silicon) | Metal | Primary development platform. Built and tested in CI |
 | Linux (Ubuntu 24.04) | Vulkan | Built and tested in CI |
 | Windows (x64) | DirectX 12 / Vulkan | Built and tested in CI |
@@ -126,13 +126,13 @@ both.
 - Rust 1.95 or newer ([rustup](https://rustup.rs))
 - Native libraries: FFmpeg, libheif, Little CMS 2, LibRaw and OpenColorIO
 
-**macOS (Homebrew)**
+#### macOS (Homebrew)
 
 ```sh
 brew install pkg-config ffmpeg libheif little-cms2 libraw opencolorio
 ```
 
-**Ubuntu 24.04**
+#### Ubuntu 24.04
 
 ```sh
 sudo apt-get install pkg-config clang \
@@ -140,7 +140,7 @@ sudo apt-get install pkg-config clang \
   libheif-dev libheif-plugin-libde265 libheif-plugin-x265 liblcms2-dev libraw-dev libopencolorio-dev
 ```
 
-**Windows (vcpkg)**
+#### Windows (vcpkg)
 
 ```powershell
 vcpkg install ffmpeg[avcodec,avformat,swscale,x264,x265]:x64-windows libheif:x64-windows lcms:x64-windows libraw:x64-windows opencolorio:x64-windows
@@ -208,7 +208,7 @@ Facet has no settings file to edit by hand. These environment variables
 change how it runs:
 
 | Variable | Effect |
-|---|---|
+| --- | --- |
 | `FACET_MODELS` | Extra folder to search for smart mask models |
 | `FACET_ORT_DYLIB` | Path to the ONNX Runtime library |
 | `FACET_ML_CPU=1` | Run models on the CPU instead of Core ML |
@@ -218,7 +218,7 @@ change how it runs:
 ### Where Facet looks for files
 
 | What | macOS | Linux | Windows |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Presets | `~/Library/Application Support/Facet/presets` | `$XDG_CONFIG_HOME/facet/presets` (default `~/.config/facet/presets`) | `%APPDATA%\Facet\presets` |
 | Models | `~/Library/Application Support/Facet/models` | `~/.local/share/facet/models` | `models` beside `facet.exe` |
 | OpenFX plugins | `/Library/OFX/Plugins` | `/usr/OFX/Plugins` | `C:\Program Files\Common Files\OFX\Plugins` |
@@ -229,7 +229,7 @@ Facet also looks for models in a `models` folder beside the executable
 ## Keyboard shortcuts
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | Space | Play or pause |
 | J / K / L | Reverse, stop, forward (press again for faster) |
 | ← / → | Previous or next frame |
@@ -251,7 +251,7 @@ Facet is a Cargo workspace. `facet_core` and `facet_gpu` contain no UI
 code.
 
 | Crate | What it holds |
-|---|---|
+| --- | --- |
 | `facet_core` | Colour maths, the grade data model, and the CPU reference for every operation |
 | `facet_colour` | Input and output transforms, the ACEScct working space, the CPU pipeline |
 | `facet_gpu` | The wgpu pipeline: WGSL for every operation, matching `facet_core` |
@@ -296,10 +296,11 @@ cargo test --workspace --release
 ### Fuzzing
 
 Every parser that reads files or data from outside Facet has a fuzz
-target in its crate's `tests/fuzz.rs`. That covers LUTs, projects, timelines,
-EXIF, IPTC, XMP (including Lightroom settings), ICC profiles, lensfun XML, ONNX models, MIDI and the
-Tangent protocol. The fuzzer runs on stable Rust as part of `cargo test`,
-a few thousand inputs per target. For a longer run:
+target in its crate's `tests/fuzz.rs`. That covers LUTs, projects,
+timelines, EXIF, IPTC, XMP (including Lightroom settings), ICC profiles,
+lensfun XML, ONNX models, MIDI and the Tangent protocol. The fuzzer runs
+on stable Rust as part of `cargo test`, a few thousand inputs per target.
+For a longer run:
 
 ```sh
 FACET_FUZZ_ITERS=1000000 cargo test --release --test fuzz

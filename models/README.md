@@ -8,7 +8,7 @@ folder you name. A release build bundles them into the app's
 `Resources/models`. If a model is missing, its mask kind is not offered.
 
 | Mask | Model | Licence | Source | SHA-256 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Subject (and Background) | U2-Net small, `u2netp.onnx` (4.6 MB) | Apache-2.0 ([xuebinqin/U-2-Net](https://github.com/xuebinqin/U-2-Net)) | rembg release v0.0.0 | `309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8` |
 | Face | YuNet 2023mar (0.2 MB) | MIT ([opencv_zoo face_detection_yunet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)) | opencv_zoo | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` |
 | Sky | U2-Net sky segmentation, `skyseg.onnx` (176 MB) | MIT ([xiongzhu666/Sky-Segmentation-and-Post-processing](https://github.com/xiongzhu666/Sky-Segmentation-and-Post-processing)) | the author's model, re-hosted at huggingface.co/JianyuanWang/skyseg | `ab9c34c64c3d821220a2886a4a06da4642ffa14d5b30e8d5339056a089aa1d39` |
@@ -28,7 +28,8 @@ commercially.
 - `width`, `height`: the model's input size.
 - `layout`: `nchw` (the default) or `nhwc`.
 - `bgr`: feed the channels in B, G, R order.
-- `scale`: multiplies the 0..1 input, for example 255. `mean` and `std` are in these scaled units.
+- `scale`: multiplies the 0..1 input, for example 255. `mean` and `std`
+  are in these scaled units.
 - `mean`, `std`: per-channel normalisation.
 - `output_channel`: which output channel holds the matte.
 - `activation`: `none`, `sigmoid` or `softmax`.

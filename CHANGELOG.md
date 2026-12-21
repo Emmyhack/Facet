@@ -54,6 +54,7 @@ in.
   decode them.
 
 ### Changed
+
 - Video export is about 5 times faster: the encoder uses every core, and
   decoding, rendering and encoding run in parallel.
 - Video export converts to the codec's Y'CbCr on the GPU, so it reads back
@@ -63,6 +64,7 @@ in.
   effects and resized exports keep the CPU path.
 
 ### Fixed
+
 - Portrait video from phones was shown and exported sideways; the stream's
   display matrix is now applied, as players do.
 - A project with an embedded LUT shorter than its size crashed on load;
@@ -84,6 +86,7 @@ in.
 ## [0.5.0] - 2026-12-20
 
 ### Added
+
 - Look and LUT packs: import a folder, zip or loose files; search,
   favourite, rename and delete; preview on hover.
 - Node view of the grade, editing the same layers as the layer list.
@@ -100,6 +103,7 @@ in.
   Luminosity (project schema 3).
 
 ### Changed
+
 - Smart mask playback refreshes the sky matte on every other frame: 12.4
   fps at 1080p with subject, face and sky together (was about 9 fps).
   Exports and the frame the viewer stops on still compute every mask.
@@ -108,11 +112,13 @@ in.
   every crate.
 
 ### Fixed
+
 - Grain keeps its size on proxies and still previews.
 
 ## [0.4.0] - 2026-12-18
 
 ### Added
+
 - Auto balance.
 - Scene match across a sequence.
 - Look suggestions from a reference image or a style label.
@@ -122,6 +128,7 @@ in.
 ## [0.3.0] - 2026-12-18
 
 ### Added
+
 - HDR (Rec.2020 PQ and HLG) and Display P3 output transforms.
 - Skin tone engine: skin matte, Skin Fidelity, Skin Protect, and the Monk
   skin tone benchmark.
@@ -132,6 +139,7 @@ in.
 ## [0.2.0] - 2026-12-17
 
 ### Added
+
 - Project schema 2: masks (power windows, HSL qualifier), keyframes and
   clip groups.
 - Blur pyramid, photo controls (highlights, shadows, clarity, texture,
@@ -145,11 +153,13 @@ in.
 - Window tracking.
 
 ### Fixed
+
 - MP4 exports no longer lose their last frame.
 
 ## [0.1.0] - 2026-12-17
 
 ### Added
+
 - Colour maths, the grade data model and a CPU reference for every
   operation (`facet_core`).
 - Input and output transforms and the ACEScct working space
