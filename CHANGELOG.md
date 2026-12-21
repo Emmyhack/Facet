@@ -10,6 +10,12 @@ separately.
 ## [Unreleased]
 
 ### Added
+
+- Delivery presets in batch export (Instagram 4:5, 9:16 vertical, YouTube
+  4K, YouTube HDR, client gallery, master and print). Each sets the photo
+  format, video codec, size and output colour space for photos and video
+  separately. A new "Exact size" resize centre-crops to an aspect ratio
+  before scaling.
 - Fuzz testing for every parser of outside data (LUTs, projects,
   timelines, EXIF, IPTC, XMP, ICC, lensfun, ONNX, MIDI, Tangent), on stable
   Rust as part of `cargo test`.

@@ -3,6 +3,7 @@
 mod app;
 mod browser;
 mod clip_strip;
+mod delivery;
 mod effects;
 mod export;
 mod grade_ui;

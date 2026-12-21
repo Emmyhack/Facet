@@ -78,6 +78,12 @@ both.
   profiles and EXIF, IPTC and XMP metadata are kept on export.
 - A media browser with ratings, proxies, an export queue and naming
   templates.
+- **Delivery presets** in batch export: Instagram feed (4:5), Reels,
+  TikTok, Shorts and Stories (9:16), YouTube 4K, YouTube HDR (HDR10), a
+  client gallery, and master and print. A shoot's photos and clips go out
+  together, each in the right format and colour space. The social formats
+  centre-crop to their aspect ratio. Everything stays editable, and "Exact
+  size" does the same for any size.
 - **Coming from Lightroom:** a photo's develop settings, from its XMP
   sidecar or embedded XMP, become an editable "Lightroom" layer on import.
   That covers exposure, contrast, highlights, shadows, whites and blacks,

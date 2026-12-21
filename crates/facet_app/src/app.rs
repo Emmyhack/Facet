@@ -224,11 +224,41 @@ struct BatchDialog {
     still: ExportOptions,
     codec: ExportCodec,
     resize: facet_image::Resize,
+    /// The delivery preset last chosen (its name), if any.
+    delivery: Option<&'static str>,
+    /// Output transforms for photos and video (None: the project's).
+    still_transform: Option<OutputTransform>,
+    video_transform: Option<OutputTransform>,
 }
 
 impl Default for BatchDialog {
     fn default() -> Self {
-        BatchDialog { open: false, folder: None, template: "{name}".into(), start: 1, still: ExportOptions::default(), codec: ExportCodec::ProRes422Hq, resize: facet_image::Resize::None }
+        BatchDialog {
+            open: false,
+            folder: None,
+            template: "{name}".into(),
+            start: 1,
+            still: ExportOptions::default(),
+            codec: ExportCodec::ProRes422Hq,
+            resize: facet_image::Resize::None,
+            delivery: None,
+            still_transform: None,
+            video_transform: None,
+        }
+    }
+}
+
+impl BatchDialog {
+    fn use_delivery(&mut self, d: crate::delivery::Delivery) {
+        self.delivery = Some(d.name);
+        self.still = d.still;
+        self.codec = d.codec;
+        self.resize = d.resize;
+        self.still_transform = d.still_transform;
+        self.video_transform = d.video_transform;
+        if !self.template.contains("{width}") && d.resize != facet_image::Resize::None {
+            self.template = "{name}_{width}x{height}".into();
+        }
     }
 }
 
@@ -557,9 +587,31 @@ impl FacetApp {
         let stills = clips.iter().filter(|c| facet_io::is_still(&c.path)).count();
         let videos = clips.len() - stills;
         let preview = clips.first().map(|c| self.batch_name(c, 0));
+        let project_output = self.project.output_transform;
+        let ocio = self.project.ocio.is_some();
         egui::Window::new("Batch export").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             let b = &mut self.batch;
-            ui.label(format!("{} photo(s), {} video clip(s), each with its own grade. Output: {}", stills, videos, self.project.output_transform.label()));
+            ui.label(format!("{} photo(s), {} video clip(s), each with its own grade.", stills, videos));
+            let deliveries = crate::delivery::all();
+            egui::ComboBox::from_label("Delivery").width(240.0).selected_text(b.delivery.unwrap_or("Custom")).show_ui(ui, |ui| {
+                for d in deliveries.iter() {
+                    if ui.selectable_label(b.delivery == Some(d.name), d.name).on_hover_text(d.note).clicked() {
+                        b.use_delivery(d.clone());
+                    }
+                }
+            });
+            if let Some(d) = deliveries.iter().find(|d| Some(d.name) == b.delivery) {
+                ui.label(egui::RichText::new(d.note).small().weak());
+            }
+            let output = |t: Option<OutputTransform>| if ocio { project_output } else { t.unwrap_or(project_output) };
+            ui.label(match (stills > 0, videos > 0) {
+                (true, true) => format!("Output: photos {}, video {}", output(b.still_transform).label(), output(b.video_transform).label()),
+                (true, false) => format!("Output: {}", output(b.still_transform).label()),
+                _ => format!("Output: {}", output(b.video_transform).label()),
+            });
+            if ocio && (b.still_transform.is_some() || b.video_transform.is_some()) {
+                ui.label(egui::RichText::new("The project's OpenColorIO display is used for every export.").small().weak());
+            }
             ui.horizontal(|ui| {
                 if ui.button("Folder…").clicked() {
                     if let Some(d) = rfd::FileDialog::new().pick_folder() {
@@ -601,30 +653,44 @@ impl FacetApp {
                 });
             }
             use facet_image::Resize;
-            let (mut kind, mut value) = match b.resize {
-                Resize::None => (0, 2048),
-                Resize::LongEdge(v) => (1, v),
-                Resize::ShortEdge(v) => (2, v),
-                Resize::Width(v) => (3, v),
-                Resize::Height(v) => (4, v),
+            let (mut kind, mut value, mut height) = match b.resize {
+                Resize::None => (0, 2048, 0),
+                Resize::LongEdge(v) => (1, v, 0),
+                Resize::ShortEdge(v) => (2, v, 0),
+                Resize::Width(v) => (3, v, 0),
+                Resize::Height(v) => (4, v, 0),
+                Resize::Fill { width, height } => (5, width, height),
             };
+            const KINDS: [&str; 6] = ["Full size", "Long edge", "Short edge", "Width", "Height", "Exact size (centre crop)"];
             ui.horizontal(|ui| {
-                egui::ComboBox::from_label("Resize").selected_text(["Full size", "Long edge", "Short edge", "Width", "Height"][kind]).show_ui(ui, |ui| {
-                    for (k, name) in ["Full size", "Long edge", "Short edge", "Width", "Height"].iter().enumerate() {
+                egui::ComboBox::from_label("Resize").selected_text(KINDS[kind]).show_ui(ui, |ui| {
+                    for (k, name) in KINDS.iter().enumerate() {
                         ui.selectable_value(&mut kind, k, *name);
                     }
                 });
                 if kind > 0 {
                     ui.add(egui::DragValue::new(&mut value).range(16..=16384).suffix(" px"));
                 }
+                if kind == 5 {
+                    if height == 0 {
+                        height = value;
+                    }
+                    ui.label("x");
+                    ui.add(egui::DragValue::new(&mut height).range(16..=16384).suffix(" px"));
+                }
             });
-            b.resize = match kind {
+            let resize = match kind {
                 1 => Resize::LongEdge(value),
                 2 => Resize::ShortEdge(value),
                 3 => Resize::Width(value),
                 4 => Resize::Height(value),
+                5 => Resize::Fill { width: value, height },
                 _ => Resize::None,
             };
+            if resize != b.resize {
+                b.resize = resize;
+                b.delivery = None;
+            }
             ui.label(egui::RichText::new("Never upscales.").small().weak());
             ui.separator();
             go = ui.add_enabled(b.folder.is_some() && !clips.is_empty(), egui::Button::new("Add to render queue")).clicked();
@@ -669,12 +735,15 @@ impl FacetApp {
                 continue;
             }
             let info = self.still_info(clip);
+            // A delivery's output, unless an OCIO display is baked into the grade.
+            let chosen = if still { self.batch.still_transform } else { self.batch.video_transform };
+            let transform = if self.project.ocio.is_some() { self.project.output_transform } else { chosen.unwrap_or(self.project.output_transform) };
             reqs.push(ExportRequest {
                 source: clip.path.clone(),
                 output,
                 input: input_stage_for(&self.project, clip, info.as_ref()),
                 grade: self.project.combined_grade(clip.id),
-                transform: self.project.output_transform,
+                transform,
                 target,
                 frame_count: clip.metadata.frame_count.max(1),
                 geometry: self.clip_geometry(clip),

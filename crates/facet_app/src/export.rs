@@ -165,10 +165,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             if let Some(after) = effects.apply_after(0, &req.effects, &rgba, w, h, 0.0) {
                 rgba = after?;
             }
-            let (nw, nh) = req.resize.size(w, h);
-            if (nw, nh) != (w, h) {
-                rgba = facet_image::resize_rgba(&rgba, w, h, nw, nh);
-            }
+            let (rgba, nw, nh) = req.resize.apply(rgba, w, h);
             let warnings = facet_image::save(&req.output, &rgba, nw, nh, req.transform, &info.metadata, opts).map_err(|x| x.to_string())?;
             done.store(base + 1, Ordering::Relaxed);
             return Ok(warnings);
@@ -262,8 +259,8 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
                 if let Some(after) = effects.apply_after(0, &req.effects, &rgba, full_w, full_h, index as f64) {
                     rgba = after?;
                 }
-                if (out_w, out_h) != (full_w, full_h) {
-                    rgba = facet_image::resize_rgba(&rgba, full_w, full_h, out_w, out_h);
+                if req.resize != facet_image::Resize::None {
+                    rgba = req.resize.apply(rgba, full_w, full_h).0;
                 }
                 if settings.width != out_w || settings.height != out_h {
                     rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
@@ -469,6 +466,56 @@ mod tests {
     }
 
     #[test]
+    fn video_fills_a_vertical_frame() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("facet_fill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("wide.mov");
+        let (w, h) = (640u32, 360u32);
+        let settings = ExportSettings { codec: ExportCodec::ProRes422Hq, width: w, height: h, fps_num: 24, fps_den: 1, tag: OutputTag::Rec709 };
+        let mut enc = VideoEncoder::create(&src, settings).unwrap();
+        // A horizontal ramp: the centre column of a 9:16 crop is mid grey.
+        let frame: Vec<f32> = (0..w * h).flat_map(|i| [(i % w) as f32 / (w - 1) as f32; 3].into_iter().chain([1.0])).collect();
+        for _ in 0..3 {
+            enc.write(&frame).unwrap();
+        }
+        enc.finish().unwrap();
+        let out = dir.join("reel.mov");
+        let req = ExportRequest {
+            source: src.clone(),
+            output: out.clone(),
+            input: facet_colour::InputTransform::Rec709.prepare(),
+            grade: Grade::default(),
+            transform: OutputTransform::Rec709,
+            target: ExportTarget::Video(ExportCodec::ProRes422Hq),
+            frame_count: 3,
+            geometry: None,
+            raw: Default::default(),
+            resize: facet_image::Resize::Fill { width: 180, height: 320 },
+            smart: None,
+            effects: Vec::new(),
+        };
+        run(ctx, req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+        let mut dec = VideoDecoder::open(&out).unwrap();
+        assert_eq!((dec.info().width, dec.info().height), (180, 320));
+        let (_, f) = dec.next_frame().unwrap().unwrap();
+        // Left edge of the output is the source's x = 218 (of 640).
+        let px = |x: usize| {
+            let i = (160 * 180 + x) * 4;
+            let code = match &f.data {
+                facet_core::frame::PixelData::F32(d) => [d[i], d[i + 1], d[i + 2]],
+                facet_core::frame::PixelData::U16(d) => [d[i] as f32, d[i + 1] as f32, d[i + 2] as f32],
+            };
+            f.decode.apply(code)[1]
+        };
+        assert!((px(0) - 218.0 / 639.0).abs() < 0.03 && (px(179) - 421.0 / 639.0).abs() < 0.03, "{} {}", px(0), px(179));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn batch_resizes_and_survives_a_bad_file() {
         let Ok(ctx) = GpuContext::headless() else {
             eprintln!("no GPU: skipped");
@@ -496,6 +543,7 @@ mod tests {
             req(src.clone(), "a.jpg", facet_image::Resize::LongEdge(100)),
             req(dir.join("missing.png"), "b.jpg", facet_image::Resize::None),
             req(src.clone(), "c.jpg", facet_image::Resize::Height(60)),
+            req(src.clone(), "d.jpg", facet_image::Resize::Fill { width: 80, height: 100 }),
         ];
         let job = start_batch(ctx, reqs);
         let r = loop {
@@ -509,6 +557,8 @@ mod tests {
         assert!(notes[0].starts_with("b.jpg failed"), "{notes:?}");
         assert_eq!(image::image_dimensions(dir.join("a.jpg")).unwrap(), (100, 75));
         assert_eq!(image::image_dimensions(dir.join("c.jpg")).unwrap(), (80, 60));
+        // 4:5 from 4:3: the centre 240 x 300, scaled down.
+        assert_eq!(image::image_dimensions(dir.join("d.jpg")).unwrap(), (80, 100));
         assert_eq!(job.progress(), 1.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
