@@ -1632,6 +1632,58 @@ impl FacetApp {
         self.status = format!("Scene match: {} scene(s), {matched} shot(s) matched to their scene's hero. Each match is an editable layer.", scenes.len());
     }
 
+    /// Match shoot: one look for every photo and clip in the project. The
+    /// current clip's look moves into a shared group; each other shot gets
+    /// a layer, before the look, that brings its own picture (ungraded but
+    /// for its own layers) to the hero's, so the look lands the same on a
+    /// RAW photo and on log footage. Editing the look changes every shot;
+    /// running it again re-measures.
+    fn match_shoot(&mut self) {
+        use facet_project::SHOOT_MATCH;
+        let Some(hero) = self.clip else { return };
+        let Some((group, members)) = self.project.share_look(hero) else { return };
+        // A shot's picture before the shared look: its input, then its own layers.
+        let picture = |app: &mut Self, id| -> Result<Vec<[f32; 3]>, String> {
+            let clip = app.project.clip(id).cloned().ok_or("no clip")?;
+            let f = crate::clip_strip::decode_thumbnail(&clip.path, clip.metadata.frame_count).ok_or_else(|| format!("could not decode {}", clip.path.display()))?;
+            let k = f.width.div_ceil(320).max(1);
+            let f = if k > 1 { f.downscale(k) } else { f };
+            let info = app.still_info(&clip);
+            let input = input_stage_for(&app.project, &clip, info.as_ref());
+            let own = app.project.grade(id).cloned().unwrap_or_default().at(clip.metadata.frame_count / 2);
+            Ok(crate::clip_strip::working_pixels(&f, &input, &own, app.clip_geometry(&clip).as_ref()))
+        };
+        let reference = match picture(self, hero) {
+            Ok(px) => facet_core::matching::stats(&px),
+            Err(e) => {
+                self.status = format!("Match shoot: {e}");
+                return;
+            }
+        };
+        let hero_name = self.project.clip(hero).map(|c| c.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+        let mut failed = Vec::new();
+        for &id in &members {
+            match picture(self, id) {
+                Ok(px) => {
+                    let mut layer = facet_core::matching::match_layer(&px, &reference);
+                    layer.name = format!("{SHOOT_MATCH}{hero_name}");
+                    layer.id = self.project.alloc_id();
+                    self.project.grade_mut(id).layers.push(layer);
+                }
+                Err(e) => failed.push(e),
+            }
+        }
+        let others = self.project.clips.iter().filter(|c| c.id != hero && c.group != Some(group)).count();
+        self.edit_group = true;
+        self.needs_render = true;
+        self.status = format!(
+            "Match shoot: {} shot(s) share {hero_name}'s look (edit it under Group){}{}",
+            members.len() - failed.len(),
+            if others > 0 { format!("; {others} clip(s) in other groups left as they are") } else { String::new() },
+            if failed.is_empty() { String::new() } else { format!("; {}", failed.join("; ")) }
+        );
+    }
+
     /// Append suggested look layers to the current clip's grade.
     fn add_look(&mut self, mut layers: Vec<facet_core::Layer>, from: &str) {
         let Some(clip_id) = self.clip else { return };
@@ -2946,6 +2998,7 @@ impl FacetApp {
                 }
                 let mut chosen = None;
                 let mut scene_all = false;
+                let mut shoot = false;
                 ui.menu_button("Match", |ui| {
                     ui.label(egui::RichText::new("Adds an editable layer matching exposure, balance, contrast, saturation and skin").small().weak());
                     ui.menu_button("To clip", |ui| {
@@ -2962,6 +3015,14 @@ impl FacetApp {
                     if ui.button("Scene match (all clips)").on_hover_text("Finds the scenes in the clip order and matches every shot to its scene's hero (this clip for its own scene)").clicked() {
                         ui.close();
                         scene_all = true;
+                    }
+                    if ui
+                        .button("Match shoot (one look)")
+                        .on_hover_text("Shares this clip's look with every photo and clip in the project, through one group, and evens out each shot's exposure and balance before the look. Edit the look once and every shot follows.")
+                        .clicked()
+                    {
+                        ui.close();
+                        shoot = true;
                     }
                     if ui.button("To image…").clicked() {
                         ui.close();
@@ -3008,6 +3069,9 @@ impl FacetApp {
                 }
                 if scene_all {
                     self.scene_match();
+                }
+                if shoot {
+                    self.match_shoot();
                 }
             });
             if let Some(g) = self.current_clip().and_then(|c| c.group).and_then(|g| self.project.group(g)).map(|g| g.name.clone()) {

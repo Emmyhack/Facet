@@ -18,6 +18,10 @@ separately.
   through import and export against ffmpeg and macOS references, scripts
   for the sample media, and the results in `docs/VALIDATION.md`.
 - DNG BaselineExposure is applied (phone DNGs depend on it).
+- Match shoot: one look shared by every photo and clip in a project,
+  through one group, with an editable per-shot layer that evens out
+  exposure and balance before the look (RAW photo and S-Log3 video of one
+  scene: 18.7 ΔE apart under one look, 1.6 after the match).
 - A Photographic RAW look, the default for new clips: RAW files open about
   a stop brighter, with highlights rolled off into white, as in photo
   editors. Neutral (scene linear) is a click away in the RAW panel, and

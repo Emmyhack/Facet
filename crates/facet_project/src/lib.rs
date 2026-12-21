@@ -306,6 +306,9 @@ impl Default for LensSettings {
 pub type GroupId = u64;
 
 /// Clips sharing a look: the group's layers apply after each clip's own.
+/// Name prefix of the layers Match shoot adds (re-running replaces them).
+pub const SHOOT_MATCH: &str = "Shoot match: ";
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Group {
@@ -460,6 +463,38 @@ impl Project {
     /// A clip's layers then its group's, keyframes unresolved.
     /// What a clip renders: its OCIO input colourspace (if any), its own
     /// layers, its group's, then the OCIO display/view (if any).
+    /// Share `hero`'s look with every other clip, for Match shoot: the
+    /// look lives in one group (the hero's, or a new one holding the
+    /// hero's own layers), so editing it changes every shot. Earlier shoot
+    /// match layers are removed. Clips already in another group are left
+    /// there. Returns the group and the clips now in it besides the hero.
+    pub fn share_look(&mut self, hero: ClipId) -> Option<(GroupId, Vec<ClipId>)> {
+        let hero_clip = self.clip(hero)?;
+        let name = hero_clip.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let group = match hero_clip.group {
+            Some(g) => g,
+            None => {
+                let id = self.alloc_id();
+                let mut layers = std::mem::take(&mut self.grade_mut(hero).layers);
+                layers.retain(|l| !l.name.starts_with(SHOOT_MATCH));
+                self.groups.push(Group { id, name: format!("Look: {name}"), grade: Grade { layers } });
+                self.clip_mut(hero)?.group = Some(id);
+                id
+            }
+        };
+        let mut members = Vec::new();
+        for c in &mut self.clips {
+            if c.id != hero && c.group.is_none_or(|g| g == group) {
+                c.group = Some(group);
+                members.push(c.id);
+            }
+        }
+        for id in members.iter().copied().chain([hero]) {
+            self.grade_mut(id).layers.retain(|l| !l.name.starts_with(SHOOT_MATCH));
+        }
+        Some((group, members))
+    }
+
     pub fn combined_grade(&self, clip: ClipId) -> Grade {
         use facet_core::grade::{Layer, LutOp, LutSpace, Operation};
         let lut_layer = |id, space, lut: &std::sync::Arc<facet_core::lut::Lut>| Layer {
@@ -860,6 +895,40 @@ mod tests {
         p.grade_mut(1).layers[0].blend = facet_core::grade::BlendMode::Luminosity;
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(back.grade(1).unwrap().layers[0].blend, facet_core::grade::BlendMode::Luminosity);
+    }
+
+    #[test]
+    fn share_look_moves_the_heros_grade_into_one_group() {
+        let mut p = sample();
+        let hero = p.clips[0].id;
+        let meta = p.clips[0].metadata.clone();
+        let (a, b, c) = (
+            p.add_clip("a.CR3".into(), InputTransform::Srgb, meta.clone()),
+            p.add_clip("b.mov".into(), InputTransform::SLog3SGamut3Cine, meta.clone()),
+            p.add_clip("c.mov".into(), InputTransform::Rec709, meta),
+        );
+        let hero_layers = p.grade(hero).unwrap().layers.clone();
+        assert!(!hero_layers.is_empty());
+        // Clip c belongs to a scene of its own; a has its own tweak and an old match.
+        let other = p.alloc_id();
+        p.groups.push(Group { id: other, name: "Night".into(), grade: Grade::default() });
+        p.clip_mut(c).unwrap().group = Some(other);
+        p.grade_mut(a).layers.push(Layer { id: 501, name: "Tweak".into(), ..Default::default() });
+        p.grade_mut(a).layers.push(Layer { id: 502, name: format!("{SHOOT_MATCH}old"), ..Default::default() });
+
+        let (group, members) = p.share_look(hero).unwrap();
+        assert_eq!(members, vec![a, b]);
+        assert_eq!(p.group(group).unwrap().grade.layers, hero_layers);
+        assert!(p.grade(hero).unwrap().layers.is_empty());
+        assert_eq!(p.grade(a).unwrap().layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Tweak"]);
+        assert_eq!(p.clip(c).unwrap().group, Some(other));
+        // Every member renders its own layers, then the shared look.
+        assert_eq!(p.effective_grade(b, 0).layers, hero_layers);
+        // Again: the same group, nothing duplicated.
+        let again = p.share_look(hero).unwrap();
+        assert_eq!(again, (group, vec![a, b]));
+        assert_eq!(p.groups.iter().filter(|g| g.name.starts_with("Look: ")).count(), 1);
+        assert_eq!(p.group(group).unwrap().grade.layers, hero_layers);
     }
 
     #[test]

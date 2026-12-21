@@ -47,6 +47,11 @@ both.
 - Masks: qualifiers, windows, tracking, and smart masks (subject,
   background, face, sky).
 - Skin Fidelity, Skin Protect, auto balance and shot matching.
+- **Match shoot:** one look for every photo and clip in a project
+  (**Match > Match shoot**). The look moves into a shared group, and each
+  shot gets an editable layer that evens out its exposure and balance
+  first. A RAW photo and S-Log3 footage of one scene then grade to within
+  2 ΔE of each other. Edit the look once and every shot follows.
 - Clip groups that share a look, gallery stills, and before/after and wipe
   comparison.
 - A node view of the grade (**View > Node view**) that edits the same
