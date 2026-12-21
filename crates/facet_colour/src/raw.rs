@@ -7,8 +7,45 @@ use crate::InputStage;
 use facet_core::cpu::{planckian_xy, scene_white};
 use facet_core::gamut::{self, AP1, REC709};
 use facet_core::math::{Mat3, Rgb};
-use facet_core::transfer::TransferFn;
+use facet_core::transfer::{SampledCurves, TransferFn};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// How a RAW file is rendered before grading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawLook {
+    /// As photo editors open RAW: about a stop brighter, with highlights
+    /// rolled off smoothly into white instead of clipping.
+    #[default]
+    Photographic,
+    /// Scene linear as the sensor recorded it (only the DNG baseline
+    /// exposure applied): the neutral starting point for grading.
+    Neutral,
+}
+
+impl RawLook {
+    pub const ALL: [RawLook; 2] = [RawLook::Photographic, RawLook::Neutral];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RawLook::Photographic => "Photographic",
+            RawLook::Neutral => "Neutral (scene linear)",
+        }
+    }
+}
+
+/// Exposure the photographic look adds, in stops. Cameras place mid grey
+/// about three stops below sensor white to keep highlight headroom; photo
+/// editors lift it back by about this much.
+pub const PHOTOGRAPHIC_EV: f64 = 1.0;
+
+/// The photographic tone curve: slope `g` at black (an exposure of log2 g
+/// stops for shadows and mid tones), rolling off so that sensor white (1)
+/// stays at 1. Monotonic for any g > 0.
+pub fn photographic_curve(y: f64, g: f64) -> f64 {
+    g * y / (1.0 + (g - 1.0) * y)
+}
 
 /// What LibRaw reports about a camera's colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,13 +184,25 @@ impl RawColour {
     /// RGB balanced as shot) rendered with white balance `wb`.
     // TODO: highlights clipped as shot take a tint when the white balance moves
     // far from it; desaturate clipped pixels like the highlight modes do.
-    pub fn input_stage(&self, wb: &WhiteBalance) -> InputStage {
+    pub fn input_stage(&self, wb: &WhiteBalance, look: RawLook) -> InputStage {
         let cam = norm_g(f64v(self.cam_mul));
         let m = self.multipliers(wb);
-        let ratio = Mat3::from_diag([m[0] / cam[0], 1.0, m[2] / cam[2]]);
-        let gain = Mat3::from_diag([2f64.powf(self.baseline_ev as f64); 3]);
-        let to_ap1 = gamut::conversion(&REC709, &AP1).mul(&self.rgb_cam()).mul(&ratio).mul(&gain);
-        InputStage { curve: TransferFn::Linear, to_ap1: to_ap1.to_f32(), table: None }
+        let ratio = [m[0] / cam[0], 1.0, m[2] / cam[2]];
+        let to_rec709 = gamut::conversion(&REC709, &AP1).mul(&self.rgb_cam());
+        match look {
+            RawLook::Neutral => {
+                let gain = 2f64.powf(self.baseline_ev as f64);
+                let to_ap1 = to_rec709.mul(&Mat3::from_diag(ratio.map(|r| r * gain)));
+                InputStage { curve: TransferFn::Linear, to_ap1: to_ap1.to_f32(), table: None }
+            }
+            RawLook::Photographic => {
+                // The white balance is in the per channel curves, before the
+                // shoulder, so neutrals stay neutral under any white balance.
+                let g = 2f64.powf(PHOTOGRAPHIC_EV + self.baseline_ev as f64);
+                let table = SampledCurves::from_fn(1024, |c, x| photographic_curve(ratio[c] * x as f64, g) as f32);
+                InputStage { curve: TransferFn::Linear, to_ap1: to_rec709.to_f32(), table: Some(Arc::new(table)) }
+            }
+        }
     }
 }
 
@@ -167,9 +216,56 @@ mod tests {
     }
 
     #[test]
+    fn photographic_lifts_mid_grey_a_stop_and_keeps_white() {
+        let g = 2f64.powf(PHOTOGRAPHIC_EV);
+        assert!((photographic_curve(1.0, g) - 1.0).abs() < 1e-12);
+        assert_eq!(photographic_curve(0.0, g), 0.0);
+        // A camera's mid grey (about 9 % of sensor white) gains most of a stop.
+        let lift = (photographic_curve(0.09, g) / 0.09).log2();
+        assert!((0.8..=1.0).contains(&lift), "{lift}");
+        // Monotonic, and the shoulder flattens towards white.
+        let mut last = 0.0;
+        for i in 1..=1000 {
+            let v = photographic_curve(i as f64 / 1000.0, g);
+            assert!(v > last);
+            last = v;
+        }
+        assert!(photographic_curve(1.0, g) - photographic_curve(0.9, g) < 0.1 * 1.0 / g * 1.5);
+    }
+
+    #[test]
+    fn photographic_keeps_neutrals_neutral_under_any_white_balance() {
+        let c = camera();
+        for wb in [WhiteBalance::AsShot, WhiteBalance::Custom { mul: [1.6, 1.0, 2.2] }] {
+            let m = c.multipliers(&wb);
+            let cam = norm_g(f64v(c.cam_mul));
+            let s = c.input_stage(&wb, RawLook::Photographic);
+            // A grey under the chosen white balance, in the as-shot balanced
+            // camera RGB LibRaw delivers.
+            for level in [0.02f32, 0.09, 0.5, 0.95] {
+                let px = [level * (cam[0] / m[0]) as f32, level, level * (cam[2] / m[2]) as f32];
+                if px.iter().any(|v| *v > 1.0) {
+                    continue; // past sensor white: LibRaw clips it
+                }
+                let ap1 = s.linear(px);
+                let spread = ap1.iter().cloned().fold(f32::MIN, f32::max) - ap1.iter().cloned().fold(f32::MAX, f32::min);
+                assert!(spread < 2e-3 * ap1[1].max(1e-3) + 1e-5, "{wb:?} {level}: {ap1:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn photographic_folds_in_the_dng_baseline() {
+        let plain = camera().input_stage(&WhiteBalance::AsShot, RawLook::Photographic);
+        let darker = RawColour { baseline_ev: -1.0, ..camera() }.input_stage(&WhiteBalance::AsShot, RawLook::Photographic);
+        let (a, b) = (plain.linear([0.05; 3])[1], darker.linear([0.05; 3])[1]);
+        assert!(b < a * 0.8, "{a} {b}");
+    }
+
+    #[test]
     fn baseline_exposure_scales_the_input() {
-        let plain = camera().input_stage(&WhiteBalance::AsShot);
-        let bright = RawColour { baseline_ev: 1.5, ..camera() }.input_stage(&WhiteBalance::AsShot);
+        let plain = camera().input_stage(&WhiteBalance::AsShot, RawLook::Neutral);
+        let bright = RawColour { baseline_ev: 1.5, ..camera() }.input_stage(&WhiteBalance::AsShot, RawLook::Neutral);
         for i in 0..3 {
             for j in 0..3 {
                 assert!((bright.to_ap1.0[i][j] - plain.to_ap1.0[i][j] * 2f32.powf(1.5)).abs() < 1e-5);
@@ -180,7 +276,7 @@ mod tests {
     #[test]
     fn as_shot_is_identity_ratio_and_daylight_matches_pre_mul() {
         let c = camera();
-        let s = c.input_stage(&WhiteBalance::AsShot);
+        let s = c.input_stage(&WhiteBalance::AsShot, RawLook::Neutral);
         let expected = gamut::conversion(&REC709, &AP1).mul(&c.rgb_cam()).to_f32();
         for i in 0..3 {
             for j in 0..3 {
@@ -202,7 +298,7 @@ mod tests {
         // A grey card lit warm: in decoded (as shot) values it is orange.
         let sample = [0.5, 0.4, 0.25];
         let mul = c.multipliers_from_sample(sample);
-        let s = c.input_stage(&WhiteBalance::Custom { mul });
+        let s = c.input_stage(&WhiteBalance::Custom { mul }, RawLook::Neutral);
         // After the input stage the sample is neutral in sRGB (and AP1) terms.
         let lin = s.linear(sample);
         let srgb = gamut::conversion(&AP1, &REC709).to_f32().apply(lin);

@@ -31,7 +31,7 @@ fn load(path: &Path) -> Result<(Frame, InputStage), String> {
     if facet_image::is_still(path) {
         let s = facet_image::load(path).map_err(|e| e.to_string())?;
         let stage = match (&s.info.raw, &s.info.icc_input) {
-            (Some(raw), _) => raw.colour.input_stage(&WhiteBalance::AsShot),
+            (Some(raw), _) => raw.colour.input_stage(&WhiteBalance::AsShot, Default::default()),
             (None, Some(icc)) => InputTransform::IccProfile.prepare_with(Some(icc)),
             (None, None) if s.info.float => InputTransform::LinearRec709.prepare(),
             _ => InputTransform::Srgb.prepare(),

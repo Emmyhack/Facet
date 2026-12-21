@@ -58,7 +58,7 @@ fn synthetic_dng_reproduces_the_scene() {
     assert_eq!((raw.make.as_str(), raw.model.as_str()), ("Facet", "Synthetic"));
     let still = facet_image::load(&path).unwrap();
     assert_eq!((still.frame.width, still.frame.height), (4 * P, 2 * P));
-    let stage = raw.colour.input_stage(&WhiteBalance::AsShot);
+    let stage = raw.colour.input_stage(&WhiteBalance::AsShot, facet_colour::raw::RawLook::Neutral);
     let to_srgb = gamut::conversion(&AP1, &REC709).to_f32();
     // Compare patch centres (demosaicing blurs patch edges), up to one exposure factor.
     let mut ratios = Vec::new();

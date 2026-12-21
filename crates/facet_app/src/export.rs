@@ -557,7 +557,7 @@ mod tests {
         let dng = dir.join("src.dng");
         facet_image::testutil::gradient_dng(&dng, 6000, 4000);
         let info = facet_image::probe(&dng).unwrap();
-        let input = info.raw.as_ref().unwrap().colour.input_stage(&facet_colour::raw::WhiteBalance::AsShot);
+        let input = info.raw.as_ref().unwrap().colour.input_stage(&facet_colour::raw::WhiteBalance::AsShot, Default::default());
         // A realistic photo grade: tone, colour and spatial controls (pyramid).
         let grade = Grade {
             layers: vec![facet_core::Layer {

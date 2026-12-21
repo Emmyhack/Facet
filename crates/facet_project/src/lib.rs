@@ -67,7 +67,7 @@ pub struct Clip {
     #[serde(default)]
     pub proxy: Option<PathBuf>,
     /// Camera RAW development (RAW photos only).
-    #[serde(default)]
+    #[serde(default = "RawSettings::legacy")]
     pub raw: RawSettings,
     /// Input colourspace from the project's OCIO config (replaces
     /// `input_transform` while the config is loaded).
@@ -248,12 +248,33 @@ pub enum EffectParam {
 }
 
 /// How a camera RAW file is developed before grading.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RawSettings {
     pub white_balance: facet_colour::raw::WhiteBalance,
     /// LibRaw highlight mode: 0 clip, 1 unclip, 2 blend, 3..9 rebuild.
     pub highlights: u8,
+    /// New clips open photographic; clips saved before the setting existed
+    /// keep the neutral rendering they were graded on.
+    #[serde(default = "neutral_look")]
+    pub look: facet_colour::raw::RawLook,
+}
+
+impl Default for RawSettings {
+    fn default() -> Self {
+        RawSettings { white_balance: Default::default(), highlights: 0, look: facet_colour::raw::RawLook::Photographic }
+    }
+}
+
+impl RawSettings {
+    /// What a clip saved before a setting existed was graded with.
+    fn legacy() -> RawSettings {
+        RawSettings { look: neutral_look(), ..Default::default() }
+    }
+}
+
+fn neutral_look() -> facet_colour::raw::RawLook {
+    facet_colour::raw::RawLook::Neutral
 }
 
 /// Which lens profile corrects a clip and for what shooting settings. The
@@ -625,6 +646,17 @@ fn migrate_2_to_3(v: serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_look_defaults_keep_old_projects_neutral() {
+        use facet_colour::raw::RawLook;
+        assert_eq!(RawSettings::default().look, RawLook::Photographic);
+        // Saved before the look existed: graded on the neutral rendering.
+        let old: RawSettings = serde_json::from_str(r#"{"white_balance":{"mode":"as_shot"},"highlights":2}"#).unwrap();
+        assert_eq!((old.look, old.highlights), (RawLook::Neutral, 2));
+        let new: RawSettings = serde_json::from_str(&serde_json::to_string(&RawSettings::default()).unwrap()).unwrap();
+        assert_eq!(new.look, RawLook::Photographic);
+    }
 
     #[test]
     fn effect_parameters_animate() {

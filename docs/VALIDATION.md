@@ -98,7 +98,13 @@ JPEG difference is between JPEG decoders. Facet's decode is closer to
 libjpeg (PSNR 46.3 dB) than either is to Apple's (44.5 and 44.1 dB).
 
 Camera RAW: 16 of 18 files develop and export. A 45 MP file takes 1.5 to
-2.5 s to JPEG with a grade.
+2.5 s to JPEG with a grade. These are the 15 files macOS can also render
+(the iPhone file is left out, because `sips` ignores its orientation):
+
+| RAW look | Mean ΔE vs macOS | Mean ΔL\* | Chroma vs macOS |
+|---|---|---|---|
+| Neutral (scene linear) | 13.3 | −11.4 | 0.60× |
+| Photographic (default for new clips) | 8.8 | −1.4 | 0.63× |
 
 ### Expected failures
 
@@ -122,11 +128,22 @@ Camera RAW: 16 of 18 files develop and export. A 45 MP file takes 1.5 to
 - **GoPro GPR** gave a cryptic FFmpeg error. It is now recognised as RAW,
   with a clear message.
 
+- **RAW opened about a stop darker** than in photo editors. Cameras put
+  mid grey about three stops below sensor white, to keep headroom for
+  highlights, and Facet showed that as it was. New clips now open with the
+  **Photographic** look:
+  - it lifts shadows and mid tones by about a stop;
+  - it rolls highlights into white instead of clipping them;
+  - white balance applies before the curve, so neutrals stay neutral;
+  - it includes the DNG baseline.
+
+  **Neutral** keeps the scene linear rendering. Clips saved before the
+  option existed stay Neutral, so their grades don't change.
+
 ## Open questions
 
-- **Default RAW brightness.** With no grade, Facet renders RAW files 8 to
-  18 L\* darker than macOS: about one stop. Lightroom and Photos add a
-  per-camera exposure offset and a brightening tone curve. Facet adds
-  neither, and maps scene mid grey lower through its display transform.
-  Whether to match those apps by default is a decision about the look,
-  for colourists to make.
+- **Saturation.** Facet's Photographic look keeps the camera's measured
+  colour, about 0.6 times the chroma of Apple's rendering, which adds
+  punch as part of its look. A saturation boost in the default look is a
+  question for colourists. Until then, the photo tools' vibrance control
+  covers it.

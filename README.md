@@ -66,6 +66,9 @@ both.
 ### Media
 
 - Video through FFmpeg. Export to ProRes 422 HQ, H.264 or H.265.
+- Camera RAW opens with a Photographic look: about a stop brighter, with
+  highlights rolled off, as in photo editors. Neutral (scene linear) is
+  one click away.
 - Stills: JPEG, PNG, TIFF, WebP, EXR, HEIC and camera RAW (LibRaw). ICC
   profiles and EXIF, IPTC and XMP metadata are kept on export.
 - A media browser with ratings, proxies, an export queue and naming

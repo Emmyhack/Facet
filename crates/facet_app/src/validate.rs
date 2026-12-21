@@ -22,7 +22,8 @@
 //! second graded export (to H.264 or JPEG) gives the speed with a real grade.
 //! `FACET_VALIDATE_REPORT` names a Markdown file to write the table to, and
 //! `FACET_VALIDATE_FRAMES` the frames exported per clip (default 24).
-//! `FACET_VALIDATE_KEEP=1` keeps the exports for a closer look.
+//! `FACET_VALIDATE_KEEP=1` keeps the exports for a closer look, and
+//! `FACET_VALIDATE_RAW_LOOK=neutral` develops RAW with the neutral look.
 
 use crate::export::{self, ExportRequest, ExportTarget};
 use facet_colour::metrics::{delta_e_2000, srgb_display_to_lab};
@@ -221,9 +222,17 @@ fn validate_file(ctx: &Arc<GpuContext>, path: &Path, tmp: &Path) -> Row {
     row
 }
 
+/// The RAW look new clips get, or FACET_VALIDATE_RAW_LOOK=neutral.
+fn raw_look() -> facet_colour::raw::RawLook {
+    match std::env::var("FACET_VALIDATE_RAW_LOOK").as_deref() {
+        Ok("neutral") => facet_colour::raw::RawLook::Neutral,
+        _ => facet_project::RawSettings::default().look,
+    }
+}
+
 fn validate_still(ctx: &Arc<GpuContext>, path: &Path, tmp: &Path, guess: InputTransform, s: &facet_image::StillInfo, row: &mut Row) -> Result<(), String> {
     let input = match &s.raw {
-        Some(raw) => raw.colour.input_stage(&facet_colour::raw::WhiteBalance::AsShot),
+        Some(raw) => raw.colour.input_stage(&facet_colour::raw::WhiteBalance::AsShot, raw_look()),
         None => guess.prepare_with(s.icc_input.as_ref()),
     };
     let png = facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: true }, ..Default::default() };

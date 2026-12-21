@@ -18,6 +18,10 @@ separately.
   through import and export against ffmpeg and macOS references, scripts
   for the sample media, and the results in `docs/VALIDATION.md`.
 - DNG BaselineExposure is applied (phone DNGs depend on it).
+- A Photographic RAW look, the default for new clips: RAW files open about
+  a stop brighter, with highlights rolled off into white, as in photo
+  editors. Neutral (scene linear) is a click away in the RAW panel, and
+  clips in existing projects keep it.
 - GoPro GPR files are recognised, with a clear message when LibRaw cannot
   decode them.
 

@@ -3766,7 +3766,7 @@ fn key_uses_smart<A, B, C, D>(key: &Option<(A, Grade, B, C, D)>) -> bool {
 pub fn input_stage_for(project: &Project, clip: &facet_project::Clip, still: Option<&StillInfo>) -> InputStage {
     // Shared with facet_render, so hosts (Prism) resolve clips the same way.
     match still.and_then(|s| s.raw.as_ref()) {
-        Some(raw) if project.ocio_input(clip).is_none() => raw.colour.input_stage(&clip.raw.white_balance),
+        Some(raw) if project.ocio_input(clip).is_none() => raw.colour.input_stage(&clip.raw.white_balance, clip.raw.look),
         _ => facet_render::input_stage(project, clip, still.and_then(|s| s.icc_input.as_ref())),
     }
 }
@@ -3805,6 +3805,16 @@ fn raw_ui(ui: &mut egui::Ui, raw: &facet_image::raw::RawDetails, s: &mut facet_p
     } else if *wb == WhiteBalance::AsShot {
         ui.label(egui::RichText::new(format!("As shot: about {:.0} K", raw.colour.as_shot_kelvin())).small().weak());
     }
+    egui::ComboBox::from_label("Look")
+        .width(120.0)
+        .selected_text(s.look.label())
+        .show_ui(ui, |ui| {
+            for l in facet_colour::raw::RawLook::ALL {
+                ui.selectable_value(&mut s.look, l, l.label());
+            }
+        })
+        .response
+        .on_hover_text("Photographic opens RAW as photo editors do: brighter, with highlights rolled off. Neutral keeps the sensor's scene linear values.");
     let before = s.highlights;
     let name = |h: u8| match h {
         0 => "Clip".to_string(),
