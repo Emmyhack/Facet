@@ -83,6 +83,7 @@ fn request(source: &Path, output: PathBuf, input: facet_colour::InputStage, grad
         resize: Default::default(),
         smart: None,
         effects: Vec::new(),
+        follow_subject: false,
     }
 }
 

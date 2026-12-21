@@ -2,6 +2,7 @@
 
 use facet_colour::{InputStage, OutputTransform, Pipeline};
 use facet_core::lut::Lut;
+use facet_core::matte::SmartKind;
 use facet_core::Grade;
 use facet_gpu::{GpuContext, GradeEngine, Program, ViewOptions};
 use facet_io::decode::VideoDecoder;
@@ -63,6 +64,9 @@ pub struct ExportRequest {
     /// The clip's OpenFX effects, run on each frame before the grade or
     /// on its graded output (`after`).
     pub effects: Vec<facet_project::EffectSpec>,
+    /// A crop to an aspect ratio (Resize::Fill) centres on the faces or the
+    /// subject the smart mask models find, instead of the picture's centre.
+    pub follow_subject: bool,
 }
 
 pub enum ExportTarget {
@@ -152,7 +156,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             // Full resolution, rgba32float, the same GPU program as the viewer.
             let still = facet_image::load_with(&req.source, &req.raw).map_err(|x| x.to_string())?;
             let (w, h) = engine.output_size(still.frame.width, still.frame.height);
-            bind_mattes(engine, &req, &still.frame);
+            let focus = bind_mattes(engine, &req, &still.frame, wants_focus(&req, w, h)).unwrap_or([0.5, 0.5]);
             let mut effects = crate::effects::Effects::default();
             let fx = with_effects(&mut effects, &req, &still.frame, 0)?;
             let src = engine.upload(fx.as_ref().unwrap_or(&still.frame), None);
@@ -165,7 +169,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
             if let Some(after) = effects.apply_after(0, &req.effects, &rgba, w, h, 0.0) {
                 rgba = after?;
             }
-            let (rgba, nw, nh) = req.resize.apply(rgba, w, h);
+            let (rgba, nw, nh) = req.resize.apply_at(rgba, w, h, focus);
             let warnings = facet_image::save(&req.output, &rgba, nw, nh, req.transform, &info.metadata, opts).map_err(|x| x.to_string())?;
             done.store(base + 1, Ordering::Relaxed);
             return Ok(warnings);
@@ -250,6 +254,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
         });
         let mut source = None;
         let mut index = 0u64;
+        let mut focus = [0.5f32, 0.5];
         let mut effects = crate::effects::Effects::default();
         let rendered = (|| -> Result<(), String> {
             for frame in frames_rx.iter() {
@@ -261,7 +266,10 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
                     let cpu = Pipeline::with_input(req.input.clone(), &req.grade.at(index), req.transform);
                     engine.set_program(Program::new(&cpu.input, &cpu.grade, &cpu.output));
                 }
-                bind_mattes(engine, &req, &frame);
+                // A video's crop is placed once, from its first frame.
+                if let Some(f) = bind_mattes(engine, &req, &frame, index == 0 && wants_focus(&req, full_w, full_h)) {
+                    focus = f;
+                }
                 let fx = with_effects(&mut effects, &req, &frame, index)?;
                 let src = engine.upload(fx.as_ref().unwrap_or(&frame), source.take());
                 engine.render(&src, &ViewOptions { frame: index as u32, ..Default::default() });
@@ -282,7 +290,7 @@ fn run_on(engine: &mut GradeEngine, req: ExportRequest, done: &AtomicU64, base: 
                     rgba = after?;
                 }
                 if req.resize != facet_image::Resize::None {
-                    rgba = req.resize.apply(rgba, full_w, full_h).0;
+                    rgba = req.resize.apply_at(rgba, full_w, full_h, focus).0;
                 }
                 if settings.width != out_w || settings.height != out_h {
                     rgba = crop(&rgba, out_w as usize, settings.width as usize, settings.height as usize);
@@ -311,12 +319,52 @@ fn with_effects(fx: &mut crate::effects::Effects, req: &ExportRequest, frame: &f
 }
 
 /// The frame's smart mask mattes, when the grade uses them.
-fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame) {
+/// Bind the frame's smart mask mattes when the grade uses them, and with
+/// `focus`, find where its faces or subject are (None: not found, or no models).
+fn bind_mattes(engine: &mut GradeEngine, req: &ExportRequest, frame: &facet_core::frame::Frame, focus: bool) -> Option<[f32; 2]> {
+    let grade = req.grade.uses_smart();
+    let mut needs = if grade { req.grade.smart_needs() } else { [false; facet_core::matte::LAYERS] };
+    if focus {
+        needs[SmartKind::Subject.layer() as usize] = true;
+        needs[SmartKind::Face.layer() as usize] = true;
+    }
     let mattes = match &req.smart {
-        Some(models) if req.grade.uses_smart() => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref(), req.grade.smart_needs()).ok(),
+        Some(models) if needs.iter().any(|n| *n) => crate::smart::compute(models, frame, &req.input, req.geometry.as_ref(), needs).ok(),
         _ => None,
     };
-    engine.set_mattes(mattes.as_ref());
+    engine.set_mattes(mattes.as_ref().filter(|_| grade));
+    mattes.as_ref().filter(|_| focus).and_then(subject_focus)
+}
+
+/// Whether the export crops to an aspect ratio that could follow the subject.
+fn wants_focus(req: &ExportRequest, w: u32, h: u32) -> bool {
+    req.follow_subject && req.smart.is_some() && req.resize.crop(w, h) != (0, 0, w, h)
+}
+
+/// Where the picture's faces are, else its subject: the matte's centre of
+/// mass (0..1 of width and height). None when neither covers enough of it.
+pub(crate) fn subject_focus(m: &facet_core::matte::Mattes) -> Option<[f32; 2]> {
+    let (w, h) = (m.width as usize, m.height as usize);
+    let plane = w * h;
+    for kind in [SmartKind::Face, SmartKind::Subject] {
+        let layer = kind.layer() as usize;
+        if !m.present[layer] || plane == 0 {
+            continue;
+        }
+        let data = &m.data[layer * plane..(layer + 1) * plane];
+        let (mut mass, mut sx, mut sy) = (0f64, 0f64, 0f64);
+        for (i, v) in data.iter().enumerate() {
+            let v = v.clamp(0.0, 1.0) as f64;
+            mass += v;
+            sx += v * ((i % w) as f64 + 0.5);
+            sy += v * ((i / w) as f64 + 0.5);
+        }
+        // Ignore stray specks: at least 0.2% of the picture.
+        if mass > 0.002 * plane as f64 {
+            return Some([(sx / mass / w as f64) as f32, (sy / mass / h as f64) as f32]);
+        }
+    }
+    None
 }
 
 /// A graded frame on its way to the encoder.
@@ -446,6 +494,7 @@ mod tests {
             resize: Default::default(),
             smart: None,
             effects: Vec::new(),
+            follow_subject: false,
         };
         let warnings = run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         assert!(warnings.is_empty());
@@ -465,6 +514,7 @@ mod tests {
             resize: Default::default(),
             smart: None,
             effects: Vec::new(),
+            follow_subject: false,
         };
         run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let t = image::open(&turned).unwrap().into_rgb8();
@@ -529,6 +579,85 @@ mod tests {
     }
 
     #[test]
+    fn fill_crops_follow_the_subject() {
+        let Ok(ctx) = GpuContext::headless() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let rt = match facet_ml::Runtime::shared() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("no ONNX Runtime ({e}): skipped");
+                return;
+            }
+        };
+        let dir = std::env::temp_dir().join(format!("facet_follow_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The test model's subject is anything red: a red square at x = 15%.
+        facet_ml::testutil::install_test_model(&dir, "subject", 64, [10.0, 0.0, -10.0], 0.0).unwrap();
+        let models: crate::smart::Models = Arc::new(Mutex::new(facet_ml::SmartModels::load(rt, std::slice::from_ref(&dir))));
+        let src = dir.join("wide.png");
+        let (w, h) = (640u32, 360u32);
+        image::RgbImage::from_fn(w, h, |x, y| if (60..130).contains(&x) && (150..220).contains(&y) { image::Rgb([230, 40, 30]) } else { image::Rgb([30, 60, 200]) }).save(&src).unwrap();
+        let export = |name: &str, follow: bool| {
+            let out = dir.join(name);
+            let req = ExportRequest {
+                source: src.clone(),
+                output: out.clone(),
+                input: facet_colour::InputTransform::Srgb.prepare(),
+                grade: Grade::default(),
+                transform: OutputTransform::Srgb,
+                target: ExportTarget::Still(facet_image::ExportOptions { format: facet_image::StillFormat::Png { sixteen_bit: false }, ..Default::default() }),
+                frame_count: 1,
+                geometry: None,
+                raw: Default::default(),
+                resize: facet_image::Resize::Fill { width: 180, height: 320 },
+                smart: Some(models.clone()),
+                effects: Vec::new(),
+                follow_subject: follow,
+            };
+            run(ctx.clone(), req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
+            image::open(&out).unwrap().into_rgb8()
+        };
+        // The 202 px wide crop centres on the square (x 95): it starts at 0.
+        let followed = export("followed.png", true);
+        assert_eq!(followed.dimensions(), (180, 320));
+        let red = |img: &image::RgbImage| img.pixels().filter(|p| p.0[0] > 150 && p.0[2] < 100).count();
+        assert!(red(&followed) > 3000, "the subject is in the crop: {}", red(&followed));
+        // Centred, the crop (x 219..421) misses it.
+        let centred = export("centred.png", false);
+        assert_eq!(red(&centred), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn subject_focus_prefers_faces() {
+        let (w, h) = (100u32, 50u32);
+        let mut m = facet_core::matte::Mattes::new(w, h);
+        let plane = (w * h) as usize;
+        // A subject on the right, a face on the left.
+        for y in 10..40 {
+            for x in 60..90 {
+                m.data[(y * w + x) as usize] = 1.0;
+            }
+            for x in 10..20 {
+                m.data[plane + (y * w + x) as usize] = 1.0;
+            }
+        }
+        m.present = [true, false, false];
+        let f = subject_focus(&m).unwrap();
+        assert!((f[0] - 0.75).abs() < 1e-3 && (f[1] - 0.5).abs() < 1e-3, "{f:?}");
+        m.present = [true, true, false];
+        let f = subject_focus(&m).unwrap();
+        assert!((f[0] - 0.15).abs() < 1e-3, "{f:?}");
+        // Specks are not a subject.
+        let mut speck = facet_core::matte::Mattes::new(w, h);
+        speck.data[0] = 1.0;
+        speck.present = [true, true, false];
+        assert_eq!(subject_focus(&speck), None);
+    }
+
+    #[test]
     fn video_fills_a_vertical_frame() {
         let Ok(ctx) = GpuContext::headless() else {
             eprintln!("no GPU: skipped");
@@ -560,6 +689,7 @@ mod tests {
             resize: facet_image::Resize::Fill { width: 180, height: 320 },
             smart: None,
             effects: Vec::new(),
+            follow_subject: false,
         };
         run(ctx, req, &AtomicU64::new(0), &AtomicBool::new(false)).unwrap();
         let mut dec = VideoDecoder::open(&out).unwrap();
@@ -601,6 +731,7 @@ mod tests {
             resize,
             smart: None,
             effects: Vec::new(),
+            follow_subject: false,
         };
         let reqs = vec![
             req(src.clone(), "a.jpg", facet_image::Resize::LongEdge(100)),
@@ -695,6 +826,7 @@ mod tests {
                 resize: Default::default(),
                 smart: None,
                 effects: Vec::new(),
+                follow_subject: false,
             })
             .collect();
         let start = std::time::Instant::now();

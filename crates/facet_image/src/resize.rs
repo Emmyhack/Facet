@@ -24,11 +24,21 @@ pub enum Resize {
 impl Resize {
     /// The part of a `w` x `h` image that is kept: x, y, width, height.
     pub fn crop(self, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        self.crop_at(w, h, [0.5, 0.5])
+    }
+
+    /// [`Resize::crop`] centred as near `focus` (0..1 of the width and
+    /// height) as the picture allows.
+    pub fn crop_at(self, w: u32, h: u32, focus: [f32; 2]) -> (u32, u32, u32, u32) {
         let Resize::Fill { width, height } = self else { return (0, 0, w, h) };
         let (tw, th) = (width.max(1) as u64, height.max(1) as u64);
-        // The largest tw:th rectangle inside w x h, centred.
+        // The largest tw:th rectangle inside w x h.
         let (cw, ch) = if w as u64 * th > h as u64 * tw { (((h as u64 * tw) / th).max(1) as u32, h) } else { (w, ((w as u64 * th) / tw).max(1) as u32) };
-        ((w - cw) / 2, (h - ch) / 2, cw, ch)
+        let place = |size: u32, crop: u32, f: f32| {
+            let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.5 };
+            ((f as f64 * size as f64 - crop as f64 / 2.0).floor().max(0.0) as u32).min(size - crop)
+        };
+        (place(w, cw, focus[0]), place(h, ch, focus[1]), cw, ch)
     }
 
     /// Output size for a `w` x `h` image.
@@ -53,7 +63,12 @@ impl Resize {
 
     /// `rgba` (`w` x `h`) cropped and scaled as this asks: (pixels, width, height).
     pub fn apply(self, rgba: Vec<f32>, w: u32, h: u32) -> (Vec<f32>, u32, u32) {
-        let (x, y, cw, ch) = self.crop(w, h);
+        self.apply_at(rgba, w, h, [0.5, 0.5])
+    }
+
+    /// [`Resize::apply`] with the crop placed by [`Resize::crop_at`].
+    pub fn apply_at(self, rgba: Vec<f32>, w: u32, h: u32, focus: [f32; 2]) -> (Vec<f32>, u32, u32) {
+        let (x, y, cw, ch) = self.crop_at(w, h, focus);
         let cropped = if (cw, ch) == (w, h) {
             rgba
         } else {
@@ -156,6 +171,12 @@ mod tests {
         let reel = Resize::Fill { width: 1080, height: 1920 };
         assert_eq!(reel.crop(3840, 2160), (1312, 0, 1215, 2160));
         assert_eq!(reel.size(3840, 2160), (1080, 1920));
+        // A focus moves the crop, as far as the picture allows.
+        assert_eq!(fill.crop_at(6000, 4000, [0.2, 0.5]), (0, 0, 3200, 4000));
+        assert_eq!(fill.crop_at(6000, 4000, [0.6, 0.5]), (2000, 0, 3200, 4000));
+        assert_eq!(fill.crop_at(6000, 4000, [1.0, 0.0]), (2800, 0, 3200, 4000));
+        assert_eq!(fill.crop_at(6000, 4000, [f32::NAN, 0.5]), fill.crop(6000, 4000));
+        assert_eq!(Resize::Fill { width: 1000, height: 500 }.crop_at(4000, 4000, [0.5, 0.4]), (0, 600, 4000, 2000));
         // Too small: the crop at its own size, never upscaled.
         assert_eq!(reel.size(1920, 1080), (607, 1080));
         // The pixels: a column ramp keeps the centre's values.

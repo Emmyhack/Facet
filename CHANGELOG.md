@@ -9,6 +9,13 @@ separately.
 
 ## [Unreleased]
 
+### Added
+
+- Aspect ratio crops in batch export (the 4:5 and 9:16 delivery presets,
+  "Exact size") centre on faces, else the subject, when the smart mask
+  models are installed. A clip's crop is placed from its first frame.
+  "Crop around faces or the subject" turns it off.
+
 ## [0.6.0] - 2026-12-21
 
 For photographers who also shoot video: RAW files open looking like a

@@ -229,6 +229,8 @@ struct BatchDialog {
     /// Output transforms for photos and video (None: the project's).
     still_transform: Option<OutputTransform>,
     video_transform: Option<OutputTransform>,
+    /// Aspect ratio crops centre on faces or the subject.
+    follow_subject: bool,
 }
 
 impl Default for BatchDialog {
@@ -244,6 +246,7 @@ impl Default for BatchDialog {
             delivery: None,
             still_transform: None,
             video_transform: None,
+            follow_subject: true,
         }
     }
 }
@@ -589,6 +592,10 @@ impl FacetApp {
         let preview = clips.first().map(|c| self.batch_name(c, 0));
         let project_output = self.project.output_transform;
         let ocio = self.project.ocio.is_some();
+        let smart_ready = self.smart.models().is_some_and(|m| {
+            let m = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.available(facet_core::matte::SmartKind::Subject) || m.available(facet_core::matte::SmartKind::Face)
+        });
         egui::Window::new("Batch export").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
             let b = &mut self.batch;
             ui.label(format!("{} photo(s), {} video clip(s), each with its own grade.", stills, videos));
@@ -691,6 +698,18 @@ impl FacetApp {
                 b.resize = resize;
                 b.delivery = None;
             }
+            if let Resize::Fill { .. } = b.resize {
+                let models = smart_ready;
+                ui.add_enabled_ui(models, |ui| ui.checkbox(&mut b.follow_subject, "Crop around faces or the subject"));
+                let note = if !models {
+                    "Crops are centred: subject following needs the smart mask models."
+                } else if b.follow_subject {
+                    "Each photo's crop centres on its faces, else its subject; a clip's, on its first frame's. Centred when neither is found."
+                } else {
+                    "Crops are centred."
+                };
+                ui.label(egui::RichText::new(note).small().weak());
+            }
             ui.label(egui::RichText::new("Never upscales.").small().weak());
             ui.separator();
             go = ui.add_enabled(b.folder.is_some() && !clips.is_empty(), egui::Button::new("Add to render queue")).clicked();
@@ -751,6 +770,7 @@ impl FacetApp {
                 resize: self.batch.resize,
                 smart: self.smart.models(),
                 effects: clip.effects.clone(),
+                follow_subject: self.batch.follow_subject,
             });
         }
         let n = reqs.len();
@@ -1883,6 +1903,7 @@ impl FacetApp {
             resize: Default::default(),
             smart: self.smart.models(),
             effects: clip.effects.clone(),
+            follow_subject: false,
         };
         if self.queue.writes(&req.output) {
             self.status = format!("{} is already in the render queue", req.output.display());
