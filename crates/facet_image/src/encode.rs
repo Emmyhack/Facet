@@ -126,7 +126,6 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
                     let mut d = head.to_vec();
                     d.extend_from_slice(body);
                     if d.len() > 65533 {
-                        // TODO(v0.2): ExtendedXMP for XMP packets over 64 KB.
                         warnings.push(format!("{what} is larger than a JPEG segment and was not written"));
                         return Ok(());
                     }
@@ -136,7 +135,16 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
                     segment(1, b"Exif\0\0", x, "EXIF")?;
                 }
                 if let Some(x) = &meta.xmp {
-                    segment(1, b"http://ns.adobe.com/xap/1.0/\0", x, "XMP")?;
+                    // Over one segment: StandardXMP plus ExtendedXMP segments.
+                    match (x.len() > crate::extended_xmp::MAX_STANDARD).then(|| crate::extended_xmp::split(x)) {
+                        Some(Some(split)) => {
+                            segment(1, crate::extended_xmp::STANDARD_SIGNATURE, &split.standard, "XMP")?;
+                            for s in &split.segments {
+                                segment(1, &[], s, "Extended XMP")?;
+                            }
+                        }
+                        _ => segment(1, crate::extended_xmp::STANDARD_SIGNATURE, x, "XMP")?,
+                    }
                 }
                 if let Some(x) = &meta.iptc {
                     segment(13, b"Photoshop 3.0\0", &irb_from_iptc(x), "IPTC")?;
@@ -174,11 +182,7 @@ pub fn save(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTr
             }
             StillFormat::Tiff16 => write_tiff16(&tmp, rgba, width, height, &icc, &meta)?,
             StillFormat::Exr => {
-                if !meta.is_empty() {
-                    // TODO(v0.2): carry EXIF/XMP as EXR string attributes.
-                    warnings.push("EXR export does not carry EXIF, IPTC or XMP yet".into());
-                }
-                write_exr(&tmp, rgba, width, height, output)?;
+                write_exr(&tmp, rgba, width, height, output, &meta)?;
             }
             StillFormat::Heic { quality } => {
                 if meta.iptc.is_some() {
@@ -246,7 +250,7 @@ fn write_tiff16(path: &Path, rgba: &[f32], width: u32, height: u32, icc: &[u8], 
     Ok(())
 }
 
-fn write_exr(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTransform) -> Result<(), ImageError> {
+fn write_exr(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputTransform, meta: &Metadata) -> Result<(), ImageError> {
     use exr::prelude::*;
     // EXR is linear by convention: undo the display curve, keep the grade and
     // the output primaries (recorded in the chromaticities attribute).
@@ -256,7 +260,9 @@ fn write_exr(path: &Path, rgba: &[f32], width: u32, height: u32, output: OutputT
         let i = (y * w + x) * 4;
         (curve.decode(rgba[i]), curve.decode(rgba[i + 1]), curve.decode(rgba[i + 2]))
     });
-    let layer = Layer::new((w, height as usize), LayerAttributes::default(), Encoding::FAST_LOSSLESS, channels);
+    let mut attributes = LayerAttributes::default();
+    crate::metadata::to_exr(meta, &mut attributes);
+    let layer = Layer::new((w, height as usize), attributes, Encoding::FAST_LOSSLESS, channels);
     let mut img = Image::from_layer(layer);
     let c = output.gamut();
     let v = |p: (f64, f64)| Vec2(p.0 as f32, p.1 as f32);

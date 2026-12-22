@@ -71,6 +71,16 @@ fn decode_image(path: &Path, format: Format, pixels: bool) -> Result<(StillInfo,
             _ => metadata::iptc_from_irb(&raw),
         }),
     };
+    if format == Format::Jpeg && meta.xmp.as_deref().is_some_and(|x| x.windows(14).any(|w| w == b"HasExtendedXMP")) {
+        let file = std::fs::read(path)?;
+        meta.xmp = meta.xmp.map(|x| crate::extended_xmp::merge(&file, &x).unwrap_or(x));
+    }
+    if format == Format::Exr {
+        let m = metadata::from_exr(path);
+        meta.exif = meta.exif.or(m.exif);
+        meta.iptc = meta.iptc.or(m.iptc);
+        meta.xmp = meta.xmp.or(m.xmp);
+    }
     if format == Format::Tiff {
         let t = metadata::from_tiff(&std::fs::read(path)?);
         meta.exif = meta.exif.or(t.exif);

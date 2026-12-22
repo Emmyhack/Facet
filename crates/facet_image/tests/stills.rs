@@ -151,7 +151,9 @@ fn strip_location_on_export() {
     let still = facet_image::load(&src).unwrap();
     assert!(still.info.metadata.has_location());
     let graded = render(&still, &Grade::default(), OutputTransform::Srgb);
-    for format in [StillFormat::Jpeg { quality: 90 }, StillFormat::Png { sixteen_bit: false }, StillFormat::Tiff16, StillFormat::Webp { quality: 80 }, StillFormat::Heic { quality: 80 }] {
+    for format in
+        [StillFormat::Jpeg { quality: 90 }, StillFormat::Png { sixteen_bit: false }, StillFormat::Tiff16, StillFormat::Webp { quality: 80 }, StillFormat::Heic { quality: 80 }, StillFormat::Exr]
+    {
         let out = d.join(format!("stripped.{}", format.extension()));
         let opts = ExportOptions { format, keep_metadata: true, strip_location: true };
         facet_image::save(&out, &graded, w, h, OutputTransform::Srgb, &still.info.metadata, &opts).unwrap();
@@ -169,6 +171,52 @@ fn strip_location_on_export() {
     let out = d.join("none.jpg");
     facet_image::save(&out, &graded, w, h, OutputTransform::Srgb, &still.info.metadata, &ExportOptions { keep_metadata: false, ..Default::default() }).unwrap();
     assert!(facet_image::probe(&out).unwrap().metadata.is_empty());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A Lightroom style XMP packet with an edit history: `entries` of about 200 bytes.
+fn large_xmp(entries: usize) -> Vec<u8> {
+    let mut x = String::from(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/" xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmp:Rating="4" photoshop:City="Lagos"><xmpMM:History><rdf:Seq>"#,
+    );
+    for i in 0..entries {
+        x.push_str(&format!(r#"<rdf:li stEvt:action="saved" stEvt:instanceID="xmp.iid:{i:032}" stEvt:when="2026-12-01T10:00:00" stEvt:softwareAgent="Adobe Photoshop Lightroom Classic 14.0"/>"#));
+    }
+    x.push_str("</rdf:Seq></xmpMM:History></rdf:Description></rdf:RDF></x:xmpmeta>");
+    x.into_bytes()
+}
+
+#[test]
+fn xmp_over_one_jpeg_segment() {
+    let d = dir("extended_xmp");
+    let (w, h, rgb) = photo();
+    let src = d.join("source.jpg");
+    write_source_jpeg(&src, w, h, &rgb, &source_meta(1));
+    let mut still = facet_image::load(&src).unwrap();
+    still.info.metadata.xmp = Some(large_xmp(1500)); // ~250 KB: five segments
+    let graded = render(&still, &Grade::default(), OutputTransform::Srgb);
+    let history = |x: &[u8]| String::from_utf8_lossy(x).matches("stEvt:action=").count();
+    // Exported twice: the second export starts from the merged packet.
+    let mut meta = still.info.metadata.clone();
+    for pass in 0..2 {
+        let out = d.join(format!("pass{pass}.jpg"));
+        let warnings = facet_image::save(&out, &graded, w, h, OutputTransform::Srgb, &meta, &ExportOptions::default()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let back = facet_image::probe(&out).unwrap();
+        let xmp = back.metadata.xmp.clone().unwrap();
+        assert_eq!(history(&xmp), 1500, "pass {pass}");
+        let text = String::from_utf8_lossy(&xmp);
+        assert!(text.contains(r#"xmp:Rating="4""#) && !text.contains("HasExtendedXMP"), "pass {pass}");
+        // Pixels decode as before.
+        assert_eq!(decode_rgb8(&out).len(), (w * h * 3) as usize);
+        meta = back.metadata;
+    }
+    // Location stripping reaches the extension too.
+    let out = d.join("stripped.jpg");
+    facet_image::save(&out, &graded, w, h, OutputTransform::Srgb, &still.info.metadata, &ExportOptions { strip_location: true, ..Default::default() }).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(!bytes.windows(5).any(|w| w == b"Lagos"));
+    assert_eq!(history(&facet_image::probe(&out).unwrap().metadata.xmp.unwrap()), 1500);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -249,9 +297,17 @@ fn every_format_writes_and_reads_back() {
     assert!(x.get_field(Tag::FNumber, In::PRIMARY).is_some());
     // EXR: linear light, Rec.709 primaries.
     let exr = d.join("out.exr");
-    facet_image::save(&exr, &graded, w, h, OutputTransform::Srgb, &still.info.metadata, &ExportOptions { format: StillFormat::Exr, ..Default::default() }).unwrap();
+    let warnings = facet_image::save(&exr, &graded, w, h, OutputTransform::Srgb, &still.info.metadata, &ExportOptions { format: StillFormat::Exr, ..Default::default() }).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let back = facet_image::load(&exr).unwrap();
     assert!(back.info.float);
+    // EXR carries all three blocks, and the standard attributes other readers show.
+    assert_eq!(back.info.metadata.exif.as_deref(), Some(m.exif.as_slice()), "EXR EXIF");
+    assert_eq!(back.info.metadata.xmp.as_deref(), Some(m.xmp.as_slice()), "EXR XMP");
+    assert_eq!(back.info.metadata.iptc.as_deref(), Some(m.iptc.as_slice()), "EXR IPTC");
+    let header = &exr::meta::MetaData::read_from_file(&exr, true).unwrap().headers[0].own_attributes;
+    assert_eq!(header.capture_date.as_ref().map(|t| t.to_string()).as_deref(), Some("2026:03:04 05:06:07"));
+    assert_eq!(header.aperture, Some(2.8));
     for (x, y) in [(10, 10), (200, 100), (383, 255)] {
         let s = back.frame.signal_at(x, y);
         let i = ((y * w + x) * 4) as usize;

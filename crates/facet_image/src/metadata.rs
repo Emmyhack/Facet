@@ -52,6 +52,93 @@ impl Metadata {
     }
 }
 
+// ---- EXR ----------------------------------------------------------------------
+
+/// EXR header attributes holding the blocks. OpenEXR defines no EXIF, IPTC
+/// or XMP attribute: the XMP packet is a string named `xmp` (as darktable
+/// writes it), EXIF and IPTC are opaque `blob` attributes.
+const EXR_XMP: &[u8] = b"xmp";
+const EXR_EXIF: &[u8] = b"exif";
+const EXR_IPTC: &[u8] = b"iptc";
+const EXR_BLOB: &[u8] = b"blob";
+
+/// Write the blocks to EXR header attributes, and fill the standard OpenEXR
+/// attributes that have an EXIF source (capDate, utcOffset, owner,
+/// comments, expTime, aperture, isoSpeed), which other EXR readers show.
+/// Location attributes are left to the EXIF block, so stripping a location
+/// strips it everywhere.
+pub fn to_exr(meta: &Metadata, attrs: &mut exr::meta::header::LayerAttributes) {
+    use exr::meta::attribute::{AttributeValue, Text};
+    let text = |b: &[u8]| Text::from_slice_unchecked(b);
+    if let Some(x) = &meta.xmp {
+        attrs.other.insert(text(EXR_XMP), AttributeValue::Text(text(x)));
+    }
+    for (name, block) in [(EXR_EXIF, &meta.exif), (EXR_IPTC, &meta.iptc)] {
+        if let Some(b) = block {
+            attrs.other.insert(text(name), AttributeValue::Custom { kind: text(EXR_BLOB), bytes: b.as_slice().into() });
+        }
+    }
+    let Some(x) = meta.exif.as_ref().and_then(|e| exif::Reader::new().read_raw(e.clone()).ok()) else { return };
+    let field = |t: Tag| x.get_field(t, In::PRIMARY).or_else(|| x.fields().find(|f| f.tag == t)).map(|f| &f.value);
+    let ascii = |t: Tag| match field(t)? {
+        Value::Ascii(v) => {
+            let s: Vec<u8> = v.first()?.iter().copied().take_while(|b| *b != 0).collect();
+            let s = s.trim_ascii();
+            (!s.is_empty()).then(|| s.to_vec())
+        }
+        _ => None,
+    };
+    let number = |t: Tag| match field(t)? {
+        Value::Rational(v) => v.first().filter(|r| r.denom != 0).map(|r| r.to_f64() as f32),
+        Value::Short(v) => v.first().map(|n| f32::from(*n)),
+        Value::Long(v) => v.first().map(|n| *n as f32),
+        _ => None,
+    };
+    // EXIF and OpenEXR share the "YYYY:MM:DD hh:mm:ss" date format.
+    if let Some(d) = ascii(Tag::DateTimeOriginal).or_else(|| ascii(Tag::DateTime)).filter(|d| DateTime::parse_exif(&String::from_utf8_lossy(d)).is_some()) {
+        attrs.capture_date = Some(text(&d));
+        // utcOffset: seconds to add to capDate for UTC, the negated zone offset.
+        if let Some(zone) = ascii(Tag::OffsetTimeOriginal).and_then(|z| parse_utc_offset(&String::from_utf8_lossy(&z))) {
+            attrs.utc_offset = Some(-zone);
+        }
+    }
+    attrs.owner = ascii(Tag::Copyright).or_else(|| ascii(Tag::Artist)).map(|o| text(&o));
+    attrs.comments = ascii(Tag::ImageDescription).map(|c| text(&c));
+    attrs.exposure = number(Tag::ExposureTime).filter(|v| *v > 0.0);
+    attrs.aperture = number(Tag::FNumber).filter(|v| *v > 0.0);
+    attrs.iso_speed = number(Tag::PhotographicSensitivity).filter(|v| *v > 0.0);
+}
+
+/// "+01:00" (EXIF OffsetTime) to seconds east of UTC.
+fn parse_utc_offset(s: &str) -> Option<f32> {
+    let s = s.trim_matches(char::from(0)).trim();
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1.0, &s[1..]),
+        b'-' => (-1.0, &s[1..]),
+        _ => return None,
+    };
+    let (h, m) = rest.split_once(':')?;
+    let (h, m): (u8, u8) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 14 && m < 60).then(|| sign * (f32::from(h) * 3600.0 + f32::from(m) * 60.0))
+}
+
+/// The blocks [`to_exr`] wrote, from an EXR file's first header.
+pub fn from_exr(path: &std::path::Path) -> Metadata {
+    use exr::meta::attribute::AttributeValue;
+    let Ok(m) = exr::meta::MetaData::read_from_file(path, false) else { return Metadata::default() };
+    let Some(h) = m.headers.first() else { return Metadata::default() };
+    let get = |name: &[u8]| h.own_attributes.other.iter().chain(&h.shared_attributes.other).find(|(k, _)| k.as_slice() == name).map(|(_, v)| v);
+    let blob = |name: &[u8]| match get(name)? {
+        AttributeValue::Custom { kind, bytes } if kind.as_slice() == EXR_BLOB && !bytes.is_empty() => Some(bytes.to_vec()),
+        _ => None,
+    };
+    let xmp = match get(EXR_XMP) {
+        Some(AttributeValue::Text(t)) if !t.as_slice().is_empty() => Some(t.as_slice().to_vec()),
+        _ => None,
+    };
+    Metadata { exif: blob(EXR_EXIF), iptc: blob(EXR_IPTC), xmp }
+}
+
 // ---- EXIF ---------------------------------------------------------------------
 
 struct Tiff<'a> {
@@ -607,5 +694,29 @@ mod tests {
         let s = strip_xmp_location(x);
         assert!(!s.contains("GPS") && !s.contains("Lagos") && !s.contains("Location"), "{s}");
         assert!(s.contains(r#"xmp:Rating="5""#) && s.contains("<dc:title>Hi</dc:title>"), "{s}");
+    }
+
+    #[test]
+    fn exr_standard_attributes() {
+        let f = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+        let exif = exif_block(&[
+            f(Tag::DateTimeOriginal, Value::Ascii(vec![b"2026:12:01 18:30:00".to_vec()])),
+            f(Tag::OffsetTimeOriginal, Value::Ascii(vec![b"+01:00".to_vec()])),
+            f(Tag::Copyright, Value::Ascii(vec![b"(c) Studio".to_vec()])),
+            f(Tag::ExposureTime, Value::Rational(vec![Rational { num: 1, denom: 250 }])),
+            f(Tag::FNumber, Value::Rational(vec![Rational { num: 56, denom: 10 }])),
+            f(Tag::PhotographicSensitivity, Value::Short(vec![400])),
+        ])
+        .unwrap();
+        let mut a = exr::meta::header::LayerAttributes::default();
+        to_exr(&Metadata { exif: Some(exif), iptc: None, xmp: None }, &mut a);
+        assert_eq!(a.capture_date.unwrap().to_string(), "2026:12:01 18:30:00");
+        // Lagos is UTC+1: 18:30 local is 17:30 UTC, so utcOffset is -3600.
+        assert_eq!(a.utc_offset, Some(-3600.0));
+        assert_eq!(a.owner.unwrap().to_string(), "(c) Studio");
+        assert_eq!((a.exposure, a.aperture, a.iso_speed), (Some(0.004), Some(5.6), Some(400.0)));
+        assert_eq!(parse_utc_offset("-05:30"), Some(-19800.0));
+        assert_eq!(parse_utc_offset("   :  "), None);
+        assert_eq!(parse_utc_offset("+25:00"), None);
     }
 }

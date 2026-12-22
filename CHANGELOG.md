@@ -15,6 +15,13 @@ separately.
   "Exact size") centre on faces, else the subject, when the smart mask
   models are installed. A clip's crop is placed from its first frame.
   "Crop around faces or the subject" turns it off.
+- XMP packets over 64 KB (Lightroom edit histories, for example) are kept
+  in JPEG: they are written and read as ExtendedXMP, so no metadata is
+  lost on import or export. They used to be dropped with a warning.
+- EXR export keeps EXIF, IPTC and XMP, and fills the standard OpenEXR
+  attributes that other readers show: capture date and time zone, owner,
+  comments, exposure time, aperture and ISO. EXR import reads the blocks
+  back.
 
 ### Fixed
 

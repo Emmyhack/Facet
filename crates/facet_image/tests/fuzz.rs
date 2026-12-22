@@ -1,11 +1,11 @@
 //! Malformed metadata for facet_image's own parsers and editors: EXIF
 //! (location stripping, orientation reset, fields), IPTC, raw profile text,
-//! XMP sidecars and ICC profiles (see facet_core::fuzz).
+//! XMP sidecars, JPEG ExtendedXMP and ICC profiles (see facet_core::fuzz).
 
 use exif::{Field, In, Rational, Tag, Value};
 use facet_colour::OutputTransform;
 use facet_core::fuzz::{run, run_text};
-use facet_image::{icc, metadata, sidecar, Metadata};
+use facet_image::{extended_xmp, icc, metadata, sidecar, Metadata};
 
 fn exif_seed(gps: bool) -> Vec<u8> {
     let f = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
@@ -40,6 +40,8 @@ fn exif() {
         m.strip_location();
         let _ = icc::input_from_exif(b);
         let _ = metadata::from_tiff(b);
+        let m = Metadata { exif: Some(b.to_vec()), iptc: None, xmp: None };
+        metadata::to_exr(&m, &mut Default::default());
     });
 }
 
@@ -99,4 +101,31 @@ fn regressions() {
     // A multi-byte character between hex digits.
     assert_eq!(metadata::decode_raw_profile("\niptc\n2\n0é01\n".as_bytes()), None);
     assert_eq!(metadata::decode_raw_profile(b"\niptc\n2\n1c02\n"), Some(vec![0x1c, 0x02]));
+}
+
+#[test]
+fn extended_xmp() {
+    // A packet over one segment, split, then laid out as a JPEG header.
+    let mut x = String::from(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"><xmp:Big>"#,
+    );
+    x.push_str(&"history ".repeat(9000));
+    x.push_str("</xmp:Big></rdf:Description></rdf:RDF></x:xmpmeta>");
+    let split = extended_xmp::split(x.as_bytes()).unwrap();
+    let mut jpeg = vec![0xFF, 0xD8];
+    for payload in std::iter::once([extended_xmp::STANDARD_SIGNATURE, &split.standard].concat()).chain(split.segments.iter().cloned()) {
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&payload);
+    }
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let standard = split.standard.clone();
+    run("extended_xmp_jpeg", &[&jpeg], |b| {
+        let _ = extended_xmp::merge(b, &standard);
+    });
+    let standard = String::from_utf8(split.standard).unwrap();
+    run_text("extended_xmp_packet", &[&standard, &x], |t| {
+        let _ = extended_xmp::merge(&jpeg, t.as_bytes());
+        let _ = extended_xmp::split(t.as_bytes());
+    });
 }

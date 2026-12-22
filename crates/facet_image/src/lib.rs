@@ -6,6 +6,7 @@
 //! [`StillInfo::icc_input`], which feeds the pipeline's ICC input transform.
 //! Source files are only ever read.
 
+pub mod extended_xmp;
 pub mod icc;
 pub mod lightroom;
 pub mod metadata;
