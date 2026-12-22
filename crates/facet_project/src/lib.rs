@@ -29,6 +29,8 @@ pub enum ProjectError {
     NoVersion,
     #[error("project was saved by a newer Facet (schema {found}, this build reads up to {SCHEMA_VERSION})")]
     TooNew { found: u64 },
+    #[error("project is damaged: its clip and layer ids are used up")]
+    IdsExhausted,
 }
 
 pub type ClipId = u64;
@@ -412,7 +414,8 @@ impl Project {
     /// A fresh id for clips and layers (unique within the project).
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id.max(1);
-        self.next_id = id + 1;
+        // Loading refuses a project at u64::MAX, so this never saturates in use.
+        self.next_id = id.saturating_add(1);
         id
     }
 
@@ -582,7 +585,12 @@ impl Project {
     pub fn from_json(text: &str) -> Result<Project, ProjectError> {
         let value: serde_json::Value = serde_json::from_str(text)?;
         let value = migrate(value)?;
-        Ok(serde_json::from_value(value)?)
+        let project: Project = serde_json::from_value(value)?;
+        // A damaged file: no fresh id could be handed out.
+        if project.next_id == u64::MAX {
+            return Err(ProjectError::IdsExhausted);
+        }
+        Ok(project)
     }
 
     /// Save atomically: write a temporary file next to the target, then rename.
@@ -640,7 +648,7 @@ fn migrate_0_to_1(mut v: serde_json::Value) -> serde_json::Value {
                 for layer in layers.iter_mut().filter_map(|l| l.as_object_mut()) {
                     if !layer.contains_key("id") {
                         layer.insert("id".into(), next_id.into());
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1); // u64::MAX is refused on load
                     }
                 }
             }
@@ -848,6 +856,17 @@ mod tests {
         assert_eq!(g.layers[0].id, 2);
         assert_eq!(p.next_id, 3);
         assert_eq!(p.clips[0].input_transform, InputTransform::SLog3SGamut3Cine);
+    }
+
+    #[test]
+    fn exhausted_ids_are_refused() {
+        // Found by fuzzing: migrating schema 0 overflowed the id counter.
+        let schema0 = r#"{"schema_version":0,"clips":[],"grades":{"1":[{"name":"A"},{"name":"B"}]},"next_id":18446744073709551615}"#;
+        assert!(matches!(Project::from_json(schema0), Err(ProjectError::IdsExhausted)));
+        let current = format!(r#"{{"schema_version":{SCHEMA_VERSION},"next_id":18446744073709551615}}"#);
+        assert!(matches!(Project::from_json(&current), Err(ProjectError::IdsExhausted)));
+        let mut p = Project::from_json(&format!(r#"{{"schema_version":{SCHEMA_VERSION},"next_id":18446744073709551614}}"#)).unwrap();
+        assert_eq!(p.alloc_id(), u64::MAX - 1);
     }
 
     #[test]
